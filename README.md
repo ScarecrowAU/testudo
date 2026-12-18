@@ -92,6 +92,12 @@ testudo-cli export <run-id> <page-id> out.mp4
 
 Filters match `all`, a runner name, or part of a suite name or config path. Arguments after `--` go to every started runner.
 
+Click a suite name to configure a run in the main pane. Add extra arguments (quote values containing spaces), optionally stop after the first failure, then press **Start**. The queue keeps the options you chose at that point. **Cancel** returns to the live view. Drafts stay separate for each suite until you scan again. The ▶ shortcut and **Run all** use project and startup defaults for newly queued suites. Suites already in the queue keep their saved arguments.
+
+Workers, retries and test timeout stay in sync with **Extra arguments** in both directions. Workers accepts a count or percentage such as `50%`. Playwright also offers **Repeat each**, and Vitest offers **Hook timeout**. Timeouts are in milliseconds. Clear a field to omit its flag and use the project or runner default. For example, typing `--workers=2` in Playwright sets Workers to 2. Changing Workers to 4 updates the flag to `--workers=4`.
+
+Opening a Playwright suite loads its config and test files with `--list` to discover tags without running tests. Search and check tags to run tests matching **any** selection. Tags are case-sensitive. Searching keeps hidden selections. **Clear all** removes the tag filter. The checklist adds a trailing `--grep` to **Extra arguments**. Editing the generated expression updates the checks for known tags. A custom grep stays intact and disables the checklist until you remove it. Discovery ignores editable startup arguments so clearing a filter reveals all suite tags. If a project rule in `.testudo/config.json` supplies a grep, remove it and click **Retry** to enable tag selection.
+
 Suites run one at a time. **Run all** queues them, and so does ▶ while a run is going. The next suite starts when the running one finishes. A queued suite's **Start** button runs it straight away, alongside the running one.
 
 In the live view, the sidebar lists each run with its counts and the tests running right now; click a run to show its results in the grid. Tests that open no browser page get a tile with their output and error instead. API tests and setup projects get a tile per test, and plain Vitest gets a tile per test file. Click such a tile to read its whole log. **Hide completed** leaves completed tests out of the grid, except failures. Untick it to bring them back.
@@ -135,7 +141,15 @@ A project can give its runs extra environment variables and arguments in `.testu
 }
 ```
 
-`path` matches the suite's directory: `*` stays within one folder, `**` crosses folders. Matching rules merge, globals first and then locals, each in file order, so local rules win conflicts. `env` merges by name, and within a rule `env` overrides `env_file`. `args` are appended: global, then local, then the runner args typed in the GUI or given after `--`. Testudo's own variables take precedence, and `NODE_OPTIONS` and `PATH` are combined with Testudo's. The run output lists the names of the variables Testudo set, but not their values. Each run reads the config and its `env_file`s when it starts, so edits apply to the next run without a rescan. A config that doesn't parse, or a missing `env_file`, shows as a warning on the affected suites when scanned, and a run won't start until it's fixed.
+`path` matches the suite's directory: `*` stays within one folder, `**` crosses folders. Matching rules merge, globals first and then locals, each in file order, so local rules win conflicts. `env` merges by name, and within a rule `env` overrides `env_file`. Global arguments precede local arguments.
+
+Run arguments from the GUI or after the CLI's `--` normally follow project arguments. Three exceptions apply.
+
+- Vitest run values for `--maxWorkers`, `--retry`, `--testTimeout`, `--hookTimeout` and `--bail` replace the corresponding project defaults. Clearing a field restores its project default.
+- Playwright rejects a run grep (including a tag selection) if the project also supplies `--grep` or `-g`.
+- If project arguments include a runner `--` separator, Playwright and Vitest receive run options before that separator. Project positional arguments follow it, then any positional arguments after the run's own separator.
+
+Testudo's own variables take precedence, and `NODE_OPTIONS` and `PATH` are combined with Testudo's. The run output lists the names of the variables Testudo set, but not their values. Each run reads the config and its `env_file`s when it starts, so edits apply to the next run without a rescan. A config that doesn't parse, or a missing `env_file`, shows as a warning on the affected suites when scanned, and a run won't start until it's fixed.
 
 The `$schema` line gives editors completion, hover docs and validation from [`schemas/testudo-config.schema.json`](schemas/testudo-config.schema.json). Editors read `.json` files as JSON with comments, so quote keys and use double quotes to avoid editor errors. Testudo accepts full JSON5 either way.
 

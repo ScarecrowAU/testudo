@@ -47,7 +47,9 @@ use crate::model::{Model, Page, PageKey, Source};
 use crate::state::{InspectorTab, LogFocus, PageFocus, PagesView, Replay, Retired, StreamFilter};
 
 mod focus;
+mod runner_options;
 mod settings;
+mod suite_config;
 mod tables;
 pub mod titlebar;
 mod update;
@@ -128,10 +130,13 @@ pub struct TestudoApp {
     error: Option<String>,
 
     project_input: Entity<InputState>,
-    args_input: Entity<InputState>,
+    default_args: Vec<String>,
+    configuring: Option<String>,
+    tag_search: Entity<InputState>,
     filter_input: Entity<InputState>,
     net_search: Entity<InputState>,
     suites: Vec<Suite>,
+    drafts: HashMap<String, suite_config::Draft>,
     scanned: Option<PathBuf>,
     /// The project's git worktrees, when it has linked ones (the selector).
     worktrees: Option<Worktrees>,
@@ -180,11 +185,7 @@ impl TestudoApp {
                 .placeholder("project directory")
                 .default_value(dir.display().to_string())
         });
-        let args_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("extra runner args")
-                .default_value(s.runner_args.join(" "))
-        });
+        let tag_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search tags"));
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("filter output"));
         let net_search = cx.new(|cx| InputState::new(window, cx).placeholder("search URLs"));
         let worktree_select =
@@ -201,6 +202,11 @@ impl TestudoApp {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.scan(window, cx);
                     this.mode = Mode::Live;
+                }
+            }),
+            cx.subscribe_in(&tag_search, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
                 }
             }),
             cx.subscribe_in(&filter_input, window, |_, _, ev: &InputEvent, _, cx| {
@@ -256,10 +262,13 @@ impl TestudoApp {
             replay: None,
             error: None,
             project_input,
-            args_input,
+            default_args: s.runner_args,
+            configuring: None,
+            tag_search,
             filter_input,
             net_search,
             suites: Vec::new(),
+            drafts: HashMap::new(),
             scanned: None,
             worktrees: None,
             worktree: 0,
@@ -559,24 +568,19 @@ impl TestudoApp {
         } else {
             typed.clone()
         };
-        if !dir.is_dir() {
-            self.suites.clear();
-            self.scanned = None;
-            self.error = Some(format!("{} is not a directory", dir.display()));
-            cx.notify();
-            return;
-        }
-        let same = |a: &PathBuf, b: &PathBuf| {
-            a.canonicalize()
-                .ok()
-                .zip(b.canonicalize().ok())
-                .is_some_and(|(a, b)| a == b)
-        };
-        if self.scanned.as_ref().is_some_and(|old| !same(old, &dir)) {
-            self.leave_project();
+        self.configuring = None;
+        self.drafts.clear();
+        match crate::logic::record_scan(&mut self.scanned, &dir, &mut self.queue) {
+            None => {
+                self.suites.clear();
+                self.error = Some(format!("{} is not a directory", dir.display()));
+                cx.notify();
+                return;
+            }
+            Some(true) => self.leave_project(),
+            Some(false) => {}
         }
         self.suites = discover(&dir);
-        self.scanned = Some(dir);
         self.error = None;
         self.remember_project(&typed);
         cx.notify();
@@ -653,7 +657,6 @@ impl TestudoApp {
     /// focus). Settings are kept; History still has everything.
     #[tracing::instrument(level = "info", skip_all, fields(stopped = self.handles.len()))]
     fn leave_project(&mut self) {
-        self.queue.clear();
         for (id, handle) in self.handles.drain() {
             handle.cancel();
             self.dropped_runs.insert(id);
@@ -676,51 +679,42 @@ impl TestudoApp {
             self.error = Some(format!("--run {filter}: no runnable suite matches"));
         }
         for s in &chosen {
-            self.queue.push(&s.id);
+            self.queue.push(&s.id, self.default_args.clone());
         }
         self.start_next(cx);
     }
 
     /// Run `suite` now if nothing is running, else put it in the queue.
-    fn queue_suite(&mut self, suite: &Suite, cx: &mut Context<Self>) {
-        self.queue.push(&suite.id);
+    fn queue_suite(&mut self, suite: &Suite, args: Vec<String>, cx: &mut Context<Self>) {
+        self.configuring = None;
+        self.queue.push(&suite.id, args);
         self.start_next(cx);
         cx.notify();
     }
 
     /// Start a queued suite now, alongside whatever is running.
     fn start_queued(&mut self, suite: &Suite, cx: &mut Context<Self>) {
-        self.queue.remove(&suite.id);
-        self.start_suite(suite, cx);
+        if let Some(args) = self.queue.remove(&suite.id)
+            && self.launch(suite, args, cx).is_some()
+        {
+            self.configuring = None;
+            self.close_focus(Which::Live);
+        }
     }
 
     /// When nothing is running, start the next queued suite. Suites that
     /// fail to start or are gone after a rescan are skipped.
     fn start_next(&mut self, cx: &mut Context<Self>) {
         while self.handles.is_empty()
-            && let Some(id) = self.queue.pop_front()
+            && let Some((id, args)) = self.queue.pop_front()
         {
             let Some(suite) = self.suites.iter().find(|s| s.id == id && s.runnable()).cloned() else {
                 continue;
             };
-            self.start_suite(&suite, cx);
+            if self.launch(&suite, args, cx).is_some() {
+                self.close_focus(Which::Live);
+            }
         }
-    }
-
-    #[tracing::instrument(level = "info", skip_all, fields(suite = %suite.name))]
-    fn start_suite(&mut self, suite: &Suite, cx: &mut Context<Self>) {
-        let args = self.user_args(cx);
-        self.launch(suite, args, cx);
-    }
-
-    /// The runner args typed in the top bar.
-    fn user_args(&self, cx: &App) -> Vec<String> {
-        self.args_input
-            .read(cx)
-            .value()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect()
     }
 
     /// Start `suite` now with `args` and show it. Returns the run's id.
@@ -748,10 +742,13 @@ impl TestudoApp {
         let Some(run) = self.view(w).and_then(|v| v.model.run(run_id)) else {
             return;
         };
-        let target = self.run_suite(run).map(|s| (s, self.run_args(run, cx)));
+        let target = self.run_suite(run).map(|s| (s, self.run_args(run)));
         match target {
             Ok((suite, args)) => {
-                self.launch(&suite, args, cx);
+                if self.launch(&suite, args, cx).is_some() {
+                    self.close_focus(Which::Live);
+                    self.configuring = None;
+                }
             }
             Err(e) => {
                 self.error = Some(format!("Can't re-run this suite: {e}"));
@@ -760,10 +757,10 @@ impl TestudoApp {
         }
     }
 
-    /// The runner args `run` was started with; the args box for runs
+    /// The runner args `run` was started with; startup defaults for runs
     /// recorded before those were kept.
-    fn run_args(&self, run: &crate::model::Run, cx: &App) -> Vec<String> {
-        run.user_args.clone().unwrap_or_else(|| self.user_args(cx))
+    fn run_args(&self, run: &crate::model::Run) -> Vec<String> {
+        run.user_args.clone().unwrap_or_else(|| self.default_args.clone())
     }
 
     /// The suite `run` ran: among the scanned suites, else found again in
@@ -795,7 +792,7 @@ impl TestudoApp {
     /// The suite and arguments to run just the focused page's test again, or
     /// why that isn't possible. Looks for the suite among the scanned ones,
     /// then in the run's own directory (a History run from another project).
-    fn rerun_target(&self, w: Which, cx: &App) -> Result<(Suite, Vec<String>), String> {
+    fn rerun_target(&self, w: Which) -> Result<(Suite, Vec<String>), String> {
         let view = self.view(w).ok_or("no view")?;
         let focus = view.focus.as_ref().ok_or("no page open")?;
         let model = focus.recorded.as_deref().unwrap_or(&view.model);
@@ -810,7 +807,7 @@ impl TestudoApp {
         let suite = self.run_suite(run)?;
         // The args the run had, narrowed to this test (a run that was itself
         // a re-run of it already has the filter).
-        let mut all = self.run_args(run, cx);
+        let mut all = self.run_args(run);
         args.retain(|a| !all.contains(a));
         all.append(&mut args);
         Ok((suite, all))
@@ -821,7 +818,7 @@ impl TestudoApp {
     /// its place (from History, the focus moves over to Live).
     #[tracing::instrument(level = "info", skip_all, fields(view = ?w))]
     fn rerun_test(&mut self, w: Which, cx: &mut Context<Self>) {
-        let (suite, args) = match self.rerun_target(w, cx) {
+        let (suite, args) = match self.rerun_target(w) {
             Ok(t) => t,
             Err(e) => {
                 self.error = Some(format!("Can't re-run this test: {e}"));
@@ -928,6 +925,7 @@ impl TestudoApp {
         }
         self.close_focus(Which::Live);
         self.live.open_focus(f);
+        self.configuring = None;
         self.mode = Mode::Live;
     }
 
@@ -1581,7 +1579,6 @@ impl TestudoApp {
                         this.mode = Mode::Live;
                     })),
             )
-            .child(div().w(px(220.)).child(Input::new(&self.args_input).small()))
             .when(mode == Mode::Live, |row| {
                 row.child(
                     Checkbox::new("hide-completed")
@@ -1674,20 +1671,24 @@ impl TestudoApp {
                     .size_range(px(220.)..px(700.))
                     .child(sidebar),
             )
-            .child(resizable_panel().child(if self.live.focus.is_some() {
-                // The focus view brings its own details panel.
-                self.render_focus(Which::Live, window, cx).into_any_element()
-            } else {
-                v_resizable("live-center")
-                    .child(resizable_panel().child(self.render_pages(Which::Live, window, cx)))
-                    .child(
-                        resizable_panel()
-                            .size(px(240.))
-                            .size_range(px(90.)..px(700.))
-                            .child(self.render_inspector(Which::Live, window, cx)),
-                    )
-                    .into_any_element()
-            }))
+            .child(resizable_panel().child(
+                if let Some(suite) = self.suites.iter().find(|s| Some(&s.id) == self.configuring.as_ref()) {
+                    self.render_config(suite, cx)
+                } else if self.live.focus.is_some() {
+                    // The focus view brings its own details panel.
+                    self.render_focus(Which::Live, window, cx).into_any_element()
+                } else {
+                    v_resizable("live-center")
+                        .child(resizable_panel().child(self.render_pages(Which::Live, window, cx)))
+                        .child(
+                            resizable_panel()
+                                .size(px(240.))
+                                .size_range(px(90.)..px(700.))
+                                .child(self.render_inspector(Which::Live, window, cx)),
+                        )
+                        .into_any_element()
+                },
+            ))
     }
 
     fn render_suites(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1706,7 +1707,7 @@ impl TestudoApp {
                     .text_color(muted)
                     .child("Choose a project directory, or press Scan to search this one."),
             );
-        } else if self.scanned.is_some() && self.suites.is_empty() {
+        } else if self.scanned.is_some() && self.suites.is_empty() && self.error.is_none() {
             col = col.child(
                 div()
                     .text_sm()
@@ -1735,22 +1736,37 @@ impl TestudoApp {
                                 b.tooltip(if busy {
                                     "Queue this suite. It runs when the current run finishes"
                                 } else {
-                                    "Run"
+                                    "Quick start with defaults"
                                 })
                             })
                             .on_click(cx.listener({
                                 let suite = suite.clone();
-                                move |this, _, _, cx| this.queue_suite(&suite, cx)
+                                move |this, _, _, cx| this.queue_suite(&suite, this.default_args.clone(), cx)
                             })),
                     )
+                    .when(self.configuring.as_ref() == Some(&s.id), |row| {
+                        row.bg(cx.theme().secondary).rounded_md()
+                    })
                     .child(
-                        div()
+                        button(("configure-suite", i))
+                            .ghost()
+                            .small()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .when(!s.runnable(), |d| d.text_color(muted))
-                            .child(s.name.clone()),
+                            .accessibility_label(format!("Configure {}", s.name))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .when(!s.runnable(), |d| d.text_color(muted))
+                                    .child(s.name.clone()),
+                            )
+                            .on_click(cx.listener({
+                                let target = s.clone();
+                                move |this, _, window, cx| this.configure(&target, window, cx)
+                            })),
                     )
                     // Queued: its place and buttons need the room more.
                     .children(
@@ -1805,7 +1821,7 @@ impl TestudoApp {
                                 .map(|s| s.id.clone())
                                 .collect();
                             for id in &ids {
-                                this.queue.push(id);
+                                this.queue.push(id, this.default_args.clone());
                             }
                             this.start_next(cx);
                             cx.notify();
@@ -1956,6 +1972,9 @@ impl TestudoApp {
     /// tests and notes. Other runs keep a transparent bar so rows align.
     /// Show a run's results in the grid (Live) and its output in the Output tab.
     fn select_run(&mut self, w: Which, run_id: &str, cx: &mut Context<Self>) {
+        if matches!(w, Which::Live) {
+            self.configuring = None;
+        }
         let store = self.store.clone();
         let Self {
             live, replay, retired, ..
