@@ -29,9 +29,12 @@
 //! so local rules win conflicts:
 //!
 //! - `env`: merged by name, later wins. Within a rule, `env` overrides `env_file`.
-//! - `args`: appended (global, then local; the runner args typed in the GUI or
-//!   passed after `--` come last). A matching local rule with
-//!   `replaceGlobalArgs: true` drops the global rules' args.
+//! - Global arguments precede local arguments. A matching local rule with
+//!   `replaceGlobalArgs: true` drops the global rules' arguments.
+//! - GUI and CLI run arguments normally follow project arguments. For Playwright
+//!   and Vitest, options precede a shared `--` and positional tails stay in order.
+//!   Playwright rejects simultaneous project and run grep filters. Vitest run
+//!   values replace project defaults for workers, retry, test/hook timeouts and bail.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -54,7 +57,7 @@ pub const SCHEMA_URL: &str =
 pub struct RunConfig {
     /// Extra environment variables, sorted by name.
     pub env: Vec<(String, String)>,
-    /// Arguments placed before the user's runner args.
+    /// Project defaults merged with run arguments by `RunSpec::for_suite`.
     pub args: Vec<String>,
 }
 

@@ -10,6 +10,8 @@
 //!   on it.)
 //! - Vitest: `--reporter` flags on the CLI.
 
+pub mod options;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -19,7 +21,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use testudo_protocol::{Event, Message, StdStream, env};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Notify, watch};
 use tracing::{Instrument, info_span, warn};
@@ -64,8 +66,12 @@ pub struct RunSpec {
 }
 
 impl RunSpec {
-    /// The spec for running a discovered suite: the project config's args
-    /// come before `args` (the user's runner args), and its env is added.
+    fn env_value(&self, name: &str) -> Option<String> {
+        self.env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    }
+
+    /// Combine project defaults with run options using the precedence rules
+    /// in [crate::project_config], including overrides and positional filters.
     /// The config is read now, so edits since the scan apply; a broken config
     /// or missing `env_file` is an error rather than a run without it.
     pub fn for_suite(suite: &crate::discover::Suite, args: Vec<String>) -> anyhow::Result<Self> {
@@ -74,12 +80,13 @@ impl RunSpec {
             .runner()
             .with_context(|| format!("{} suites can't run yet", suite.kind.label()))?;
         let rc = suite.run_config()?;
+        let combined = merge_args(&kind, rc.args, &args)?;
         Ok(Self {
             label: suite.name.clone(),
             kind,
             cwd: suite.dir.clone(),
             config: suite.config.clone(),
-            args: rc.args.into_iter().chain(args.iter().cloned()).collect(),
+            args: combined,
             user_args: args,
             env: rc.env,
         })
@@ -145,6 +152,24 @@ impl Orchestrator {
     pub fn set_recording(&self, settings: &crate::settings::Settings) {
         self.inner.frame_max.store(settings.frame_max(), Ordering::Relaxed);
         self.inner.frame_rate.store(settings.frame_rate(), Ordering::Relaxed);
+    }
+
+    /// Listing evaluates project code, so only do this on explicit request.
+    pub fn playwright_tags(
+        &self,
+        suite: crate::discover::Suite,
+    ) -> tokio::sync::oneshot::Receiver<Result<Vec<String>>> {
+        let adapters = self.inner.adapters.clone();
+        let (mut tx, rx) = tokio::sync::oneshot::channel();
+        self.inner.rt.spawn(async move {
+            // Dropping a draft drops its receiver and cancels the process.
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {},
+                result = list_tags(suite, adapters) => { let _ = tx.send(result); }
+            }
+        });
+        rx
     }
 
     pub fn active_runs(&self) -> usize {
@@ -217,10 +242,12 @@ impl Orchestrator {
         // Project config env replaces inherited values, except NODE_OPTIONS
         // (the preload is still added) and PATH (the project's Node still
         // goes first).
-        let spec_env = |name: &str| spec.env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone());
         let preload = inner.adapters.join("preload.mjs");
         let mut node_options = format!("--import {}", file_url(&preload));
-        if let Some(existing) = spec_env("NODE_OPTIONS").or_else(|| std::env::var("NODE_OPTIONS").ok()) {
+        if let Some(existing) = spec
+            .env_value("NODE_OPTIONS")
+            .or_else(|| std::env::var("NODE_OPTIONS").ok())
+        {
             node_options = format!("{node_options} {existing}");
         }
 
@@ -236,28 +263,7 @@ impl Orchestrator {
                 names.join(", ")
             ));
         }
-        let mut path_env = spec_env("PATH")
-            .map(Into::into)
-            .or_else(|| std::env::var_os("PATH"))
-            .unwrap_or_default();
-        if !matches!(spec.kind, RunnerKind::Command { .. }) {
-            match crate::node_env::resolve(&cwd) {
-                Some(Ok(choice)) => {
-                    let mut paths = vec![choice.bin_dir.clone()];
-                    paths.extend(std::env::split_paths(&path_env));
-                    path_env = std::env::join_paths(paths).unwrap_or(path_env);
-                    notes.push(format!(
-                        "[testudo] node {} ({} wants {}{})",
-                        choice.version,
-                        crate::tilde(&choice.source),
-                        choice.wanted,
-                        if choice.exact { "" } else { "; closest installed" }
-                    ));
-                }
-                Some(Err(reason)) => notes.push(format!("[testudo] {reason}")),
-                None => {}
-            }
-        }
+        let path_env = runner_path(&spec, &cwd, &mut notes);
 
         let _guard = inner.rt.enter();
         let mut cmd = Command::new(&program);
@@ -277,22 +283,8 @@ impl Orchestrator {
             .env(env::FRAME_RATE, inner.frame_rate.load(Ordering::Relaxed).to_string())
             .env("FORCE_COLOR", "0")
             .env("PATH", &path_env)
-            // Testudo's own telemetry settings are not for the test run.
-            .env_remove("TESTUDO_OTLP_ENDPOINT")
-            .env_remove("TESTUDO_OTLP_TOKEN")
-            .env_remove("TESTUDO_OTLP_LOGS")
-            .env_remove("TESTUDO_OTLP_FILTER")
-            .env_remove("TESTUDO_LOG_FILE")
-            .envs(envs)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for var in crate::shell_env::MALLOC_DEBUG_VARS {
-            cmd.env_remove(var);
-        }
-        #[cfg(unix)]
-        cmd.process_group(0);
+            .envs(envs);
+        prepare_child(&mut cmd);
 
         let mut child = cmd
             .spawn()
@@ -384,6 +376,210 @@ struct Launch {
     args: Vec<String>,
     envs: Vec<(String, String)>,
     note: Option<String>,
+}
+
+fn prepare_child(cmd: &mut Command) {
+    cmd
+        // Testudo's own telemetry settings are not for the test run.
+        .env_remove("TESTUDO_OTLP_ENDPOINT")
+        .env_remove("TESTUDO_OTLP_TOKEN")
+        .env_remove("TESTUDO_OTLP_LOGS")
+        .env_remove("TESTUDO_OTLP_FILTER")
+        .env_remove("TESTUDO_LOG_FILE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for var in crate::shell_env::MALLOC_DEBUG_VARS {
+        cmd.env_remove(var);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+}
+
+fn has_grep(args: &[String]) -> bool {
+    !options::matches("--grep", args).is_empty()
+}
+
+fn merge_args(kind: &RunnerKind, mut project: Vec<String>, user: &[String]) -> Result<Vec<String>> {
+    options::validate_operands(&project, kind)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", crate::project_config::CONFIG_PATH))?;
+    options::validate_operands(user, kind).map_err(anyhow::Error::msg)?;
+    if *kind == RunnerKind::Vitest {
+        for flag in options::VITEST_SCALARS {
+            if !options::matches(flag, user).is_empty() {
+                let ranges: Vec<_> = options::matches(flag, &project)
+                    .into_iter()
+                    .map(|(range, _)| range)
+                    .collect();
+                for range in ranges.into_iter().rev() {
+                    project.drain(range);
+                }
+            }
+        }
+    }
+    if *kind == RunnerKind::Playwright {
+        anyhow::ensure!(
+            !has_grep(&project) || !has_grep(user),
+            "Conflicting grep filters. Remove the grep from {} or the run arguments.",
+            crate::project_config::CONFIG_PATH
+        );
+    }
+    if matches!(kind, RunnerKind::Playwright | RunnerKind::Vitest)
+        && let Some(end) = project.iter().position(|s| s == "--")
+    {
+        let split = user.iter().position(|s| s == "--").unwrap_or(user.len());
+        project.splice(end..end, user[..split].iter().cloned());
+        project.extend(user.iter().skip(split + 1).cloned());
+        return Ok(project);
+    }
+    project.extend_from_slice(user);
+    Ok(project)
+}
+
+fn tag_list_args(mut args: Vec<String>, reporter: &Path) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        !has_grep(&args),
+        "Custom grep active in {}. Remove the project grep and retry to select tags.",
+        crate::project_config::CONFIG_PATH
+    );
+    options::validate_operands(&args, &RunnerKind::Playwright).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        ["--ui", "--ui-host", "--ui-port"]
+            .iter()
+            .all(|flag| options::matches(flag, &args).is_empty()),
+        "Remove Playwright UI mode options from project settings before listing tags."
+    );
+    // No option from project config may consume --list as its value.
+    args.insert(1, "--list".into());
+    let end = args.iter().position(|s| s == "--").unwrap_or(args.len());
+    args.insert(end, format!("--reporter={}", reporter.display()));
+    Ok(args)
+}
+
+// The listing has no RunHandle. On timeout or cancellation kill the group
+// and any detached helpers while we can still identify their parent.
+struct Listing(tokio::process::Child);
+impl Drop for Listing {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.id().map(|id| id as i32) {
+            let descendants = procs::descendants(pid);
+            procs::signal_group(pid, Sig::Kill);
+            procs::signal_survivors(&descendants, pid, Sig::Kill);
+        }
+    }
+}
+
+async fn list_tags(suite: crate::discover::Suite, adapters: PathBuf) -> Result<Vec<String>> {
+    // Discover the suite independently of editable startup/draft filters.
+    let spec = RunSpec::for_suite(&suite, Vec::new())?;
+    anyhow::ensure!(spec.kind == RunnerKind::Playwright, "Expected a Playwright suite");
+    let cwd = spec.cwd.canonicalize()?;
+    let launch = build_command(&spec.kind, &cwd, spec.config.as_deref(), &spec.args, &adapters)?;
+    let reporter = adapters.join("playwright-tags.mjs").canonicalize()?;
+    let mut cmd = Command::new(launch.program);
+    cmd.current_dir(&cwd)
+        .args(tag_list_args(launch.args, &reporter)?)
+        .envs(spec.env.iter().map(|(k, v)| (k, v)))
+        .env("PATH", runner_path(&spec, &cwd, &mut Vec::new()))
+        .env_remove("PW_TEST_REPORTER")
+        .env_remove("PWTEST_WATCH");
+    run_listing(cmd).await
+}
+
+async fn run_listing(mut cmd: Command) -> Result<Vec<String>> {
+    prepare_child(&mut cmd);
+    let mut listing = Listing(cmd.spawn()?);
+    let child = &mut listing.0;
+    let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let pgid = child.id().map(|id| id as i32);
+    let (status, tags, diagnostics) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(
+            async {
+                let status = child.wait().await;
+                if let Some(id) = pgid {
+                    // A listing has no long-lived workers. Stop the group immediately
+                    // while its identity is fresh, before waiting on inherited pipes.
+                    procs::signal_group(id, Sig::Kill);
+                }
+                status
+            },
+            read_tags(stdout),
+            async {
+                let mut buf = Vec::new();
+                (&mut stderr).take(8192).read_to_end(&mut buf).await?;
+                tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
+                Ok::<_, std::io::Error>(buf)
+            }
+        )
+    })
+    .await
+    .context("Tag discovery timed out")?;
+    let status = status?;
+    anyhow::ensure!(
+        status.success(),
+        "Playwright list failed ({status}): {}",
+        String::from_utf8_lossy(&diagnostics?).trim()
+    );
+    tags
+}
+
+async fn read_tags(stdout: impl AsyncRead + Unpin) -> Result<Vec<String>> {
+    const LIMIT: u64 = 1024 * 1024;
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
+    let mut result = None;
+    let mut continuation = false;
+    loop {
+        line.clear();
+        let count = (&mut reader).take(LIMIT).read_until(b'\n', &mut line).await?;
+        if count == 0 {
+            break;
+        }
+        let oversized = count as u64 == LIMIT && !line.ends_with(b"\n");
+        let skip = continuation;
+        continuation = oversized;
+        if skip {
+            continue;
+        }
+        if let Some(json) = line.strip_prefix(b"TESTUDO_TAGS=") {
+            result = Some(if oversized {
+                Err(anyhow::anyhow!("Tag list exceeds 1 MiB"))
+            } else {
+                serde_json::from_slice(json).context("Invalid Playwright tag list")
+            });
+        }
+    }
+    result.context("Playwright did not return tags")?
+}
+
+fn runner_path(spec: &RunSpec, cwd: &Path, notes: &mut Vec<String>) -> std::ffi::OsString {
+    let mut path_env = spec
+        .env_value("PATH")
+        .map(Into::into)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    if !matches!(spec.kind, RunnerKind::Command { .. }) {
+        match crate::node_env::resolve(cwd) {
+            Some(Ok(choice)) => {
+                let mut paths = vec![choice.bin_dir.clone()];
+                paths.extend(std::env::split_paths(&path_env));
+                path_env = std::env::join_paths(paths).unwrap_or(path_env);
+                notes.push(format!(
+                    "[testudo] node {} ({} wants {}{})",
+                    choice.version,
+                    crate::tilde(&choice.source),
+                    choice.wanted,
+                    if choice.exact { "" } else { "; closest installed" }
+                ));
+            }
+            Some(Err(reason)) => notes.push(format!("[testudo] {reason}")),
+            None => {}
+        }
+    }
+
+    path_env
 }
 
 fn build_command(
@@ -523,6 +719,123 @@ async fn stop(child: &mut tokio::process::Child, pgid: Option<i32>) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_listing_options_precede_positional_filters_and_respect_project_grep() {
+        let reporter = Path::new("/adapters/tags.mjs");
+        let args = [
+            "test",
+            "-c",
+            "playwright.config.ts",
+            "--grep-invert=@slow",
+            "--",
+            "-group.spec.ts",
+        ];
+        let listing = tag_list_args(args.map(String::from).to_vec(), reporter).unwrap();
+        assert_eq!(
+            listing,
+            [
+                "test",
+                "--list",
+                "-c",
+                "playwright.config.ts",
+                "--grep-invert=@slow",
+                "--reporter=/adapters/tags.mjs",
+                "--",
+                "-group.spec.ts"
+            ]
+        );
+        for flag in ["-g", "-g@smoke", "--grep", "--grep=@smoke"] {
+            let error = tag_list_args(vec!["test".into(), flag.into()], reporter).unwrap_err();
+            assert!(error.to_string().contains("Custom grep active"));
+        }
+    }
+
+    #[tokio::test]
+    async fn tag_listing_ignores_project_output_and_distinguishes_empty_from_missing() {
+        let output = b"loading config\nTESTUDO_TAGS=[\"@smoke\",\"@slow\"]\nfinished\n";
+        assert_eq!(read_tags(&output[..]).await.unwrap(), ["@smoke", "@slow"]);
+        assert!(read_tags(&b"TESTUDO_TAGS=[]"[..]).await.unwrap().is_empty());
+        assert!(read_tags(&b"loading config"[..]).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listing_drains_pipes_after_parent_exits_with_term_ignoring_helper() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "trap '' TERM; sleep 15 & echo TESTUDO_TAGS=[]"]);
+        let tags = tokio::time::timeout(Duration::from_secs(4), run_listing(cmd))
+            .await
+            .expect("helper kept the pipe open")
+            .unwrap();
+        assert!(tags.is_empty());
+    }
+
+    #[test]
+    fn vitest_form_overrides_only_configured_scalars_before_separator() {
+        let project = ["--retry=1", "--max-workers", "3", "--hookTimeout=5000", "--", "first"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(merge_args(&RunnerKind::Vitest, project.clone(), &[]).unwrap(), project);
+        let args = ["--browser", "--maxWorkers=2", "--retry", "0", "--", "second"].map(String::from);
+        assert_eq!(
+            merge_args(&RunnerKind::Vitest, project, &args).unwrap(),
+            [
+                "--hookTimeout=5000",
+                "--browser",
+                "--maxWorkers=2",
+                "--retry",
+                "0",
+                "--",
+                "first",
+                "second"
+            ]
+        );
+    }
+
+    #[test]
+    fn listing_rejects_interactive_modes() {
+        for flag in ["--ui", "--ui-host=localhost", "--ui-port"] {
+            assert!(tag_list_args(vec!["test".into(), flag.into()], Path::new("tags.mjs")).is_err());
+        }
+    }
+
+    #[test]
+    fn project_filters_cannot_swallow_list_or_draft_options() {
+        let reporter = Path::new("tags.mjs");
+        let missing = vec!["test".into(), "--grep-invert".into()];
+        assert!(tag_list_args(missing.clone(), reporter).is_err());
+        assert!(merge_args(&RunnerKind::Playwright, missing, &["--grep=@smoke".into()]).is_err());
+        let listing = tag_list_args(vec!["test".into(), "--grep-invert".into(), "--ui".into()], reporter).unwrap();
+        assert_eq!(options::matches("--grep-invert", &listing)[0].1, "--ui");
+        assert_eq!(options::matches("--reporter", &listing)[0].1, "tags.mjs");
+        assert_eq!(listing[1], "--list");
+        let draft = ["--workers=2", "--grep=@smoke", "--", "more.spec.ts"].map(String::from);
+        let project = ["--", "one.spec.ts"].map(String::from).to_vec();
+        assert_eq!(
+            merge_args(&RunnerKind::Playwright, project, &draft).unwrap(),
+            ["--workers=2", "--grep=@smoke", "--", "one.spec.ts", "more.spec.ts"]
+        );
+        assert!(merge_args(&RunnerKind::Playwright, vec!["-g@other".into()], &draft).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_does_not_inherit_private_telemetry() {
+        let mut cmd = Command::new("sh");
+        cmd.env("TESTUDO_OTLP_TOKEN", "fixture")
+            .arg("-c")
+            .arg(r#"test -z "$TESTUDO_OTLP_TOKEN""#);
+        prepare_child(&mut cmd);
+        assert!(cmd.status().await.unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn verbose_project_output_does_not_hide_the_reporter() {
+        let mut output = vec![b'a'; 2 * 1024 * 1024];
+        output.extend_from_slice(b"\nTESTUDO_TAGS=[]\n");
+        assert!(read_tags(&output[..]).await.unwrap().is_empty());
+    }
 
     #[test]
     fn strips_ansi() {

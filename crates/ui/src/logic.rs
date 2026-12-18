@@ -678,38 +678,56 @@ pub fn expand_tilde(p: &str) -> String {
     }
 }
 
+/// Keep the last valid project across an invalid edit. Suite IDs are
+/// project-relative, so the next valid scan must still detect a switch.
+pub fn record_scan(
+    last: &mut Option<std::path::PathBuf>,
+    dir: &std::path::Path,
+    queue: &mut SuiteQueue,
+) -> Option<bool> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let current = dir.canonicalize().ok()?;
+    let changed = last.as_ref().is_some_and(|old| old != &current);
+    if changed {
+        queue.clear();
+    }
+    *last = Some(current);
+    Some(changed)
+}
+
 /// Suites waiting to run, by suite id, in order. One suite runs at a time:
 /// the next one starts when nothing is running.
 #[derive(Debug, Default, Clone)]
-pub struct SuiteQueue(Vec<String>);
+pub struct SuiteQueue(Vec<(String, Vec<String>)>);
 
 impl SuiteQueue {
     /// Add `id` at the back. False if it is already waiting.
-    pub fn push(&mut self, id: &str) -> bool {
+    pub fn push(&mut self, id: &str, args: Vec<String>) -> bool {
         if self.contains(id) {
             return false;
         }
-        self.0.push(id.to_owned());
+        self.0.push((id.to_owned(), args));
         true
     }
 
-    /// Take `id` out of the queue. False if it wasn't waiting.
-    pub fn remove(&mut self, id: &str) -> bool {
-        let before = self.0.len();
-        self.0.retain(|q| q != id);
-        self.0.len() != before
+    /// Take a waiting suite and its arguments out of the queue.
+    pub fn remove(&mut self, id: &str) -> Option<Vec<String>> {
+        let i = self.position(id)?;
+        Some(self.0.remove(i).1)
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.0.iter().any(|q| q == id)
+        self.0.iter().any(|(q, _)| q == id)
     }
 
     /// 0-based place in line.
     pub fn position(&self, id: &str) -> Option<usize> {
-        self.0.iter().position(|q| q == id)
+        self.0.iter().position(|(q, _)| q == id)
     }
 
-    pub fn pop_front(&mut self) -> Option<String> {
+    pub fn pop_front(&mut self) -> Option<(String, Vec<String>)> {
         (!self.0.is_empty()).then(|| self.0.remove(0))
     }
 
@@ -808,18 +826,32 @@ mod tests {
     }
 
     #[test]
+    fn invalid_scan_does_not_hide_a_project_switch_from_the_queue() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut last = None;
+        let mut queue = SuiteQueue::default();
+        let id = "playwright.config.ts";
+        assert_eq!(record_scan(&mut last, root, &mut queue), Some(false));
+        queue.push(id, vec!["--project=old".into()]);
+        assert_eq!(record_scan(&mut last, &root.join("Cargo.toml"), &mut queue), None);
+        assert_eq!(record_scan(&mut last, &root.join("src"), &mut queue), Some(true));
+        assert!(queue.push(id, vec![]));
+        assert_eq!(queue.pop_front(), Some((id.into(), vec![])));
+    }
+
+    #[test]
     fn suite_queue_keeps_order_and_skips_duplicates() {
         let mut q = SuiteQueue::default();
-        assert!(q.push("a"));
-        assert!(q.push("b"));
-        assert!(!q.push("a"));
-        assert!(q.push("c"));
+        assert!(q.push("a", vec!["--bail".into()]));
+        assert!(q.push("b", vec![]));
+        assert!(!q.push("a", vec![]));
+        assert!(q.push("c", vec![]));
         assert_eq!(q.len(), 3);
         assert_eq!(q.position("b"), Some(1));
-        assert!(q.remove("b"));
-        assert!(!q.remove("b"));
-        assert_eq!(q.pop_front().as_deref(), Some("a"));
-        assert_eq!(q.pop_front().as_deref(), Some("c"));
+        assert_eq!(q.remove("b"), Some(vec![]));
+        assert_eq!(q.remove("b"), None);
+        assert_eq!(q.pop_front(), Some(("a".into(), vec!["--bail".into()])));
+        assert_eq!(q.pop_front(), Some(("c".into(), vec![])));
         assert_eq!(q.pop_front(), None);
         assert!(q.is_empty());
     }
