@@ -141,10 +141,22 @@ jobs:
           fi
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: runner.os == 'Linux' && github.ref_type != 'tag'
+        if: github.ref_type != 'tag'
         with:
           node-version: 24
           package-manager-cache: false
+
+      - name: Record Vitest over the macOS Unix socket
+        if: runner.os == 'macOS' && github.ref_type != 'tag'
+        working-directory: examples/acme-shop
+        env:
+          TESTUDO_DATA_DIR: ${{ runner.temp }}/acme-history
+          TESTUDO_CONFIG_DIR: ${{ runner.temp }}/config
+        run: |
+          npm ci
+          bin="$RUNNER_TEMP/stage/usr/local/bin"
+          "$bin/testudo-cli" run vitest . --quiet
+          "$bin/testudo-cli" history | grep -E 'passed +11 +0 +0 .*Vitest'
 
       - name: Record and replay the Playwright and Vitest demo
         if: runner.os == 'Linux' && github.ref_type != 'tag'

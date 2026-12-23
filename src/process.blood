@@ -4,6 +4,8 @@ namespace testudo
 
 priv extern service Posix {
     fn signal(pid: i32, sig: i32) -> i32 = "kill"
+    fn accept(fd: i32, addr: u64, len: u64) -> i32 fails { std.os.Errno } = "accept"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
 }
 
 @derive(Eq)

@@ -75,7 +75,7 @@ test "runner env and tag listing isolate host settings while keeping project var
         fixture(dir, "node_modules/.bin/playwright")?
         fixture(dir, ".testudo/config.json", """
             {rules:[{args:['--project','chromium'],env:{
-                MY_VALUE:'private',TESTUDO_OTLP_TOKEN:'omitted',TESTUDO_LOG:'debug',TESTUDO_LOG_FILE:'local',MallocStackLogging:0,
+                MY_VALUE:'fixture-env-value',TESTUDO_OTLP_TOKEN:'omitted',TESTUDO_LOG:'debug',TESTUDO_LOG_FILE:'local',MallocStackLogging:0,
                 PATH:'/usr/bin',NODE_OPTIONS:'--trace-warnings',PW_TEST_REPORTER:'unexpected',PWTEST_WATCH:'1'
             }}]}
             """)?
@@ -87,12 +87,14 @@ test "runner env and tag listing isolate host settings while keeping project var
         l.instrument(s.kind, Settings {}, server, dir, true)?
         assert l.cmd.args == ["test","-c",s.config.clone(),"--project","chromium","--retries=2"]
         let vars = l.cmd.env ?? []
-        assert vars.contains("TESTUDO_RUN_ID=123-4") && vars.contains("MY_VALUE=private")
+        assert vars.contains("TESTUDO_RUN_ID=123-4") && vars.contains("MY_VALUE=fixture-env-value")
         assert vars.contains("NODE_OPTIONS=--import file:///tmp/some%20path/%CE%BC%231/preload.mjs --trace-warnings")
         assert vars.contains("PW_TEST_REPORTER=$a/playwright-reporter.mjs")
         assert !vars.contains("TESTUDO_OTLP_TOKEN=omitted") && !vars.contains("MallocStackLogging=0")
         assert !vars.contains("TESTUDO_LOG_FILE=local") && !vars.contains("TESTUDO_LOG=debug")
-        assert !std.text.join(l.notes, " ").contains("private")
+        // On macOS the displayed runner path can start with /private/var.
+        let notes = std.text.join(l.notes, " ")
+        assert notes.contains("MY_VALUE") && !notes.contains("fixture-env-value")
         let cmd = tag_command(s, a)?
         assert cmd.args == ["test","--list","-c",s.config.clone(),"--project","chromium","--reporter=$a/playwright-tags.mjs"]
         let listing = cmd.env ?? []

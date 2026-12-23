@@ -20,7 +20,7 @@ Package {
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["kill", "sqlite3_*"]
+        symbols: ["accept", "fcntl", "kill", "sqlite3_*"]
         common: Link { libs: ["sqlite3"] }
         linux: Link {
             libs: ["wayland-client", "xkbcommon", "xcb", "xcb-randr", "harfbuzz", "fontconfig", "freetype", "wgpu_native"]

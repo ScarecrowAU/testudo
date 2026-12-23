@@ -21,8 +21,9 @@ pub struct Ingest {
 priv fn scratch_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let base = env("XDG_RUNTIME_DIR", std.sys.temp_dir())
     // This path can also host Vitest reporter modules, so it must work as a Vite URL.
-    if !base.starts_with("/") || base.len() > 55 || base.contains("#") || base.contains("?") || !is_dir(base) { base = "/tmp" }
     let (pid, nonce) = std.sys.Fs.temp_seed("testudo")
+    if !base.starts_with("/") || join(base, "testudo-$pid-$nonce-63/events").len() > std.os.UNIX_PATH_MAX ||
+        base.contains("#") || base.contains("?") || !is_dir(base) { base = "/tmp" }
     for counter in 0..64 {
         let dir = join(base, "testudo-$pid-$nonce-$counter")
         std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), 448) catch {
@@ -134,11 +135,42 @@ priv fn read_peer(mut peer: Peer, id: str, mut batch: Vec<Message>) -> bool need
     true
 }
 
-pub fn Ingest.receive(mut s: Ingest, mut batch: Vec<Message>) needs { std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Error } {
-    while s.peers.len_linear() < 512 {
-        let fd = std.sys.Unix.accept(s.listener) catch {
+// A short-lived reporter may have sent all its data and exited before we
+// accept it. On Darwin Unix.accept sets SO_NOSIGPIPE after accept(2), which
+// fails with EINVAL on that disconnected socket and discards the queued bytes.
+// Ingest only reads. Keep close-on-exec without setting a write-side option.
+priv fn accept_reader(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, Posix } fails { std.sys.IoError } {
+    let raw = loop {
+        let fd = Posix.accept(listener.borrow().raw_fd(), 0, 0) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.sys.io_of(code, "")
+            }
+        }
+        break fd
+    }
+    let peer = std.os.from_raw(raw)
+    errdefer std.sys.Net.close_quiet(move peer)
+    loop {
+        let _ = Posix.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.sys.io_of(code, "")
+            }
+        }
+        break
+    }
+    move peer
+}
+
+pub fn Ingest.receive(mut s: Ingest, mut batch: Vec<Message>) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, Posix } fails { Error } {
+    for _ in s.peers.len_linear()..512 {
+        let fd = try {
+            if std.os.macos() { accept_reader(s.listener)? } else { std.sys.Unix.accept(s.listener)? }
+        } catch {
             std.sys.IoError { kind, .. } => {
                 if kind is .WouldBlock { break }
+                if kind is .Other { code } && code == std.os.ECONNABORTED { continue }
                 fail Error { message: "Adapter connection: ${kind.message()}" }
             }
         }

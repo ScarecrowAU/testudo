@@ -61,8 +61,32 @@ test "reject invalid message lengths and unbound or mismatched peers" {
     }
 }
 
-test "Unix ingestion handles multiple reporters, EOF and socket cleanup" {
-    provide { std.sys.Host } {
+test "read-only accept keeps buffered data and marks the descriptor close-on-exec" {
+    provide { std.sys.Host, Posix } {
+        let s = Ingest.bind("reader")?
+        defer s.close()
+        let client = std.sys.Unix.connect(s.path)?
+        let sent = try std.sys.Net.send(client, b"final")
+        std.sys.Net.close_quiet(move client)
+        sent?
+        let fd = accept_reader(s.listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let get_fd_flags = 1i32 // F_GETFD on both supported platforms
+        let flags = Posix.fcntl(fd.borrow().raw_fd(), get_fd_flags, 0)?
+        assert (flags & std.os.FD_CLOEXEC) != 0
+        let bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv(fd, mut bytes)? == 5 && bytes.to_str()? == "final"
+        assert std.sys.Net.recv(fd, mut bytes)? == 0
+        let extra = accept_reader(s.listener) catch {
+            std.sys.IoError { kind, .. } => { assert kind is .WouldBlock; return }
+        }
+        std.sys.Net.close_quiet(move extra)
+        assert false
+    }
+}
+
+test "Unix ingestion drains multiple reporters that close before accept and cleans up the socket" {
+    provide { std.sys.Host, Posix } {
         let s = Ingest.bind("run")?
         errdefer s.close()
         let dir = s.scratch.clone()
