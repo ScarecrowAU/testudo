@@ -72,6 +72,28 @@ test "a failed frame write does not discard test outcomes or other recordings" {
     }
 }
 
+test "a failing process exit after reported success is visible in Live, History and replay" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let recorder = Recorder { policy: Retention {} }
+        for (code, status) in [("7", "failed"), ("null", "killed")] {
+            let batch = sample_recording(code, 100.0, "passed")?
+            batch[8] = Message.event(code, 108.0, "{\"type\":\"processExited\",\"code\":$code}")?
+            let live = Model {}
+            for event in batch { live.apply(event) }
+            recorder.save(s, batch)?
+            let row = s.run(code)?
+            assert live.status == status && row.status == status && row.passed == 1 && row.failed == 0
+            let replay = Replay.load(s, code, 1.0)?
+            assert replay.current.status == status && replay.full.status == status
+        }
+        assert final_status("timedout", json(r#"{"code":1}"#)?) == "timedout"
+    }
+}
+
 test "a rolled-back batch preserves open recordings and the last committed runner verdict" {
     provide { std.sys.Host, SQLite } {
         let tmp = std.r#test.TempDir.new()?
@@ -264,9 +286,16 @@ test "watch cycles replace summaries and logs while the timeline keeps earlier r
             let event = Message.event("watch", 10.0 + i.to_f64(), events[i])?
             m.apply(event)
             r.save(s, [move event])?
-            if i == 7 { assert m.status == "passed" && m.total == 2 }
+            if i == 7 {
+                assert m.status == "passed" && m.total == 2
+                let row = s.run("watch")?
+                assert row.status == "running" && row.end == 0.0 && row.total == 2 && row.passed == 2
+                assert s.finished()?.is_empty()
+            }
             if i == 8 {
                 assert m.status == "running" && m.total == 0 && m.tests.is_empty()
+                let row = s.run("watch")?
+                assert row.status == "running" && row.total == 0 && row.passed == 0
                 assert s.db.scalar("SELECT count(*) FROM tests")? == "0"
             }
         }

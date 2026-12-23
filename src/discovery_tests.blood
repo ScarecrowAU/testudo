@@ -30,16 +30,20 @@ test "scan stops at checkout boundaries and Vitest workspaces but keeps Playwrig
     }
 }
 
+priv fn playwright_fixture(root: str, config: str) needs { std.sys.Fs } fails { Error } {
+    fixture(root, config)?
+    fixture(root, "node_modules/.bin/playwright")?
+    fixture(root, "node_modules/playwright/package.json", "{}")?
+    fixture(root, "node_modules/playwright-core/package.json", "{}")?
+    fixture(root, "node_modules/playwright-core/browsers.json",
+        r#"{"browsers":[{"name":"chromium","revision":"1255"},{"name":"chromium-headless-shell","revision":"1256"}]}"#)?
+}
+
 test "suite settings load on launch and Chromium uses the selected cache" {
-    provide { std.sys.Host, SQLite, Posix } {
-        let tmp = std.r#test.TempDir.new()?
-        defer tmp.close_quiet()
-        let root = tmp.path()
-        fixture(root, "web/playwright.config.ts")?
-        fixture(root, "node_modules/.bin/playwright")?
-        fixture(root, "node_modules/playwright/package.json", "{}")?
-        fixture(root, "node_modules/playwright-core/package.json", "{}")?
-        fixture(root, "node_modules/playwright-core/browsers.json", r#"{"browsers":[{"name":"chromium","revision":"1255"}]}"#)?
+    provide { std.sys.Env.Test, std.sys.MemFs, SQLite } {
+        let root = "/repo"
+        playwright_fixture(root, "web/playwright.config.ts")?
+        std.sys.Env.Test.set("PLAYWRIGHT_BROWSERS_PATH", "/other")
         fixture(root, ".env", "OTHER=private\nPLAYWRIGHT_BROWSERS_PATH=cache")?
         fixture(root, ".testudo/config.json", "{rules:[{env_file:'.env'}]}")?
         let s = discover(root)[0].clone()
@@ -56,6 +60,61 @@ test "suite settings load on launch and Chromium uses the selected cache" {
         assert (try s.config_now()).is_err()
         fixture(root, ".testudo/config.json", "{}")?
         assert s.config_now()?.args.is_empty()
+    }
+}
+
+test "Chromium discovery uses the platform cache and skips guesses without a home" {
+    provide { std.sys.Env.Test, std.sys.MemFs, SQLite } {
+        playwright_fixture("/app", "playwright.config.ts")?
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "")
+        assert discover("/app")[0].warning.is_empty()
+        std.sys.Env.Test.set("HOME", "/home/test")
+        let missing = discover("/app")[0].clone()
+        assert missing.warning.contains("revision 1255")
+        assert missing.install == "cd /app && ./node_modules/.bin/playwright install chromium"
+        let base = if std.os.macos() { "Library/Caches" } else { ".cache" }
+        fixture("/home/test", "$base/ms-playwright/chromium_headless_shell-1256/installed")?
+        assert discover("/app")[0].warning.is_empty()
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/other")
+        assert discover("/app")[0].warning.is_empty() == std.os.macos()
+        fixture("/app", ".testudo/config.json", "{rules:[{env:{HOME:'/suite home', XDG_CACHE_HOME:''}}]}")?
+        assert discover("/app")[0].install.contains("PLAYWRIGHT_BROWSERS_PATH='/suite home/$base/ms-playwright'")
+        fixture("/suite home", "$base/ms-playwright/chromium-1255/installed")?
+        assert discover("/app")[0].warning.is_empty()
+        fixture("/app", ".testudo/config.json", "{rules:[{env:{XDG_CACHE_HOME:'/suite'}}]}")?
+        if !std.os.macos() {
+            assert discover("/app")[0].install.contains("PLAYWRIGHT_BROWSERS_PATH=/suite/ms-playwright ")
+            fixture("/suite", "ms-playwright/chromium-1255/installed")?
+        }
+        assert discover("/app")[0].warning.is_empty()
+    }
+}
+
+test "Playwright resolves relative caches from INIT_CWD and honours explicit and npm overrides" {
+    provide { std.sys.Env.Test, std.sys.MemFs, SQLite } {
+        playwright_fixture("/repo", "web/playwright.config.ts")?
+        std.sys.Env.Test.set("npm_config_playwright_browsers_path", "cache")
+        std.sys.Env.Test.set("INIT_CWD", "/repo")
+        fixture("/repo", "web/cache/chromium-1255/installed")?
+        assert discover("/repo")[0].install == "cd /repo/web && PLAYWRIGHT_BROWSERS_PATH=/repo/cache /repo/node_modules/.bin/playwright install chromium"
+        fixture("/repo", "cache/chromium-1255/installed")?
+        assert discover("/repo")[0].warning.is_empty()
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("PLAYWRIGHT_BROWSERS_PATH", "")
+        assert discover("/repo")[0].install.contains("PLAYWRIGHT_BROWSERS_PATH='' ")
+        fixture("/repo", ".testudo/config.json", "{rules:[{env:{PLAYWRIGHT_BROWSERS_PATH:'0'}}]}")?
+        assert discover("/repo")[0].install.contains("PLAYWRIGHT_BROWSERS_PATH=0 ")
+        fixture("/repo", "node_modules/playwright-core/.local-browsers/chromium-1255/installed")?
+        assert discover("/repo")[0].warning.is_empty()
+    }
+}
+
+test "suite filters match non-ASCII names without changing the original path" {
+    provide { std.sys.Env.Test, std.sys.MemFs, SQLite } {
+        fixture("/repo", "Café/playwright.Übersicht.config.ts")?
+        let suite = discover("/repo")[0].clone()
+        assert suite.matches("CAFÉ") && suite.matches("übersicht")
+        assert suite.id == "Café/playwright.Übersicht.config.ts"
     }
 }
 

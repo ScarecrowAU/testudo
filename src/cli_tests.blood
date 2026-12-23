@@ -12,6 +12,32 @@ test "CLI isolates Testudo flags from suite filters and runner switches" {
     assert (try numeric_arg(["--keep"], "--keep", 0)).is_err()
 }
 
+test "prune rejects the whole command before applying destructive defaults or partial options" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let r = Recorder { policy: Retention {} }
+        r.save(store, sample_recording("old", 10.0, "passed")?)?
+        r.save(store, sample_recording("new", 30.0, "passed")?)?
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_DATA_DIR", tmp.path())?.set("TESTUDO_KEEP_RUNS", "0")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let invalid: Vec<Vec<str>> = [
+                ["prune", "--keep=500"], ["prune", "--kep", "5"], ["prune", "--keep"],
+                ["prune", "--keep", "0", "--max-frames", "1"], ["prune", "--keep", "0", "stray"],
+                ["prune", "--max-frames-mb", "-1"], ["prune", "--keep", "0", "--keep", "2"]
+            ]
+            for args in invalid {
+                assert (try cli_dispatch(args)).is_err()
+                assert store.runs()?.len() == 2 && exists(frame_path(tmp.path(), "old", "p"))
+            }
+            assert cli_dispatch(["prune", "--max-frames-mb", "0", "--keep", "1"])? == 0
+            assert store.finished()? == ["new"] && !exists(frame_path(tmp.path(), "new", "p"))
+        }
+    }
+}
+
 test "a closed output pipe interrupts the active runner and finishes its history once" {
     provide { std.sys.Host, SQLite, Posix } {
         let tmp = std.r#test.TempDir.new()?

@@ -420,7 +420,7 @@ priv fn test_order(m: Model, hide_completed: bool) -> Vec<OrderedTest> {
     for i in 0..m.tests.len() {
         let group = order_group(m.tests[i].status)
         if hide_completed && group == 3 { continue }
-        rows.push(OrderedTest { group, title: std.text.ascii_lower_str(m.tests[i].title), index: i })
+        rows.push(OrderedTest { group, title: std.text.lower(m.tests[i].title), index: i })
     }
     rows.sort()
     rows
@@ -485,7 +485,7 @@ priv fn grid_tiles(m: Model, at: f64, hide_completed: bool) -> Vec<Tile> {
     tiles.sort_by { a, b =>
         let left = order_group(a.status)
         let right = order_group(b.status)
-        if left != right { left.cmp(right) } else { std.text.ascii_lower_str(a.title).cmp(std.text.ascii_lower_str(b.title)) }
+        if left != right { left.cmp(right) } else { std.text.lower(a.title).cmp(std.text.lower(b.title)) }
     }
     tiles
 }

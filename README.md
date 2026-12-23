@@ -27,7 +27,7 @@ Point Testudo at any directory, including a monorepo root, and it finds `playwri
 
 In a git repository with linked worktrees, the directory box shows the main worktree and a selector beside it picks which worktree to scan and run; opening Testudo inside a linked worktree preselects it. Scans skip any folder below the root that has its own `.git`, such as linked worktrees in `.claude/worktrees/*`, nested clones and submodules. One worktree never lists another's suites.
 
-If Testudo warns about missing Chromium, open the Playwright suite and click **Copy command**. Run it in a terminal, then click **Scan**. The command uses the suite's own Playwright version, which can require a different Chromium revision from the one `pnpx` installs. `testudo-cli suites <dir>` prints the same command.
+If Testudo warns about missing Chromium, open the Playwright suite and click **Copy command**. Run it in a terminal, then click **Scan**. The command uses the suite's own Playwright version, which can require a different Chromium revision from the one `pnpx` installs. It also accounts for the suite's browser cache, including `PLAYWRIGHT_BROWSERS_PATH` set in a project rule or `env_file`. `testudo-cli suites <dir>` prints the same command.
 
 Runs on Linux and macOS. The desktop and CLI share settings, SQLite history and frame recordings with earlier Testudo releases.
 
@@ -124,7 +124,7 @@ A finished run’s **Re-run** button runs its suite again with the original argu
 
 Testudo keeps the runner options and selects the test by project, file and full name, so parameterized cases on the same line can run separately. It also matches the source line for Playwright and Node-based Vitest tests. Vitest browser mode, including Storybook, can change line numbers when it transforms a file. Testudo runs repeated Playwright tests once. From a browser page, it follows the new page and keeps any comparison. Each retry’s recording shows the steps and result of that attempt.
 
-In Vitest watch mode, the test list and counts reflect the latest cycle. Earlier cycles remain on the recording timeline. **Refresh** in History picks up changes to an open recording and keeps your playback position.
+In Vitest watch mode, the test list and counts reflect the latest cycle. History shows the new counts after each cycle and marks the run as running until the process exits. Earlier cycles remain on the recording timeline. **Refresh** in History picks up changes to an open recording and keeps your playback position.
 
 In the focus view, the mouse wheel scrubs, Shift+wheel or the ← and → keys step one frame, Space plays or pauses, and Esc returns to the grid. When you stop a run with its Stop button, by closing the window or with Ctrl+C, the runner gets time to shut down cleanly before Testudo kills anything.
 
@@ -163,11 +163,13 @@ If the desktop can't open your history, you can still run tests and watch live p
 
 | Environment variable | Default | Effect |
 |---|---|---|
-| `TESTUDO_DATA_DIR` | `~/.local/share/testudo` | Where history and recordings live. |
+| `TESTUDO_DATA_DIR` | `~/.local/share/testudo` | Where history and recordings live. Relative paths start in the directory where you launched Testudo. |
 | `TESTUDO_CONFIG_DIR` | `~/.config/testudo` | Where settings live. |
 | `TESTUDO_KEEP_RUNS` | 200 | Delete whole runs beyond the newest N. |
 | `TESTUDO_MAX_FRAMES_MB` | 5120 | Cap on recorded frames. The oldest runs lose their frames first and keep their results. |
 | `TESTUDO_KEEP_FRAMES` | `all` | `failed` keeps failed attempts even when a retry passes. Shared browser recordings stay available if they covered a failure. Stories with `compareToPrevious` keep their final passing PNG as a baseline until frame or run pruning. |
+
+To apply retention immediately, run `testudo-cli prune [--keep N] [--max-frames-mb N]`. Omitted limits use the settings above. **This deletes data without prompting.** `--keep 0` deletes all finished runs. `--max-frames-mb 0` removes their recordings, including Storybook baselines. Active runs are always skipped.
 
 ### Project config
 

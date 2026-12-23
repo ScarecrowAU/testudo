@@ -224,6 +224,7 @@ priv fn test_row(mut v: ui.View<Action>, d: Desktop, m: Model, t: Case, w: f32) 
     let group = v.open_col(t.id, ui.Box { gap: 3.0 })
     let head = v.open_row("test", ui.Box { align: .Center, gap: 5.0, pad: ui.Insets.xy(3.0, 2.0), style: surface(mut v, CARD, 4.0, 0, true) })
     v.on_click(.OpenTest { run: m.id.clone(), id: t.id.clone() })
+    v.describe(if d.pane.expanded.contains(key) { ui.EXPANDED } else { 0 }, "${t.title}, ${status_label(t.status)}")
     if t.status == "passed" { tick(mut v, GREEN) }
     else { label(mut v, test_icon(t.status), status_color(t.status), 13.0, ui.FACE_BOLD) }
     flex(mut v, "title", t.title, w - 84.0, if t.status == "pending" { DIM } else { BODY }, 12.0)
@@ -289,7 +290,10 @@ priv fn history_stats(mut v: ui.View<Action>, h: History) {
             h: .Fill, pad: ui.Insets.all(7.0), gap: 2.0
             style: surface(mut v, if h.show_flaky && i == 1 { ACTIVE } else { CARD }, 7.0, EDGE, i == 1)
         })
-        if i == 1 { v.on_click(.Flaky) }
+        if i == 1 {
+            v.on_click(.Flaky)
+            v.describe(if h.show_flaky { ui.EXPANDED } else { 0 }, "Flaky tests: ${h.flaky.len()} in the last 50 runs")
+        }
         label(mut v, if i == 0 { "Pass rate" } else if i == 1 { "Flaky tests" } else { "Recent" }, MUTED, 11.0)
         if i < 2 {
             label(mut v, labels[i],
@@ -317,6 +321,8 @@ priv fn history_row(mut v: ui.View<Action>, d: Desktop, r: RunRow, w: f32) {
     let bg = if d.history.player.full.id == r.id { ACTIVE } else { SIDE }
     let entry = v.open_col(r.id, ui.Box { gap: 4.0, pad: ui.Insets.xy(6.0, 7.0), style: surface(mut v, bg, 6.0, 0, true) })
     v.on_click(.Replay(r.id.clone()))
+    v.describe(if d.history.player.full.id == r.id { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },
+        "Replay ${r.label}, ${clock_time(r.start, d.zone)}, ${status_label(r.status)}, ${r.passed} passed, ${r.failed} failed, ${r.skipped} skipped")
     let head = row(mut v, "header", 6.0)
     status_badge(mut v, r.status)
     flex(mut v, "title", r.label, w - 134.0, INK, 12.0, ui.FACE_MEDIUM)

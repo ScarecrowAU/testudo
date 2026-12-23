@@ -72,11 +72,11 @@ priv fn tag_view(mut v: ui.View<Action>, draft: Draft, args: Vec<str>) {
         label(mut v, "${selected.len()} of ${draft.tags.len()} selected", MUTED, 12.0)
         small(mut v, "clear", "Clear all", .Tag(""), .Normal)
         v.end(move search)
-        let needle = std.text.ascii_lower_str(draft.search.trim())
+        let needle = std.text.lower(draft.search.trim())
         let found = false
         for i in 0..draft.tags.len() {
             let tag = draft.tags[i]
-            if !std.text.ascii_lower_str(tag).contains(needle) { continue }
+            if !search_match(needle, tag) { continue }
             check_button(mut v, "tag$i", tag, selected.contains(tag), .Tag(tag.clone()))
             found = true
         }

@@ -43,6 +43,9 @@ pub fn Settings.save(s: Settings) needs { std.sys.Env, std.sys.Fs } fails { Erro
 pub fn Settings.data_dir(s: Settings) -> str needs { std.sys.Fs, std.sys.Env } {
     let base = env("XDG_DATA_HOME", join(env("HOME"), ".local/share"))
     let path = env("TESTUDO_DATA_DIR", s.recordings_dir ?? join(base, "testudo"))
+    // A missing component before ".." can prevent resolution until mkdir.
+    // The visual worker starts in the suite, so even the fallback must be absolute.
+    if !path.is_empty() && !path.starts_with("/") { path = join(std.sys.Fs.resolve(".") ?? "", path) }
     std.sys.Fs.resolve(path) ?? path.clone()
 }
 

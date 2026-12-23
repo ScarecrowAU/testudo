@@ -534,6 +534,49 @@ test "refreshing an open recording picks up new events and frames without moving
     }
 }
 
+priv fn keyboard_press(mut scene: ui.Scene<Action>, mut d: Desktop, id: ui.Id, description: str) fails { Error } {
+    for _i in 0..scene.node_count() {
+        scene.input_with(mut d, .Key { key: .Tab }, test_draw, test_action)
+        if scene.focused() == id { break }
+    }
+    assert scene.focused() == id && scene.focus_visible()
+    scene.input_with(mut d, .Key { key: .Enter }, test_draw, test_action)
+    assert d.actions.len() == 1
+    let tree = scene.a11y.curr
+    let .Some(i) = tree.find(id) else { fail Error { message: "Missing accessible control: $description" } }
+    let node = tree.nodes[i]
+    assert node.role == .Button
+    let start = node.value_at.to_u64()
+    let value = std.text.from_utf8_lossy(tree.bytes.view_of()[start..start + node.value_len.to_u64()])
+    assert value.contains(description)
+}
+
+test "sidebar tests, recordings and flaky results have keyboard actions and accessible descriptions" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let recorder = Recorder { policy: Retention {} }
+        recorder.save(store, sample_recording("first", 100.0, "passed")?)?
+        recorder.save(store, sample_recording("second", 200.0, "failed")?)?
+        let d = Desktop { now: 1000.0 }
+        d.load(store, "second", 1.0)?
+        let scene = ui.Scene.open<Action>(1024, 1320.0, 840.0)
+        scene.prefer(.Instant)
+        paint(mut scene, mut d)
+        let side = ui.key("main").child("body").child("sidebar")
+        let history = side.child("history")
+        keyboard_press(mut scene, mut d, history.child("stats").index(1), "Flaky tests")?
+        assert d.actions.pop()? is .Flaky
+        keyboard_press(mut scene, mut d, history.child("recent").child("first"), "Example")?
+        assert d.actions.pop()? is .Replay("first")
+        keyboard_press(mut scene, mut d, side.child("tests").child("second").index(0).child("t").child("test"), "login")?
+        let .OpenTest { run, id } = d.actions.pop()? else { assert false; return }
+        assert run == "second" && id == "t"
+    }
+}
+
 test "history replay routes tile clicks, scrub drags, frame shortcuts, compare and wheel input" {
     provide { std.sys.Host, SQLite, Posix } {
         let tmp = std.r#test.TempDir.new()?

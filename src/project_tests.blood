@@ -116,3 +116,16 @@ test "settings preserve defaults, round trip and clamp recording limits" {
     let y = settings_from(r#"{"frame_rate":0,"frame_max_px":12}"#)
     assert y.frame_rate == 1 && y.frame_max_px == 160
 }
+
+test "relative recording paths stay anchored to the launcher before their parents exist" {
+    provide { std.sys.Host } {
+        let cwd = std.sys.Fs.resolve(".")?
+        let (pid, nonce) = std.sys.Fs.temp_seed("new")
+        let path = "missing-$pid-$nonce/../history"
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_DATA_DIR", path)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let settings = Settings {}
+            assert std.path.normalize(settings.data_dir()) == join(cwd, "history")
+        }
+    }
+}

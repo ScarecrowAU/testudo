@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { resolve, join } from 'node:path';
+import { resolve, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PNG } from 'pngjs';
 import { chromium } from 'playwright';
@@ -10,10 +10,13 @@ import { chromium } from 'playwright';
 const cli = process.env.TESTUDO_CLI ?? resolve('../../target/debug/testudo-cli');
 const project = mkdtempSync(resolve('.smoke-'));
 const data = join(project, '.history');
+// The CLI starts here, but the visual worker starts in the suite. They must
+// share storage even before the intermediate folder exists.
+const storage = `${relative(process.cwd(), project)}/new/../.history`;
 let conflict = '1', retention = 'all';
 function exec(args, expected = 0, change = '') {
   const result = spawnSync(cli, args, {
-    env: { ...process.env, TESTUDO_DATA_DIR: data, STORYBOOK_DISABLE_TELEMETRY: '1',
+    env: { ...process.env, TESTUDO_DATA_DIR: storage, STORYBOOK_DISABLE_TELEMETRY: '1',
       TESTUDO_KEEP_FRAMES: retention, VITE_CHANGE: change, VITE_REFERENCE: '1', VITE_CONFLICT: conflict },
     encoding: 'utf8', timeout: 90000,
   });
@@ -31,7 +34,7 @@ function configure(id) {
   const storybook = { references: { [id]: 'blue.png' }, comparison: { design: { maxDiffPercent: 0.1 } } };
   writeFileSync(join(project, '.testudo/config.json'), JSON.stringify({ rules: [{ runner: 'vitest', storybook }] }));
 }
-async function viewer(id) {
+async function viewer(id, followUpId, baselineId) {
   const files = exec(['visuals', id]).trim().split('\n');
   const browser = await chromium.launch();
   try {
@@ -98,6 +101,18 @@ async function viewer(id) {
     assert.equal(await page.locator('input[aria-label="Counted colour"]').inputValue(), '#ff33cc');
     await page.click('#restore');
     await page.waitForFunction(() => document.querySelector('#result').textContent.includes('12801/'));
+
+    // The passing retry kept only its baseline PNG. A later review must
+    // still be able to open that render as an exploratory comparison.
+    const followUp = exec(['visuals', followUpId]).trim();
+    await page.goto(pathToFileURL(followUp).href);
+    const option = page.locator('#source option').filter({ hasText: 'Previous run' }).filter({ hasText: baselineId });
+    assert.equal(await option.count(), 1);
+    assert.ok(await option.isEnabled());
+    await page.selectOption('#source', await option.getAttribute('value'));
+    await page.waitForFunction(() => document.querySelector('#result').textContent.startsWith('Exploratory · Pass'));
+    assert.deepEqual(await sample(), [0, 0, 255, 255]);
+    assert.equal(await page.locator('#verdict').innerText(), 'Recorded visual check: Pass');
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 }
@@ -144,7 +159,8 @@ try {
   assert.match(attempts[0].recorded.join(' '), /Fail/);
   assert.ok(readdirSync(join(data, 'runs', retry.id, 'frames')).some(name => name.endsWith('.tfr')));
   retention = 'all';
-  assert.ok(run(0, '', '--', 'Button.stories.jsx').log.includes(`Run ${retry.id}: Pass`));
+  const followUp = run(0, '', '--', 'Button.stories.jsx');
+  assert.ok(followUp.log.includes(`Run ${retry.id}: Pass`));
   assert.match(run(1, 'assert').log, /Original play assertion/);
   assert.match(run(1, 'unstable', '--', '--testTimeout=10000').log, /Unstable story/);
   // Make the design match the changed render exactly. History must still fail.
@@ -156,7 +172,7 @@ try {
   assert.match(exec(['show', independent.id]), /12800\/25600/);
   rmSync(join(project, 'blue.png'));
   assert.match(run(1).log, /blue\.png/);
-  await viewer(c.id);
+  await viewer(c.id, followUp.id, retry.id);
   conflict = '';
   configure('does-not-exist');
   assert.match(run(1).log, /Unmatched Storybook visual checks/);

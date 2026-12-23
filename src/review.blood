@@ -25,14 +25,14 @@ priv struct Review {
 
 pub struct Artifact { id: str, summary: str }
 
-priv fn prior_source(data: str, p: Prior, img: image.Image, policy: Policy) -> Source needs { std.sys.Fs } fails { Error } {
+priv fn prior_source(data: str, run: str, p: Prior, img: image.Image, policy: Policy) -> Source needs { std.sys.Fs } fails { Error } {
     let label = "${p.run} · ${p.status} · ${img.w}×${img.h}"
-    let file = join(visual_folder(data, p.run, p.artifact), "actual.png")
+    let file = prior_image(data, p)
     let reference = png(read_bytes(file) ?? []) catch {
         Error { .. } => return Source { label: "$label · unavailable", time: .Some(p.start) }
     }
     let diff = compare_pixels(reference, img, policy)?
-    let path = "../../${sanitize(p.run)}/frames/visual-${sanitize(p.artifact)}/actual.png"
+    let path = std.path.relative(frames_folder(data, run), file)
     Source { label, time: .Some(p.start), summary: diff.summary.clone(), image: path, mask: std.enc.base64_str(png_bytes(diff.mask)?, .Standard) }
 }
 
@@ -56,7 +56,7 @@ priv fn review_entry(store: Store, run: str, item: Artifact, attempt: u64) -> Re
     let originals = sources.len()
     let policy = policy_for(field(snap.capture, "comparison"), "previous")?
     for prior in visual_history(store.db, snap.identity, run, false)? {
-        sources.push(prior_source(store.data, prior, actual, policy)?)
+        sources.push(prior_source(store.data, run, prior, actual, policy)?)
     }
     Review {
         story: text(snap.capture, "story"), attempt: uint(snap.capture, "attempt"), run: run.clone()

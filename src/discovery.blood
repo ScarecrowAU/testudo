@@ -18,14 +18,19 @@ pub struct Suite {
 }
 
 pub fn Suite.matches(s: Suite, filter: str) -> bool {
-    let f = std.text.ascii_lower_str(filter)
-    f == "all" || f == s.kind || std.text.ascii_lower_str(s.label).contains(f) || std.text.ascii_lower_str(s.id).contains(f)
+    let f = std.text.lower(filter)
+    f == "all" || f == s.kind || std.text.lower(s.label).contains(f) || std.text.lower(s.id).contains(f)
+}
+
+priv fn Suite.resolve(s: Suite, source: Result<Option<Project>, Error>) -> RunConfig needs { std.sys.Fs } fails { Error } {
+    if source is .Err(e) { fail e.clone() }
+    let .Ok(.Some(project)) = source else { return RunConfig {} }
+    project.resolve(s.kind, s.dir)?
 }
 
 pub fn Suite.config_now(s: Suite) -> RunConfig needs { std.sys.Fs, SQLite } fails { Error } {
     if s.kind == "command" { return RunConfig {} }
-    let .Some(project) = Project.find(s.root)? else { return RunConfig {} }
-    project.resolve(s.kind, s.dir)?
+    s.resolve(try Project.find(s.root))?
 }
 
 priv fn is_config(name: str, tool: str) -> bool {
@@ -75,20 +80,54 @@ priv fn resolve_pkg(dir: str, name: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.resolve(std.path.parent(file) ?? "") ?? ""
 }
 
-priv fn browser_cache(dir: str, core: str, setting: str) -> str needs { std.sys.Env } {
-    if setting == "0" { return join(core, ".local-browsers") }
-    if setting != "" { return join(dir, setting) }
-    let home = env("HOME")
-    let base = if std.os.macos() { join(home, "Library/Caches") } else { env("XDG_CACHE_HOME", join(home, ".cache")) }
-    join(base, "ms-playwright")
+priv fn RunConfig.variable(cfg: RunConfig, name: str) -> Option<str> needs { std.sys.Env } {
+    if cfg.vars.get_view(name) is .Some(value) { return .Some(value.to_owned()) }
+    std.sys.Env.var(name)
 }
 
-priv fn missing_chromium(s: Suite, pkg: str, setting: str) -> str needs { std.sys.Fs, std.sys.Env } {
+// Playwright's getFromENV checks the direct variable before npm settings.
+// An explicit empty value suppresses those fallbacks.
+priv fn RunConfig.playwright_var(cfg: RunConfig, name: str) -> Option<str> needs { std.sys.Env } {
+    let key = std.text.ascii_lower_str(name)
+    for candidate in [name.clone(), "npm_config_$key", "npm_package_config_$key"] {
+        if cfg.variable(candidate) is .Some(value) { return .Some(value) }
+    }
+    .None
+}
+
+// Return the directory to check and the PLAYWRIGHT_BROWSERS_PATH to copy.
+// A command run in another shell won't inherit a suite's HOME or INIT_CWD.
+priv fn browser_cache(dir: str, core: str, cfg: RunConfig) -> (str, Option<str>) needs { std.sys.Env } {
+    let setting = cfg.playwright_var("PLAYWRIGHT_BROWSERS_PATH")
+    let path = (setting ?? "").clone()
+    if path == "0" { return (join(core, ".local-browsers"), move setting) }
+    let pin = false
+    if path.is_empty() {
+        let base = if std.os.macos() { "" } else { cfg.variable("XDG_CACHE_HOME") ?? "" }
+        if base.is_empty() {
+            let home = cfg.variable("HOME") ?? ""
+            if home.is_empty() { return ("", .None) }
+            base = join(home, if std.os.macos() { "Library/Caches" } else { ".cache" })
+        }
+        path = join(base, "ms-playwright")
+        pin = cfg.vars.contains("HOME") || (!std.os.macos() && cfg.vars.contains("XDG_CACHE_HOME"))
+    }
+    if !path.starts_with("/") {
+        let initial = cfg.playwright_var("INIT_CWD") ?? ""
+        path = std.path.normalize(join(join(dir, initial), path))
+        pin = pin || !initial.is_empty() || (setting ?? "").is_empty()
+    }
+    if pin { setting = .Some(path.clone()) }
+    (move path, move setting)
+}
+
+priv fn check_chromium(mut s: Suite, pkg: str, cfg: RunConfig) needs { std.sys.Fs, std.sys.Env } {
     let playwright = if pkg.ends_with("/playwright") { pkg.clone() } else { resolve_pkg(pkg, "playwright") }
     let core = resolve_pkg(playwright, "playwright-core")
-    if core.is_empty() { return "" }
+    if core.is_empty() { return }
+    let (cache, setting) = browser_cache(s.dir, core, cfg)
+    if cache.is_empty() { return }
     let data = json(read_text(join(core, "browsers.json")) ?? "") ?? .Null
-    let cache = browser_cache(s.dir, core, setting)
     let revision = ""
     for b in entries(field(data, "browsers")) {
         let name = text(b, "name")
@@ -96,10 +135,14 @@ priv fn missing_chromium(s: Suite, pkg: str, setting: str) -> str needs { std.sy
         let rev = text(b, "revision")
         if rev.is_empty() { continue }
         let file = name.replace("-", "_")
-        if exists(join(cache, "$file-$rev")) { return "" }
+        if exists(join(cache, "$file-$rev")) { return }
         if revision.is_empty() || name == "chromium" { revision = rev.clone() }
     }
-    revision
+    if !revision.is_empty() {
+        let version = if s.version.is_empty() { "" } else { " ${s.version}" }
+        s.warning = "Playwright$version needs Chromium revision $revision, which is missing. Use this suite’s Playwright to install it. pnpx can fetch a different version."
+        s.install = install_command(s.dir, s.bin, setting)
+    }
 }
 
 priv fn install_command(dir: str, bin: str, setting: Option<str>) -> str {
@@ -108,7 +151,7 @@ priv fn install_command(dir: str, bin: str, setting: Option<str>) -> str {
     "cd ${quote(dir)} && $prefix${quote(exe)} install chromium"
 }
 
-priv fn make_suite(root: str, path: str, kind: str) -> Suite needs { std.sys.Fs, std.sys.Env, SQLite } {
+priv fn make_suite(root: str, path: str, kind: str, project: Result<Option<Project>, Error>) -> Suite needs { std.sys.Fs, std.sys.Env } {
     let dir = std.path.parent(path) ?? root.clone()
     let folder = if dir == root { std.path.file_name(dir) ?? dir.clone() } else { std.path.relative(root, dir) }
     let tool = if kind == "playwright" { "Playwright" } else if kind == "vitest" { "Vitest" } else { "Go" }
@@ -130,22 +173,13 @@ priv fn make_suite(root: str, path: str, kind: str) -> Suite needs { std.sys.Fs,
     if !pkg.is_empty() {
         s.version = text(json(read_text(join(pkg, "package.json")) ?? "") ?? .Null, "version")
     }
-    let cfg = s.config_now() catch {
+    let cfg = s.resolve(project) catch {
         Error { message } => {
             s.warning = "$message. Runs won't start until it's fixed."
             return s
         }
     }
-    if kind == "playwright" && !s.bin.is_empty() {
-        let setting: Option<str> = if cfg.vars.get_view("PLAYWRIGHT_BROWSERS_PATH") is .Some(value) {
-            .Some(value.to_owned())
-        } else { std.sys.Env.var("PLAYWRIGHT_BROWSERS_PATH") }
-        let revision = missing_chromium(s, pkg, setting ?? "")
-        if revision != "" {
-            s.warning = "Playwright ${s.version} needs Chromium revision $revision, which is missing. Use this suite’s Playwright to install it. pnpx can fetch a different version."
-            s.install = install_command(dir, s.bin, setting)
-        }
-    }
+    if kind == "playwright" && !s.bin.is_empty() { check_chromium(mut s, pkg, cfg) }
     s
 }
 
@@ -153,6 +187,9 @@ priv fn discover(path: str) -> Vec<Suite> needs { std.sys.Fs, std.sys.Env, SQLit
     let root = std.sys.Fs.resolve(path) ?? path.clone()
     let files: Vec<str> = []
     walk(root, 0, mut files)
+    if files.is_empty() { return [] }
+    // Parse a single config for this scan. Launch still reloads it and its env files.
+    let project = try Project.find(root)
     files.sort()
     let workspaces: Vec<str> = []
     let explicit: Set<str> = Set.new()
@@ -172,9 +209,9 @@ priv fn discover(path: str) -> Vec<Suite> needs { std.sys.Fs, std.sys.Env, SQLit
     for file in files {
         let name = std.path.file_name(file) ?? ""
         if is_config(name, "playwright") {
-            suites.push(make_suite(root, file, "playwright"))
+            suites.push(make_suite(root, file, "playwright", project))
         } else if name == "go.mod" {
-            suites.push(make_suite(root, file, "go"))
+            suites.push(make_suite(root, file, "go", project))
         } else {
             let dir = std.path.parent(file) catch { NotFound { .. } => continue }
             let nested = false
@@ -186,7 +223,7 @@ priv fn discover(path: str) -> Vec<Suite> needs { std.sys.Fs, std.sys.Env, SQLit
                 if !source.contains("test:") && !source.contains("test :") { continue }
             }
             let _ = seen.insert(dir.clone())
-            suites.push(make_suite(root, file, "vitest"))
+            suites.push(make_suite(root, file, "vitest", project))
         }
     }
     suites

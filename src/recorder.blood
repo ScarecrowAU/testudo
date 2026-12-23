@@ -73,15 +73,18 @@ priv fn drop_passing(s: Store, run: str) needs { std.sys.Fs, SQLite } fails { Er
     }
 }
 
-priv fn update_counts(db: Database, run: str) needs { SQLite } fails { Error } {
+// Publish counts at the end of a watch cycle without making the run eligible
+// for cleanup. Only recount on testEnd if it arrived after the summary.
+priv fn update_counts(db: Database, run: str, cycle_ended: bool = false) needs { SQLite } fails { Error } {
     db.exec("""
-        UPDATE runs SET
-          total=max(coalesce(total,0),(SELECT count(*) FROM tests WHERE run_id=?1)),
-          passed=(SELECT count(*) FROM tests WHERE run_id=?1 AND status='passed'),
-          failed=(SELECT count(*) FROM tests WHERE run_id=?1 AND status IN ('failed','timedOut')),
-          skipped=(SELECT count(*) FROM tests WHERE run_id=?1 AND status='skipped')
-        WHERE id=?1 AND status!='running'
-        """, [run.clone()])?
+        UPDATE runs SET (total,passed,failed,skipped) = (
+          SELECT max(coalesce(runs.total,0),count(*)),
+            count(*) FILTER (WHERE status='passed'),
+            count(*) FILTER (WHERE status IN ('failed','timedOut')),
+            count(*) FILTER (WHERE status='skipped')
+          FROM tests WHERE run_id=?1
+        ) WHERE id=?1 AND (status!='running' OR ?2='1')
+        """, [run.clone(), if cycle_ended { "1" } else { "0" }])?
 }
 
 priv fn Pending.close_page(mut pending: Pending, r: Recorder, s: Store, run: str, page: str, at: str) needs { SQLite } fails { Error } {
@@ -95,11 +98,10 @@ priv fn Pending.close_page(mut pending: Pending, r: Recorder, s: Store, run: str
 }
 
 priv fn final_status(reported: str, event: std.json.Value) -> str {
+    // Reporters can announce success before a failing teardown or process exit.
+    if failed(reported) || reported == "interrupted" { return reported.clone() }
     let code = field(event, "code")
-    match reported {
-        "passed" | "failed" | "interrupted" | "timedout" => reported.clone()
-        _ => if code.is_null() { "killed" } else if (code.as_u64() ?? 1) == 0 { "passed" } else { "failed" }
-    }
+    if code.is_null() { "killed" } else if (code.as_u64() ?? 1) == 0 { "passed" } else { "failed" }
 }
 
 priv fn Pending.finish_run(mut pending: Pending, r: Recorder, s: Store, m: Message, at: str) needs { SQLite } fails { Error } {
@@ -121,7 +123,7 @@ priv fn Pending.derive_event(mut pending: Pending, r: Recorder, s: Store, m: Mes
             UPDATE runs SET label=json_extract(?2,'$.label'),runner=json_extract(?2,'$.runner'),
               cwd=json_extract(?2,'$.cwd'),args=coalesce(json_extract(?2,'$.args'),'[]'),started_at=?3 WHERE id=?1
             """, [id, raw, at.clone()])?
-        "runBegin" => s.db.exec("UPDATE runs SET total=json_extract(?2,'$.totalTests') WHERE id=?1", [id, raw])?
+        "runBegin" => s.db.exec("UPDATE runs SET total=json_extract(?2,'$.totalTests'),passed=0,failed=0,skipped=0 WHERE id=?1", [id, raw])?
         "testQueued" | "testBegin" => s.db.exec("""
             INSERT INTO tests(run_id,test_id,title,title_path,file,line,project,started_at)
             VALUES (?1,json_extract(?2,'$.testId'),json_extract(?2,'$.title'),
@@ -143,14 +145,17 @@ priv fn Pending.derive_event(mut pending: Pending, r: Recorder, s: Store, m: Mes
                     error=json_extract(?2,'$.error'),ended_at=?3
                 WHERE run_id=?1 AND test_id=json_extract(?2,'$.testId')
                 """, [id, raw, at.clone()])?
-            update_counts(s.db, m.run)?
+            update_counts(s.db, m.run, pending.reported.contains(m.run))?
         }
         "pageOpened" => s.db.exec("""
             INSERT OR REPLACE INTO pages(run_id,page_id,test_id,browser,opened_at)
             VALUES(?1,json_extract(?2,'$.pageId'),json_extract(?2,'$.testId'),json_extract(?2,'$.browser'),?3)
             """, [id, raw, at.clone()])?
         "pageClosed" => pending.close_page(r, s, m.run, text(m.obj, "pageId"), at)?
-        "runEnd" => pending.reported.insert(id, text(m.obj, "status"))
+        "runEnd" => {
+            update_counts(s.db, id, true)?
+            pending.reported.insert(id, text(m.obj, "status"))
+        }
         "processExited" => pending.finish_run(r, s, m, at)?
         _ => ()
     }

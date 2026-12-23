@@ -33,10 +33,22 @@ priv fn resource(kind: str) -> str {
     }
 }
 
+// Ignore a zero count only for the word it qualifies. A summary can contain
+// both "0 errors" and "2 failed", or several counts on the same line.
+priv fn failure_word(text: str, word: str) -> bool {
+    let start: u64 = 0
+    while start < text.len() {
+        let at = text.find_from(word, start) catch { NotFound { .. } => return false }
+        if at < 2 || text.byte(at - 1) != ' ' || text.byte(at - 2) != '0' ||
+           (at > 2 && std.text.is_ascii_alnum(text.byte(at - 3))) { return true }
+        start = at + word.len()
+    }
+    false
+}
+
 priv fn looks_failed(s: str) -> bool {
     let text = std.text.ascii_lower_str(s)
-    if text.contains(" 0 failed") || text.contains("(0 failed") || text.contains("0 errors") { return false }
-    text.contains("error") || text.contains("failed") || text.contains("panicked") || text.contains("exception") ||
+    failure_word(text, "error") || failure_word(text, "failed") || text.contains("panicked") || text.contains("exception") ||
         text.contains("✘") || text.trim_start().starts_with("×") || text.contains("timed out") || text.contains("timeout of")
 }
 
@@ -55,7 +67,7 @@ priv fn trace_cmp(a: Trace, b: Trace, key: str) -> Ordering {
 }
 
 priv fn search_match(query: str, text: str) -> bool {
-    query.is_empty() || std.text.ascii_lower_str(text).contains(query)
+    query.is_empty() || std.text.lower(text).contains(query)
 }
 
 priv fn count_filter(mut data: Traces, key: str) {
@@ -99,7 +111,7 @@ priv fn trace_lines(mut data: Traces, lines: Vec<Line>, t: Table, query: str) {
 
 priv fn traces(m: Model, page: Option<u64>, t: Table) -> Traces {
     let data = Traces {}
-    let query = std.text.ascii_lower_str(t.search.trim())
+    let query = std.text.lower(t.search.trim())
     if t.tab == "Output" {
         trace_lines(mut data, m.lines, t, query)
     } else if page is .Some(n) {

@@ -42,6 +42,13 @@ priv struct Prior {
     start: f64
 }
 
+priv fn prior_image(data: str, p: Prior) -> str needs { std.sys.Fs } {
+    let dir = visual_folder(data, p.run, p.artifact)
+    // Failed-only retention moves the PNG before removing the review directory.
+    let retained = "$dir.baseline.png"
+    if exists(retained) { retained } else { join(dir, "actual.png") }
+}
+
 priv fn visual_history(db: Database, identity: str, run: str, passing: bool) -> Vec<Prior> needs { SQLite } fails { Error } {
     if db.scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='visuals'")? == "0" { return [] }
     let before = std.num.parse_u64(run.split("-")[0]) catch { _ => fail Error { message: "Invalid run timestamp: $run" } }
@@ -70,11 +77,7 @@ priv fn select_prior(data: str, identity: str, run: str) -> (str, str) needs { S
     defer db.close()
     let rows = visual_history(db, identity, run, true)?
     if rows.is_empty() { return ("", "") }
-    let p = rows[0].clone()
-    let dir = visual_folder(data, p.run, p.artifact)
-    // A failed cleanup can leave the review directory behind after the move.
-    let retained = "$dir.baseline.png"
-    (p.run.clone(), if exists(retained) { retained } else { join(dir, "actual.png") })
+    (rows[0].run.clone(), prior_image(data, rows[0]))
 }
 
 // Freeze even a negative lookup. Retries must use the same baseline if

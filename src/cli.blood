@@ -19,14 +19,34 @@ priv const USAGE: str = """
     Retention: TESTUDO_KEEP_RUNS (200), TESTUDO_MAX_FRAMES_MB (5120), TESTUDO_KEEP_FRAMES=all|failed.
     """
 
-priv fn value_after(args: Vec<str>, key: str, fallback: str) -> str fails { Error } {
-    let i = args.index_of(key) catch { NotFound { .. } => return fallback.clone() }
-    args.get(i + 1) catch { NotFound { .. } => fail Error { message: "Expected a value after $key" } }
+priv fn numeric_value(args: Vec<str>, i: u64) -> u64 fails { Error } {
+    let key = args[i]
+    let s = args.get(i + 1) catch { NotFound { .. } => fail Error { message: "Expected a value after $key" } }
+    std.num.parse_u64(s) catch { _ => fail Error { message: "Expected a nonnegative integer after $key" } }
 }
 
 priv fn numeric_arg(args: Vec<str>, key: str, fallback: u64) -> u64 fails { Error } {
-    let s = value_after(args, key, "$fallback")?
-    std.num.parse_u64(s) catch { _ => fail Error { message: "Expected a nonnegative integer after $key" } }
+    let i = args.index_of(key) catch { NotFound { .. } => return fallback }
+    numeric_value(args, i)?
+}
+
+// Validate the entire deletion request before opening the store. Ignoring
+// a misspelled limit would silently apply the configured retention policy.
+priv fn prune_policy(args: Vec<str>) -> Retention needs { std.sys.Env } fails { Error } {
+    let policy = Retention.load()
+    let seen: Set<str> = Set.new()
+    let i: u64 = 1
+    while i < args.len() {
+        let key = args[i]
+        if !seen.insert(key.clone()) { fail Error { message: "Duplicate prune option: $key" } }
+        match key {
+            "--keep" => policy.runs = numeric_value(args, i)?
+            "--max-frames-mb" => policy.frame_mb = numeric_value(args, i)?
+            _ => fail Error { message: "Unknown prune option: $key. Use --keep N or --max-frames-mb N." }
+        }
+        i += 2
+    }
+    policy
 }
 
 priv fn print_suites(suites: Vec<Suite>) needs { std.sys.Stdio, std.sys.Process } {
@@ -218,20 +238,20 @@ priv fn cli_dispatch(args: Vec<str>) -> u8 needs { std.sys.Host, SQLite, Posix }
         "update" => cli_update(args, settings.update_channel)?
         "suites" if !id.is_empty() => print_suites(discover(id))
         "run" => return cli_run(invocation(args.slice(1, args.len()))?, data, settings)?
-        "history" | "show" | "visuals" | "prune" => {
+        "prune" => {
+            let policy = prune_policy(args)?
+            let store = Store.open(data)?
+            defer store.close()
+            let report = store.prune(policy)?
+            out("deleted ${report.runs} runs and ${report.recordings} recordings; frames now take ${decimal(report.bytes.to_f64() / 1048576.0)} MB")
+        }
+        "history" | "show" | "visuals" => {
             let store = Store.open(data)?
             defer store.close()
             match command {
                 "history" => print_history(store, numeric_arg(args, "--limit", 20)?)?
                 "show" if !id.is_empty() => print_run(store, id)?
                 "visuals" if !id.is_empty() => print_visuals(store, id, args.get(2) ?? "")?
-                "prune" => {
-                    let policy = Retention.load()
-                    policy.runs = numeric_arg(args, "--keep", policy.runs)?
-                    policy.frame_mb = numeric_arg(args, "--max-frames-mb", policy.frame_mb)?
-                    let report = store.prune(policy)?
-                    out("deleted ${report.runs} runs and ${report.recordings} recordings; frames now take ${decimal(report.bytes.to_f64() / 1048576.0)} MB")
-                }
                 _ => { warn(USAGE); return 2 }
             }
         }
