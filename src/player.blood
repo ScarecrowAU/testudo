@@ -85,8 +85,8 @@ priv fn run_timeline(mut v: ui.View<Action>, r: Replay, width: f32) {
 
 priv fn page_timeline(mut v: ui.View<Action>, m: Model, page: Page, p: Player, w: f32) {
     v.canvas_styled("timeline", ui.Size { w, h: 42.0 }, surface(mut v, CARD, 5.0)) { mut c, _ =>
-        if m.test_no(page.test_id) is .Some(j) {
-            for step in m.tests[j].steps_for(page).view_of() {
+        if m.page_case(page) is .Some(t) {
+            for step in t.steps_for(page).view_of() {
                 let finish = if step.end > 0.0 { step.end } else { p.end }
                 if finish < p.start || step.at > p.end { continue }
                 let x = timeline_x(p, step.at, w)
@@ -178,16 +178,14 @@ priv fn player_column(mut v: ui.View<Action>, d: Desktop, m: Model, p: Page, w: 
     let group = v.open_col("player", ui.Box { h: .Fill, gap: 7.0, pad: ui.Insets.all(12.0) })
     let top = row(mut v, "head", 10.0)
     button(mut v, "back", "← All pages", .Back)
-    let case_no = m.test_no(p.test_id)
-    let name = if case_no is .Some(j) { m.tests[j].title.clone() } else { p.id.clone() }
+    let name = if m.page_case(p) is .Some(t) { t.title.clone() } else { p.id.clone() }
     flex(mut v, "title", name, w - (if d.replay { 270.0 } else { 122.0 }), INK, 16.0, ui.FACE_SEMIBOLD)
     if d.replay { export_controls(mut v, d, m.id, p.id) }
     v.end(move top)
     let meta = row(mut v, "metadata")
     status_badge(mut v, m.page_status(p))
     if w > 465.0 { mono(mut v, p.browser, MUTED, 11.0) }
-    if case_no is .Some(j) {
-        let t = m.tests[j]
+    if m.page_case(p) is .Some(t) {
         let note = t.note_for(p)
         let source = if note.is_empty() { "${std.path.file_name(t.file) ?? t.file.clone()}:${t.line}" } else { note.clone() }
         flex(mut v, "source", source, w - (if w > 465.0 { 336.0 } else { 265.0 }), if note.is_empty() { MUTED } else { GOLD }, 11.0)

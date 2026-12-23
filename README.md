@@ -13,7 +13,7 @@ Testudo is a native test runner written in [Blood](https://github.com/anomalyco/
 | Test system | Status | Live browser view | Re-run one test | Tested with |
 |---|---|:---:|:---:|---|
 | [Playwright Test](https://playwright.dev) | ✅ Supported | ✅ | ✅ | 1.60, 1.64 |
-| [Vitest](https://vitest.dev) 3+ | ✅ Supported | ✅ ¹ | ✅ | 4.1 |
+| [Vitest](https://vitest.dev) 3+ | ✅ Supported | ✅ ¹ | ✅ | 3.0–3.2, 4.1 |
 | [Storybook](https://storybook.js.org) | ✅ Supported ² | ✅ | ✅ | addon-vitest |
 | [Jest](https://jestjs.io) | 🗓️ Planned | — | | |
 | [Bun](https://bun.sh/docs/cli/test) | 🗓️ Planned | — | | |
@@ -118,9 +118,11 @@ Suites run one at a time. **Run all** queues them, and so does ▶ while a run i
 
 In the live view, the sidebar lists each run with its counts and the tests running right now; click a run to show its results in the grid. Tests that open no browser page get a tile with their output and error instead. API tests and setup projects get a tile per test, and plain Vitest gets a tile per test file. Click such a tile to read its whole log. **Hide completed** leaves completed tests out of the grid, except failures. Untick it to bring them back.
 
-Click a test in the sidebar to open its page or log and see its last 20 results, oldest first. For long logs, **Read full log** loads the recorded output, including earlier attempts, in pages of 200 lines. If recording is disabled, only the latest 2,000 lines of the current attempt are available.
+Click a test in the sidebar to open its page or log and see its last 20 results, oldest first. For long logs, **Read full log** loads the recorded output, including earlier attempts, in pages of 200 lines. New output appears automatically in Live and when you refresh History, keeping your current page. If recording is disabled, only the latest 2,000 lines of the current attempt are available.
 
-A finished run’s **Re-run** button runs its suite again with the original arguments. Use **Re-run test** on a browser page or in a test log to run just that test. Testudo keeps the runner options and selects the test by project, file, line and full name, so parameterized cases on the same line can run separately. It runs repeated Playwright tests once. From a browser page, Testudo follows the new page and keeps any comparison. Each retry’s recording shows the steps and result of that attempt.
+A finished run’s **Re-run** button runs its suite again with the original arguments. Use **Re-run test** on a browser page or in a test log to run just that test. For a shared Vitest browser page, click the test in the sidebar to open its log.
+
+Testudo keeps the runner options and selects the test by project, file and full name, so parameterized cases on the same line can run separately. It also matches the source line for Playwright and Node-based Vitest tests. Vitest browser mode, including Storybook, can change line numbers when it transforms a file. Testudo runs repeated Playwright tests once. From a browser page, it follows the new page and keeps any comparison. Each retry’s recording shows the steps and result of that attempt.
 
 In Vitest watch mode, the test list and counts reflect the latest cycle. Earlier cycles remain on the recording timeline. **Refresh** in History picks up changes to an open recording and keeps your playback position.
 
@@ -165,7 +167,7 @@ If the desktop can't open your history, you can still run tests and watch live p
 | `TESTUDO_CONFIG_DIR` | `~/.config/testudo` | Where settings live. |
 | `TESTUDO_KEEP_RUNS` | 200 | Delete whole runs beyond the newest N. |
 | `TESTUDO_MAX_FRAMES_MB` | 5120 | Cap on recorded frames. The oldest runs lose their frames first and keep their results. |
-| `TESTUDO_KEEP_FRAMES` | `all` | `failed` drops passing recordings and review pairs. Stories with `compareToPrevious` keep their final passing PNG as a baseline until frame or run pruning. |
+| `TESTUDO_KEEP_FRAMES` | `all` | `failed` keeps failed attempts even when a retry passes. Shared browser recordings stay available if they covered a failure. Stories with `compareToPrevious` keep their final passing PNG as a baseline until frame or run pruning. |
 
 ### Project config
 

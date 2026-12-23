@@ -114,6 +114,19 @@ test "Vitest reporter injection respects overrides and preserves the subcommand"
         ["run", "--reporter=default", "--reporter=/a/vitest-reporter.mjs", "--includeTaskLocation", "--workspace", "other.ts"]
 }
 
+test "Vitest commands precede project defaults, filters and runner separators" {
+    let suite = Suite { dir: "/a", root: "/a", label: "a", id: "a", kind: "vitest" }
+    for command in ["run", "watch", "dev", "related", "bench"] {
+        let args = merge_args("vitest", ["--retry=2", "--", "project"], [command.clone(), "cart", "--", "tail"])?
+        assert args == [command.clone(), "--retry=2", "cart", "--", "project", "tail"]
+        assert runner_args(suite, args, "/a")[0] == command
+    }
+    assert merge_args("vitest", ["watch", "--retry=2"], ["run", "--retry=0"])? == ["run", "--retry=0"]
+    assert merge_args("vitest", ["watch", "--retry=2"], ["--project", "run"])? == ["watch", "--retry=2", "--project", "run"]
+    assert merge_args("vitest", ["--project", "watch"], ["--", "related"])? == ["--project", "watch", "--", "related"]
+    assert merge_args("playwright", ["--retries=2"], ["watch"])? == ["--retries=2", "watch"]
+}
+
 test "Vitest can load a portable install whose path contains URL delimiters" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?

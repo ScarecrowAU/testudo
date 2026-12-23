@@ -38,8 +38,7 @@ priv fn runner_args(s: Suite, args: Vec<str>, adapters: str) -> Vec<str> {
         result.push("test")
         if config { result.push("-c"); result.push(s.config.clone()) }
     } else {
-        let commands: Vec<str> = ["run", "watch", "dev", "related", "bench"]
-        if !args.is_empty() && commands.contains(args[0]) {
+        if vitest_command(args) {
             result.push(args[0].clone())
             skip = 1
         } else { result.push("run") }
@@ -73,6 +72,13 @@ pub fn Launch.prepare(s: Suite, user: Vec<str>, adapters: str, single: bool = fa
     for key in cfg.vars.keys_view() {
         vars.insert(key.clone(), cfg.vars.get(key) ?? "")
         names.push(key.clone())
+    }
+    // Vitest treats even an absolute filename as a substring filter. Only
+    // tighten it for a single case; leave ordinary suite filters untouched.
+    let _ = vars.remove("TESTUDO_VITEST_RERUN")
+    if single && s.kind == "vitest" {
+        let selection: Vec<str> = [args[0].clone(), option_value(options(s.kind, args), "--project")]
+        vars.insert("TESTUDO_VITEST_RERUN", std.json.encode(selection))
     }
     let bin = s.bin.clone()
     if s.kind != "command" {

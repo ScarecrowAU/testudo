@@ -9,7 +9,10 @@ priv fn capture_for(key: str, attempt: u64 = 1) -> std.json.Value fails { Error 
 }
 
 priv fn capture_event(id: str, at: f64, v: Verdict) -> Message fails { Error } {
-    let raw = "{\"type\":\"visualComparison\",\"testId\":\"t\",\"artifact\":${obj_string(v.artifact)},\"identity\":${obj_string(v.identity)},\"summary\":${obj_string(v.summary)}}"
+    let raw = """
+        {"type":"visualComparison","testId":"t","artifact":${obj_string(v.artifact)},
+         "identity":${obj_string(v.identity)},"summary":${obj_string(v.summary)},"passed":${v.passed}}
+        """
     Message.event(id, at, raw)?
 }
 
@@ -71,6 +74,40 @@ test "failed-only retention saves only the passing baseline and no-record report
         let b = evaluate(data, "20-1", data, false, capture_for("two")?, img, img)?
         assert b.passed && b.summary.contains("Run 10-1: Pass")
         assert (try report(s, "10-1", visual_groups(s, "10-1")?[0].items, "/*CAPTURES*/")).is_err()
+    }
+}
+
+test "failed-only retention keeps a failed visual attempt reviewable and seeds history with the passing retry" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let red = png_bytes(solid(2, 2, 0xff0000ff))?
+        let blue = png_bytes(solid(2, 2, 0xffff0000))?
+        save_capture(s, "10-1", 10.0, evaluate(s.data, "10-1", "", true, capture_for("seed")?, red, red)?)?
+        let id = "20-1"
+        let first = evaluate(s.data, id, s.data, true, capture_for("retry")?, red, blue)?
+        let last = evaluate(s.data, id, s.data, true, capture_for("retry", 2)?, red, red)?
+        assert !first.passed && last.passed
+        let batch = sample_recording(id, 20.0, "passed")?
+        // Vitest reuses a browser page with no test ID for both attempts.
+        batch[3] = Message.event(id, 23.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
+        batch.insert(6, capture_event(id, 25.2, first)?)?
+        batch.insert(7, capture_event(id, 25.4, last)?)?
+        let r = Recorder { policy: Retention { failed_only: true } }
+        r.save(s, batch)?
+        let failed_dir = visual_folder(s.data, id, first.artifact)
+        let passed_dir = visual_folder(s.data, id, last.artifact)
+        assert exists(frame_path(s.data, id, "p"))
+        assert read_bytes(join(failed_dir, "actual.png"))? == blue && !exists("$failed_dir.baseline.png")
+        assert !exists(passed_dir) && read_bytes("$passed_dir.baseline.png")? == red
+        let review = report(s, id, visual_groups(s, id)?[0].items, "/*CAPTURES*/")?
+        let items = entries(json(read_text(review)?)?)
+        assert items.len() == 1 && uint(items[0], "attempt") == 1
+        assert text(items[0], "actual") == "visual-retry-1/actual.png"
+        let next = evaluate(s.data, "30-1", "", false, capture_for("next")?, red, red)?
+        assert next.passed && next.summary.contains("Run 20-1: Pass")
     }
 }
 

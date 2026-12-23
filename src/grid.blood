@@ -117,8 +117,8 @@ priv fn grid_cell(mut v: ui.View<Action>, d: Desktop, m: Model, tile: Tile, i: u
                 if !d.replay && page.closed == 0.0 { badge(mut v, "live", "● LIVE", RED) }
             }
         }
-        if m.test_no(page.test_id) is .Some(t) {
-            let note = m.tests[t].note_for(page)
+        if m.page_case(page) is .Some(t) {
+            let note = t.note_for(page)
             if !note.is_empty() { path = note }
         }
     } else {

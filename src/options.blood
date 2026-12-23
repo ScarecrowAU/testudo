@@ -163,6 +163,14 @@ priv fn without_selectors(kind: str, args: Vec<str>) -> Vec<str> fails { Error }
     result
 }
 
+priv fn vitest_command(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    match args[0] {
+        "run" | "watch" | "dev" | "related" | "bench" => true
+        _ => false
+    }
+}
+
 priv fn merge_args(kind: str, project: Vec<str>, user: Vec<str>) -> Vec<str> fails { Error } {
     let project_opts = options(kind, project)
     let user_opts = options(kind, user)
@@ -172,16 +180,22 @@ priv fn merge_args(kind: str, project: Vec<str>, user: Vec<str>) -> Vec<str> fai
         fail Error { message: "Conflicting grep filters. Remove the grep from .testudo/config.json or the run arguments." }
     }
     let result: Vec<str> = []
+    // Vitest only recognises a command at the start. An explicit command
+    // replaces the project's default; operands and positional tails stay put.
+    let command = kind == "vitest" && vitest_command(user)
+    let start: u64 = 0
+    if command { result.push(user[0].clone()); start = 1 }
     for o in project_opts {
+        if command && o.start == 0 && vitest_command(project) { continue }
         if kind == "vitest" && vitest_scalar(o.name) && has_option(user_opts, o.name) { continue }
         extend_args(mut result, project, o.start, o.end)
     }
     let split = split_at_dash(project)
     if split == project.len() {
-        extend_args(mut result, user, 0, user.len())
+        extend_args(mut result, user, start, user.len())
     } else {
         let end = split_at_dash(user)
-        extend_args(mut result, user, 0, end)
+        extend_args(mut result, user, start, end)
         extend_args(mut result, project, split, project.len())
         if end < user.len() { extend_args(mut result, user, end + 1, user.len()) }
     }

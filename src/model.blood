@@ -65,6 +65,9 @@ pub struct Page {
     id: str
     test_id: str = ""
     attempt: u64 = 0
+    priv cycle_status: str = ""
+    priv past_test: Option<u64> = .None
+    priv shared_failure: bool = false
     browser: str = ""
     opened: f64
     closed: f64 = 0.0
@@ -97,6 +100,7 @@ pub struct Model {
     lines: Vec<Line> = []
     priv test_index: Map<str, u64> = Map.new()
     priv page_index: Map<str, u64> = Map.new()
+    priv past_tests: Vec<Case> = []
     priv next_seq: u64 = 0
 }
 
@@ -104,6 +108,52 @@ priv fn failed(status: str) -> bool { status == "failed" || status == "timedOut"
 
 pub fn Model.test_no(m: Model, id: str) -> Option<u64> { m.test_index.lookup(id) }
 pub fn Model.page_no(m: Model, id: str) -> Option<u64> { m.page_index.lookup(id) }
+
+// Watch mode reuses test IDs. Save one copy of the case behind each group
+// of pages, without retaining the old cycle's terminal previews or test list.
+priv fn Model.archive_cycle(mut m: Model) {
+    let saved: Map<str, u64> = Map.new()
+    for p in mut m.pages {
+        if !p.cycle_status.is_empty() { continue }
+        // Vitest can reuse an open, unassociated browser for the next edit.
+        if p.test_id.is_empty() && p.closed == 0.0 { continue }
+        p.cycle_status = m.status.clone()
+        let id = p.test_id.clone()
+        let .Some(j) = m.test_index.lookup(id) else { continue }
+        if !saved.contains(id) {
+            let t = std.mem.replace(mut m.tests[j], Case { id: "", title: "" })
+            t.lines = []
+            saved.insert(id.clone(), m.past_tests.len())
+            m.past_tests.push(move t)
+        }
+        p.past_test = saved.lookup(id)
+    }
+    m.tests.clear()
+    m.test_index.clear()
+}
+
+// A shared recording may span a failed visual check, a passing retry and
+// several watch cycles. No single test ID identifies the frames to keep.
+priv fn Model.mark_shared_failure(mut m: Model) {
+    for p in mut m.pages {
+        if p.test_id.is_empty() && p.cycle_status.is_empty() { p.shared_failure = true }
+    }
+}
+
+pub fn Model.page_case(m: Model, p: Page) -> Option<view Case> from { m } {
+    if p.past_test is .Some(i) { return m.past_tests.get_view(i) }
+    if p.cycle_status.is_empty() && m.test_no(p.test_id) is .Some(i) { return m.tests.get_view(i) }
+    .None
+}
+
+priv fn page_for_test(m: Model, id: str) -> str {
+    let i = m.pages.len()
+    while i > 0 {
+        i -= 1
+        if m.pages[i].cycle_status.is_empty() && m.pages[i].test_id == id { return m.pages[i].id.clone() }
+    }
+    ""
+}
 
 priv fn push_limited<T>(mut rows: Vec<T>, move item: T, cap: u64 = 5000) {
     if rows.len() >= cap { let _ = rows.try_remove(0) }
@@ -120,8 +170,10 @@ pub fn Page.url_at(p: Page, at: f64) -> str {
 }
 
 pub fn Model.page_status(m: Model, p: Page) -> str {
-    if p.closed == 0.0 { return "running" }
-    if m.test_no(p.test_id) is .Some(i) { return m.tests[i].status_for(p) }
+    if p.closed == 0.0 && p.cycle_status.is_empty() { return "running" }
+    if m.page_case(p) is .Some(t) { return t.status_for(p) }
+    if p.shared_failure { return "failed" }
+    if !p.cycle_status.is_empty() { return p.cycle_status.clone() }
     if m.end > 0.0 { return m.status.clone() }
     "closed"
 }
@@ -273,6 +325,7 @@ pub fn Model.apply(mut m: Model, event: Message) {
     }
     let id = text(event.obj, "testId")
     if !id.is_empty() {
+        if kind == "visualComparison" && !flag(event.obj, "passed", true) { m.mark_shared_failure() }
         if (kind == "testBegin" || kind == "testQueued") && !m.test_index.contains(id) {
             m.test_index.insert(id.clone(), m.tests.len())
             m.tests.push(Case {
@@ -298,16 +351,15 @@ pub fn Model.apply(mut m: Model, event: Message) {
             m.user = (try string_list(field(event.obj, "userArgs"))).ok()
         }
         "runBegin" => {
-            if m.status != "running" {
-                // A new watch cycle may reuse IDs for different tests.
-                m.tests.clear()
-                m.test_index.clear()
-            }
+            if m.status != "running" { m.archive_cycle() }
             m.status = "running"
             m.cycle = seq
             m.total = uint(event.obj, "totalTests")
         }
-        "runEnd" => m.status = text(event.obj, "status", "failed")
+        "runEnd" => {
+            m.status = text(event.obj, "status", "failed")
+            if failed(m.status) { m.mark_shared_failure() }
+        }
         "processExited" => {
             m.status = final_status(m.status, event.obj)
             m.finish(at)
@@ -398,10 +450,10 @@ priv fn grid_tiles(m: Model, at: f64, hide_completed: bool) -> Vec<Tile> {
     let tiles: Vec<Tile> = []
     let paged: Set<str> = Set.new()
     for page in m.pages {
-        let _ = paged.insert(page.test_id.clone())
+        if page.cycle_status.is_empty() { let _ = paged.insert(page.test_id.clone()) }
         let status = m.page_status(page)
-        if hide_completed && page.closed > 0.0 && !failed(status) { continue }
-        let title = if m.test_no(page.test_id) is .Some(i) { m.tests[i].title.clone() } else { page.id.clone() }
+        if hide_completed && (page.closed > 0.0 || !page.cycle_status.is_empty()) && !failed(status) { continue }
+        let title = if m.page_case(page) is .Some(t) { t.title.clone() } else { page.id.clone() }
         tiles.push(Tile { title, status, page: page.id.clone() })
     }
     // A Vitest workspace can run Node and browser projects together. Only

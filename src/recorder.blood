@@ -21,6 +21,13 @@ pub struct Recorder {
     problem: str = ""
 }
 
+// Frame appends persist outside SQLite. Stage only the small amount of
+// metadata tied to database changes; a rollback leaves the indexes usable.
+priv struct Pending {
+    reported: Map<str, str>
+    closed: Vec<str> = []
+}
+
 priv fn visual_folder(data: str, run: str, artifact: str) -> str {
     join(frames_folder(data, run), "visual-${sanitize(artifact)}")
 }
@@ -42,20 +49,28 @@ priv fn discard_review(data: str, run: str, artifact: str, last: bool) needs { s
 }
 
 priv fn passing_reviews(s: Store, run: str) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    // The tests table describes the final retry. Decide which pairs to
+    // discard from the verdict emitted for each individual capture.
     s.db.rows("""
-        SELECT artifact,v.rowid=max(v.rowid) OVER (PARTITION BY test_id)
-        FROM visuals v JOIN tests USING(run_id,test_id) WHERE run_id=? AND status='passed'
+        WITH attempts AS (
+          SELECT artifact,v.rowid=max(v.rowid) OVER (PARTITION BY test_id) AS final
+          FROM visuals v JOIN tests USING(run_id,test_id) WHERE run_id=?1 AND status='passed'
+        )
+        SELECT artifact,final FROM attempts WHERE artifact IN (
+          SELECT json_extract(json,'$.artifact') FROM events
+          WHERE run_id=?1 AND json_extract(json,'$.type')='visualComparison' AND json_type(json,'$.passed')='true'
+        )
         """, [run.clone()])?
 }
 
 priv fn drop_passing(s: Store, run: str) needs { std.sys.Fs, SQLite } fails { Error } {
     for a in passing_reviews(s, run)? { discard_review(s.data, run, a[0], a[1] == "1")? }
-    let pages = s.db.rows("""
-        SELECT page_id FROM pages p JOIN runs r ON r.id=p.run_id LEFT JOIN tests t USING(run_id,test_id)
-        WHERE p.run_id=? AND (t.status NOT IN ('failed','timedOut','interrupted')
-            OR (t.status IS NULL AND r.status='passed'))
-        """, [run.clone()])?
-    for p in pages { remove_file(frame_path(s.data, run, p[0]))? }
+    if s.db.scalar("SELECT 1 FROM pages WHERE run_id=? LIMIT 1", [run.clone()])?.is_empty() { return }
+    let m = s.page_model(run)?
+    for p in m.pages {
+        let status = m.page_status(p)
+        if status == "passed" || status == "skipped" { remove_file(frame_path(s.data, run, p.id))? }
+    }
 }
 
 priv fn update_counts(db: Database, run: str) needs { SQLite } fails { Error } {
@@ -69,13 +84,14 @@ priv fn update_counts(db: Database, run: str) needs { SQLite } fails { Error } {
         """, [run.clone()])?
 }
 
-priv fn close_page(mut r: Recorder, s: Store, run: str, page: str, at: str) needs { SQLite } fails { Error } {
+priv fn Pending.close_page(mut pending: Pending, r: Recorder, s: Store, run: str, page: str, at: str) needs { SQLite } fails { Error } {
     let path = frame_path(s.data, run, page)
-    let count = if r.recordings.remove(path) is .Some(rec) { rec.frames.len() } else { 0 }
+    let count = if r.recordings.get_view(path) is .Some(rec) { rec.frames.len() } else { 0 }
     s.db.exec("""
         UPDATE pages SET closed_at=coalesce(closed_at,?3), frames=max(frames,cast(?4 AS INTEGER))
         WHERE run_id=?1 AND page_id=?2
         """, [run.clone(), page.clone(), at.clone(), "$count"])?
+    pending.closed.push(move path)
 }
 
 priv fn final_status(reported: str, event: std.json.Value) -> str {
@@ -86,10 +102,10 @@ priv fn final_status(reported: str, event: std.json.Value) -> str {
     }
 }
 
-priv fn finish_run(mut r: Recorder, s: Store, m: Message, at: str) needs { SQLite } fails { Error } {
-    let status = final_status(r.reported.remove(m.run) ?? "", m.obj)
+priv fn Pending.finish_run(mut pending: Pending, r: Recorder, s: Store, m: Message, at: str) needs { SQLite } fails { Error } {
+    let status = final_status(pending.reported.remove(m.run) ?? "", m.obj)
     for page in s.pages(m.run)? {
-        if page[4] == "" { close_page(mut r, s, m.run, page[0], at)? }
+        if page[4] == "" { pending.close_page(r, s, m.run, page[0], at)? }
     }
     s.db.exec("UPDATE runs SET ended_at=?2,exit_code=json_extract(?3,'$.code'),status=?4 WHERE id=?1",
         [m.run.clone(), at.clone(), m.raw.clone(), status])?
@@ -97,7 +113,7 @@ priv fn finish_run(mut r: Recorder, s: Store, m: Message, at: str) needs { SQLit
     update_counts(s.db, m.run)?
 }
 
-priv fn derive_event(mut r: Recorder, s: Store, m: Message, at: str) needs { SQLite } fails { Error } {
+priv fn Pending.derive_event(mut pending: Pending, r: Recorder, s: Store, m: Message, at: str) needs { SQLite } fails { Error } {
     let id = m.run.clone()
     let raw = m.raw.clone()
     match text(m.obj, "type") {
@@ -133,14 +149,14 @@ priv fn derive_event(mut r: Recorder, s: Store, m: Message, at: str) needs { SQL
             INSERT OR REPLACE INTO pages(run_id,page_id,test_id,browser,opened_at)
             VALUES(?1,json_extract(?2,'$.pageId'),json_extract(?2,'$.testId'),json_extract(?2,'$.browser'),?3)
             """, [id, raw, at.clone()])?
-        "pageClosed" => close_page(mut r, s, m.run, text(m.obj, "pageId"), at)?
-        "runEnd" => r.reported.insert(id, text(m.obj, "status"))
-        "processExited" => finish_run(mut r, s, m, at)?
+        "pageClosed" => pending.close_page(r, s, m.run, text(m.obj, "pageId"), at)?
+        "runEnd" => pending.reported.insert(id, text(m.obj, "status"))
+        "processExited" => pending.finish_run(r, s, m, at)?
         _ => ()
     }
 }
 
-priv fn append_event(mut r: Recorder, s: Store, m: Message) needs { SQLite, std.sys.Process } fails { Error } {
+priv fn Pending.append_event(mut pending: Pending, r: Recorder, s: Store, m: Message) needs { SQLite, std.sys.Process } fails { Error } {
     let at = decimal(m.at, 3)
     let pid = std.sys.Process.pid()
     s.db.exec("INSERT OR IGNORE INTO runs(id,started_at,owner_pid) VALUES(?,?,?)", [m.run.clone(), at.clone(), "$pid"])?
@@ -148,13 +164,14 @@ priv fn append_event(mut r: Recorder, s: Store, m: Message) needs { SQLite, std.
         INSERT INTO events(run_id,seq,at,json) VALUES(?1,
           (SELECT coalesce(max(seq)+1,0) FROM events WHERE run_id=?1),?2,?3)
         """, [m.run.clone(), at.clone(), m.raw.clone()])?
-    derive_event(mut r, s, m, at)?
+    pending.derive_event(r, s, m, at)?
 }
 
 pub fn Recorder.save(mut r: Recorder, s: Store, batch: Vec<Message>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, SQLite } fails { Error } {
     if batch.is_empty() { return }
     let ended: Vec<str> = []
     let retired: Vec<(str, str)> = []
+    let pending = Pending { reported: r.reported.clone() }
     let transaction = false
     errdefer {
         if transaction { s.db.exec("ROLLBACK") catch { Error { message } => warn("Rolling back recording: $message") } }
@@ -173,18 +190,26 @@ pub fn Recorder.save(mut r: Recorder, s: Store, batch: Vec<Message>) needs { std
             // Watch summaries and eligible baselines describe the latest
             // cycle. Keep earlier failures and all events for replay. Wait
             // until commit before removing any superseded passing captures.
-            if kind == "runBegin" && r.reported.remove(m.run).is_some() {
+            if kind == "runBegin" && pending.reported.remove(m.run).is_some() {
                 if r.policy.failed_only {
                     for a in passing_reviews(s, m.run)? { retired.push((m.run.clone(), a[0].clone())) }
                 }
+                // A page from this cycle must never join a later case with
+                // the same ID. The event log keeps its original association.
+                s.db.exec("UPDATE pages SET test_id=NULL WHERE run_id=? AND test_id IS NOT NULL", [m.run.clone()])?
                 s.db.exec("DELETE FROM tests WHERE run_id=?", [m.run.clone()])?
                 s.db.exec("DELETE FROM visuals WHERE run_id=?", [m.run.clone()])?
             }
-            append_event(mut r, s, m)?
+            pending.append_event(r, s, m)?
             if kind == "processExited" { ended.push(m.run.clone()) }
         }
     }
-    if transaction { s.db.exec("COMMIT")?; transaction = false }
+    if !transaction { return }
+    s.db.exec("COMMIT")?
+    transaction = false
+    let Pending { reported, closed } = move pending
+    r.reported = move reported
+    for path in closed { let _ = r.recordings.remove(path) }
     for (run, artifact) in retired { discard_review(s.data, run, artifact, false)? }
     if !ended.is_empty() {
         if r.policy.failed_only { for run in ended { drop_passing(s, run)? } }

@@ -236,16 +236,15 @@ pub fn Focus.advance(mut f: Focus, m: Model, now: f64, dt: f64) {
     f.player.end = end
     if f.player.at > end { f.player.at = end }
     let _ = f.player.advance(dt)
-    if m.test_no(p.test_id) is .Some(j) {
-        f.compare.sync(m.tests[j].steps_for(p), p.opened, f.player.at)
+    if m.page_case(p) is .Some(t) {
+        f.compare.sync(t.steps_for(p), p.opened, f.player.at)
     }
 }
 
 priv fn comparison_for(store: Store, m: Model, page: str, n: u64, by_step: bool) -> Comparison
     needs { std.sys.Fs, SQLite } fails { Error } {
     let .Some(i) = m.page_no(page) else { fail Error { message: "No page selected." } }
-    let .Some(j) = m.test_no(m.pages[i].test_id) else { fail Error { message: "This page has no associated test." } }
-    let t = m.tests[j]
+    let .Some(t) = m.page_case(m.pages[i]) else { fail Error { message: "This page has no associated test." } }
     let available = store.prior(t.file, t.path, t.project, m.id)?
     if available.is_empty() { fail Error { message: "No other recordings for this test." } }
     let c = Comparison { available, by_step }
@@ -306,7 +305,7 @@ pub fn History.refresh_list(mut h: History, store: Store) needs { SQLite } fails
     h.flaky = store.flaky()?
 }
 
-pub fn History.refresh(mut h: History, store: Store) needs { SQLite } fails { Error } {
+pub fn History.refresh(mut h: History, store: Store) needs { SQLite, std.sys.Fs } fails { Error } {
     h.refresh_list(store)?
     let id = h.player.full.id.clone()
     if id.is_empty() { return }

@@ -72,6 +72,103 @@ test "a failed frame write does not discard test outcomes or other recordings" {
     }
 }
 
+test "a rolled-back batch preserves open recordings and the last committed runner verdict" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention {} }
+        let batch = sample_recording("r", 100.0, "failed")?
+        r.save(s, batch.slice(0, 5))?
+        r.save(s, batch.slice(6, 8))?
+        let bad = Message.event("other", 110.0, r#"{"type":"testBegin","testId":"bad"}"#)?
+        assert (try r.save(s, [batch[5].clone(), batch[8].clone(), bad.clone()])).is_err()
+        assert s.run("r")?.status == "running" && s.pages("r")?[0][4] == ""
+        assert (try r.save(s, [batch[1].clone(), bad.clone()])).is_err()
+        assert (try r.save(s, [Message.event("r", 109.0, r#"{"type":"runEnd","status":"passed"}"#)?, bad])).is_err()
+        let frame = batch[4].clone()
+        frame.at = 111.0
+        r.save(s, [frame, Message.event("r", 112.0, batch[8].raw)?])?
+        assert s.run("r")?.status == "failed" && s.pages("r")?[0][5] == "2"
+        let rec = Recording.open(frame_path(s.data, "r", "p"))?
+        assert rec.frames.len() == 2 && rec.frames[1].at == 111.0 && rec.frames[1].offset == rec.frames[0].offset
+        assert r.recordings.len() == 0 && r.reported.len() == 0 && r.problem.is_empty()
+    }
+}
+
+test "failed-only retention keeps a failed recording after a passing retry and offers it for comparison" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention { failed_only: true } }
+        for id in ["ordered", "interleaved"] {
+            let batch = sample_recording(id, 100.0, "failed")?.slice(0, 7)
+            let again = sample_recording(id, 110.0, "passed")?
+            let page = if id == "ordered" { r#"{"type":"pageOpened","pageId":"retry","testId":"t"}"# }
+                else { r#"{"type":"pageOpened","pageId":"retry","testId":"t","retry":1}"# }
+            again[3] = Message.event(id, 113.0, page)?
+            again[4] = Message.event(id, 114.0, r#"{"pageId":"retry"}"#)?
+            again[4].jpeg = std.bytes.of_str("new jpeg")
+            again[5] = Message.event(id, 115.0, r#"{"type":"pageClosed","pageId":"retry"}"#)?
+            if id == "interleaved" {
+                batch.push(Message.event(id, 111.0, page)?)
+                batch.push(again[2].clone())
+            } else { for i in 2..4 { batch.push(again[i].clone()) } }
+            for i in 4..again.len() { batch.push(again[i].clone()) }
+            r.save(s, batch)?
+            assert s.run(id)?.status == "passed" && s.run(id)?.passed == 1
+            assert exists(frame_path(s.data, id, "p")) && !exists(frame_path(s.data, id, "retry"))
+        }
+        let c = Comparison { available: s.prior("a.ts", ["account", "login"], "", "next")? }
+        assert c.available.len() == 2
+        c.show(s, 0, 2)?
+        for lane in c.lanes { assert lane.info.page == "p" && lane.info.status == "failed" }
+    }
+}
+
+test "a reused Vitest page stays live and keeps frames from a failed watch cycle" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let recorder = Recorder { policy: Retention { failed_only: true } }
+        let events: Vec<str> = [
+            r#"{"type":"runStarted","runner":"vitest","label":"watch","cwd":"/app"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"pageOpened","pageId":"web"}"#
+            r#"{"type":"runEnd","status":"passed"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testBegin","testId":"a","browserMode":true,"file":"a.ts","title":"login"}"#
+            r#"{"type":"testEnd","testId":"a","status":"failed"}"#
+            r#"{"type":"runEnd","status":"failed"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"pageClosed","pageId":"web"}"#
+            r#"{"type":"runEnd","status":"passed"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testBegin","testId":"a","browserMode":true,"file":"b.ts","title":"logout"}"#
+            r#"{"type":"testEnd","testId":"a","status":"passed"}"#
+            r#"{"type":"runEnd","status":"passed"}"#
+            r#"{"type":"processExited","code":0}"#
+        ]
+        let batch: Vec<Message> = []
+        for i in 0..events.len() { batch.push(Message.event("watch", 100.0 + i.to_f64(), events[i])?) }
+        let frame = Message.event("watch", 105.5, r#"{"pageId":"web"}"#)?
+        frame.jpeg = std.bytes.of_str("jpeg")
+        batch.insert(6, move frame)?
+        recorder.save(s, batch)?
+        let replay = Replay.load(s, "watch", 0.006)?
+        let live = grid_tiles(replay.current, 106.0, false)
+        assert live.len() == 1 && live[0].page == "web" && live[0].status == "running"
+        let done = grid_tiles(replay.full, 116.0, false)
+        assert done.len() == 2 && done[0].status == "failed" && done[1].file == "b.ts"
+        assert exists(frame_path(s.data, "watch", "web"))
+    }
+}
+
 test "identical Vitest titles in different projects have independent histories and recordings" {
     provide { std.sys.Host, SQLite } {
         let tmp = std.r#test.TempDir.new()?
@@ -279,6 +376,48 @@ priv layer RefuseCleanup(dir: str): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+// Probe the two slow filesystem operations with a second SQLite connection
+// and zero busy timeout. A conflicting write would otherwise wait 5 seconds.
+priv fn record_during_cleanup(database: str, seq: str) needs { SQLite } fails { Error } {
+    let writer = Database.open(database)?
+    defer writer.close()
+    writer.exec("PRAGMA busy_timeout=0")?
+    writer.exec("INSERT INTO events VALUES('active',?1,10+?1,'{}')", [seq.clone()])?
+}
+
+priv layer RecordDuringCleanup(folder: str, database: str): std.sys.Fs needs { std.sys.Fs, SQLite } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == folder { assert (try record_during_cleanup(database, "1")).is_ok() }
+        std.sys.Fs.list(dir)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path == folder { assert (try record_during_cleanup(database, "2")).is_ok() }
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
+test "recorders can write throughout file counting and removal in another instance" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let cleaner = Store.open(tmp.path())?
+        defer cleaner.close()
+        let writer = Store.open(tmp.path())?
+        defer writer.close()
+        let r = Recorder { policy: Retention {} }
+        r.save(writer, sample_recording("old", 1.0, "passed")?)?
+        r.save(writer, sample_recording("active", 10.0, "passed")?.slice(0, 1))?
+        let folder = run_folder(cleaner.data, "old")
+        provide { RecordDuringCleanup(folder, join(tmp.path(), "testudo.db")) } {
+            let report = cleaner.delete(["old", "old", "active"])?
+            assert report.runs == 1 && report.bytes > 0
+        }
+        assert writer.events("active")?.len() == 3 && !exists(folder)
+        assert writer.events("old")?.is_empty()
+    }
+}
+
 test "failed filesystem cleanup keeps the run and dependent rows available for retry" {
     provide { std.sys.Host, SQLite } {
         let tmp = std.r#test.TempDir.new()?
@@ -288,6 +427,10 @@ test "failed filesystem cleanup keeps the run and dependent rows available for r
         let r = Recorder { policy: Retention {} }
         r.save(s, sample_recording("old", 10.0, "failed")?)?
         let dir = run_folder(s.data, "old")
+        let reader = Store { data: s.data.clone(), db: Database.open(join(s.data, "testudo.db"), true)? }
+        defer reader.close()
+        assert (try reader.delete(["old"])).is_err()
+        assert exists(frame_path(s.data, "old", "p"))
         provide { RefuseCleanup(dir) } {
             assert (try s.prune(Retention { runs: 0 })).is_err()
         }

@@ -120,8 +120,8 @@ priv fn traces(m: Model, page: Option<u64>, t: Table) -> Traces {
                     error: r.error.clone(), info: r.kind.clone()
                 })
             }
-        } else if m.test_no(p.test_id) is .Some(j) {
-            for step in m.tests[j].steps_for(p).view_of() {
+        } else if m.page_case(p) is .Some(test_case) {
+            for step in test_case.steps_for(p).view_of() {
                 if !search_match(query, step.title) { continue }
                 let kind = match step.kind {
                     "pw:api" => "action"
@@ -251,7 +251,7 @@ priv fn inspect_tabs(mut v: ui.View<Action>, d: Desktop, t: Table, m: Model, pag
             let p = m.pages[i]
             if tab == "Network" { count = " ${p.network.len()}" }
             if tab == "Console" { count = " ${p.console.len()}" }
-            if tab == "Steps" && m.test_no(p.test_id) is .Some(j) { count = " ${m.tests[j].steps_for(p).len()}" }
+            if tab == "Steps" && m.page_case(p) is .Some(test_case) { count = " ${test_case.steps_for(p).len()}" }
         }
         small(mut v, tab, "$tab$count", .Table(.Tab(tab.clone())), if t.tab == tab { .Active } else { .Quiet })
     }

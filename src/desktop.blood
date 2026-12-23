@@ -138,9 +138,8 @@ pub struct Desktop {
 
 pub fn Desktop.model(d: Desktop) -> view Model from { d } {
     if d.replay {
-        if !d.pane.focus.page.is_empty() || (d.pane.reading_log() && d.history.player.current.cycle == d.history.player.full.cycle) {
-            return d.history.player.full
-        }
+        if !d.pane.focus.page.is_empty() { return d.history.player.full }
+        if d.pane.reading_log() { return d.history.player.log_model() }
         return d.history.player.current
     }
     if d.selected < d.live.len() { return d.live[d.selected] }
@@ -188,7 +187,7 @@ pub fn Desktop.scan(mut d: Desktop, mut runs: Runs, keep_tree: bool = true) need
     if !d.headless { d.settings.save()? }
 }
 
-pub fn Desktop.load(mut d: Desktop, store: Store, id: str, seconds: f64 = 0.0) needs { SQLite } fails { Error } {
+pub fn Desktop.load(mut d: Desktop, store: Store, id: str, seconds: f64 = 0.0) needs { SQLite, std.sys.Fs } fails { Error } {
     d.history.refresh_list(store)?
     d.history.player = Replay.load(store, id, seconds)?
     d.switch(true)
@@ -197,7 +196,7 @@ pub fn Desktop.load(mut d: Desktop, store: Store, id: str, seconds: f64 = 0.0) n
     d.history.show_flaky = false
 }
 
-pub fn Desktop.refresh_history(mut d: Desktop, store: Store) needs { SQLite } fails { Error } {
+pub fn Desktop.refresh_history(mut d: Desktop, store: Store) needs { SQLite, std.sys.Fs } fails { Error } {
     let id = d.history.player.full.id.clone()
     let active = d.history.player.full.end == 0.0
     d.history.refresh(store)?
@@ -206,9 +205,13 @@ pub fn Desktop.refresh_history(mut d: Desktop, store: Store) needs { SQLite } fa
         if d.replay { d.pane.select() } else { d.other.select() }
     } else if active {
         let reading = if d.replay { d.pane.reading_log() } else { d.other.reading_log() }
-        if reading { d.history.player.open_log() }
         // Frame files advance independently of the SQLite event log.
         for pic in mut d.pictures { if pic.run == id { pic.attempted = false } }
+        if reading {
+            d.history.player.open_log()
+            if d.replay { d.pane.transcript.refresh(store, d.history.player.log_model())? }
+            else { d.other.transcript.refresh(store, d.history.player.log_model())? }
+        }
     }
 }
 
@@ -280,27 +283,36 @@ pub fn Desktop.next_run(mut d: Desktop, mut runs: Runs) needs { std.sys.Host, SQ
     }
 }
 
-priv fn rerun_target(m: Model, project: ProjectView, test_id: str) -> (Suite, Vec<str>, str)
+priv fn rerun_case(m: Model, id: str, page: str) -> Option<view Case> from { m } {
+    if !page.is_empty() {
+        let .Some(i) = m.page_no(page) else { return .None }
+        if m.pages[i].test_id != id { return .None }
+        return m.page_case(m.pages[i])
+    }
+    let .Some(j) = m.test_no(id) else { return .None }
+    m.tests.get_view(j)
+}
+
+priv fn rerun_target(m: Model, project: ProjectView, test_id: str, page: str = "") -> (Suite, Vec<str>, str)
     needs { std.sys.Host, SQLite } fails { Error } {
     let s = run_suite(m, project.suites)?
     let args = m.user.clone() ?? project.defaults.clone()
     if test_id.is_empty() { return (s, args, m.selected_test.clone()) }
-    let .Some(j) = m.test_no(test_id) else { fail Error { message: "This test is no longer available." } }
-    let filter = rerun_args(m.runner, m.dir, m.tests[j])
+    let .Some(t) = rerun_case(m, test_id, page) else { fail Error { message: "This test is no longer available." } }
+    let filter = rerun_args(m.runner, m.dir, t)
     if filter.is_empty() { fail Error { message: "The runner did not report a usable test location." } }
     let single = without_selectors(m.runner, args)?
     for arg in move filter { single.push(move arg) }
-    (s, single, m.tests[j].id.clone())
+    (s, single, t.id.clone())
 }
 
-priv fn rerun_match(previous: Model, next: Model, id: str) -> bool {
+priv fn rerun_match(previous: Model, next: Model, id: str, page: str) -> bool {
     if id.is_empty() || next.selected_test.is_empty() { return false }
     if id == next.selected_test { return true }
     // Playwright includes the repetition index in its test ID. A single
     // rerun of repetition two has a new ID, but still reports the same case.
-    let .Some(i) = previous.test_no(next.selected_test) else { return false }
+    let .Some(a) = rerun_case(previous, next.selected_test, page) else { return false }
     let .Some(j) = next.test_no(id) else { return false }
-    let a = previous.tests[i]
     let b = next.tests[j]
     !a.file.is_empty() && a.line != 0 && a.file == b.file && a.line == b.line &&
         a.project == b.project && a.title == b.title && a.path == b.path
@@ -332,7 +344,7 @@ pub fn Desktop.receive(mut d: Desktop, store: Store, batch: Vec<Message>) needs 
             let kind = text(event.obj, "type")
             if d.pane.follow_run == event.run && (kind == "pageOpened" || kind == "testBegin") {
                 let id = text(event.obj, "testId")
-                if rerun_match(d.model(), d.live[i], id) {
+                if rerun_match(d.model(), d.live[i], id, d.pane.focus.page) {
                     // The preload and reporter use separate sockets.
                     let page = page_for_test(d.live[i], id)
                     if !page.is_empty() { d.follow(store, i, page) catch { Error { message } => d.message = message } }
@@ -344,6 +356,12 @@ pub fn Desktop.receive(mut d: Desktop, store: Store, batch: Vec<Message>) needs 
             }
             break
         }
+    }
+    if batch.is_empty() || d.selected >= d.live.len() { return }
+    if d.replay {
+        d.other.transcript.refresh(store, d.live[d.selected]) catch { Error { message } => d.message = message }
+    } else {
+        d.pane.transcript.refresh(store, d.live[d.selected]) catch { Error { message } => d.message = message }
     }
 }
 
@@ -431,7 +449,7 @@ pub fn Desktop.advance(mut d: Desktop, elapsed: f64, was_playing: bool) {
         let at = if d.replay { d.history.player.player.at } else { d.now }
         d.tiles = grid_tiles(d.model(), at, d.pane.hide)
         if d.pane.grid_page * GRID_LIMIT >= d.tiles.len() { d.pane.grid_page = 0 }
-    } else if d.replay { d.pane.focus.advance(d.history.player.full, d.now, dt) }
+    } else if d.replay { d.pane.focus.advance(d.history.player.full, d.history.player.player.end, dt) }
     else if d.selected < d.live.len() { d.pane.focus.advance(d.live[d.selected], d.now, dt) }
 }
 
@@ -526,7 +544,7 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
         }
         .RerunTest(id) => {
             if !d.pane.follow_run.is_empty() { return }
-            let (s, args, selected) = rerun_target(d.model(), d.project, id)?
+            let (s, args, selected) = rerun_target(d.model(), d.project, id, d.pane.focus.page)?
             let follow = !d.pane.focus.page.is_empty()
             d.launch(mut runs, s, args, selected, follow)?
         }
@@ -534,7 +552,7 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
             if !d.replay && d.model().id != run {
                 for i in 0..d.live.len() { if d.live[i].id == run { d.select(i); break } }
             }
-            let key = "$run/$id"
+            let key = "$run/${d.model().cycle}/$id"
             if d.pane.expanded.remove(key).is_none() {
                 let statuses = recent_results(store, d.model(), id)?
                 d.pane.expanded.insert(key, move statuses)
@@ -601,15 +619,6 @@ pub fn Desktop.open_log(mut d: Desktop, id: str, file: str) {
     if d.replay { d.history.player.open_log() }
     d.pane.log_test = id.clone()
     d.pane.log_file = file.clone()
-}
-
-priv fn page_for_test(m: Model, id: str) -> str {
-    let i = m.pages.len()
-    while i > 0 {
-        i -= 1
-        if m.pages[i].test_id == id { return m.pages[i].id.clone() }
-    }
-    ""
 }
 
 pub fn Desktop.preferences(mut d: Desktop, cmd: Preference, store: Store, runs: Runs, mut helpers: Helpers)

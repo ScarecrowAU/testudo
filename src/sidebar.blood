@@ -220,7 +220,7 @@ priv fn recent_strip(mut v: ui.View<Action>, results: Vec<str>) {
 }
 
 priv fn test_row(mut v: ui.View<Action>, d: Desktop, m: Model, t: Case, w: f32) {
-    let key = "${m.id}/${t.id}"
+    let key = "${m.id}/${m.cycle}/${t.id}"
     let group = v.open_col(t.id, ui.Box { gap: 3.0 })
     let head = v.open_row("test", ui.Box { align: .Center, gap: 5.0, pad: ui.Insets.xy(3.0, 2.0), style: surface(mut v, CARD, 4.0, 0, true) })
     v.on_click(.OpenTest { run: m.id.clone(), id: t.id.clone() })

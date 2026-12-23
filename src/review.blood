@@ -68,7 +68,14 @@ priv fn review_entry(store: Store, run: str, item: Artifact, attempt: u64) -> Re
 priv fn report(store: Store, run: str, artifacts: Vec<Artifact>, template: str = REVIEW_HTML) -> str needs { SQLite, std.sys.Fs } fails { Error } {
     if artifacts.is_empty() { fail Error { message: "No captures" } }
     let list: Vec<Review> = []
-    for item in artifacts { list.push(review_entry(store, run, item, list.len() + 1)?) }
+    // Failed-only retention can remove a passing retry from this group.
+    // Keep original attempt numbers, including errors without image files.
+    for i in 0..artifacts.len() {
+        let item = artifacts[i]
+        if !item.id.starts_with("error-") && !is_dir(visual_folder(store.data, run, item.id)) { continue }
+        list.push(review_entry(store, run, item, i + 1)?)
+    }
+    if list.is_empty() { fail Error { message: "Visual comparison unavailable: recording expired or missing" } }
     let root = frames_folder(store.data, run)
     mkdir(root)?
     let file = join(root, "review-${sanitize(artifacts[artifacts.len() - 1].id)}.html")

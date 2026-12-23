@@ -21,6 +21,7 @@ export const Primary = {
     const change = import.meta.env.VITE_CHANGE;
     const block = canvasElement.firstChild;
     block.style.background = change === 'yes' ? 'linear-gradient(to right, blue 50%, red 50%)' : 'blue';
+    if (change === 'retry' && attempts++ === 0) block.style.background = 'red';
     if (change === 'assert') throw Error('Original play assertion');
     if (change === 'recover' && attempts++ === 0) {
       const img = new Image();

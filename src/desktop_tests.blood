@@ -327,6 +327,67 @@ test "long test logs load all recorded output on demand, including before retrie
     }
 }
 
+test "an expanded log follows later output in Live and History without changing the selected page" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        let r = Recorder { policy: Retention {} }
+        let d = Desktop { live: [Model { id: "job" }, Model { id: "other" }] }
+        let data = ""
+        for i in 0..2001 { data.push("line $i\n") }
+        let start: Vec<Message> = [
+            Message.event("job", 100.0, r#"{"type":"runStarted","runner":"vitest","label":"watch","cwd":"/app"}"#)?
+            Message.event("job", 101.0, r#"{"type":"runBegin"}"#)?
+            Message.event("job", 102.0, r#"{"type":"testBegin","testId":"t","file":"a.ts","title":"test"}"#)?
+            Message.event("job", 103.0, "{\"type\":\"testOutput\",\"testId\":\"t\",\"text\":${obj_string(data)}}")?
+        ]
+        r.save(store, start)?
+        d.receive(store, start)
+        d.open_log("t", "")
+        for replay in [false, true] {
+            if replay { d.load(store, "job", 0.002)?; d.open_log("", "a.ts") }
+            d.handle(.Transcript { id: "t", page: 0 }, store, mut runs, mut helpers)?
+            d.handle(.Transcript { id: "t", page: 10 }, store, mut runs, mut helpers)?
+            assert d.pane.transcript.page == 10 && d.pane.transcript.lines.len() == 2001
+        }
+        let late: Vec<Message> = [
+            Message.event("other", 104.0, r#"{"type":"testOutput","testId":"t","text":"unrelated"}"#)?
+            Message.event("job", 105.0, r#"{"type":"testOutput","testId":"t","text":"late\nfailure","stream":"stderr"}"#)?
+        ]
+        r.save(store, late)?
+        d.receive(store, late)
+        assert d.other.transcript.lines.len() == 2003 && d.pane.transcript.lines.len() == 2001
+        d.refresh_history(store)?
+        for replay in [true, false] {
+            d.switch(replay)
+            let log = d.pane.transcript
+            assert log.matches(d.model().tests[0]) && log.page == 10
+            assert log.lines.len() == 2003 && log.lines[2002].value == "failure" && log.lines[2001].source == "stderr"
+        }
+        let next: Vec<Message> = [
+            // A burst followed by a retry replaces the entire preview.
+            Message.event("job", 106.0, "{\"type\":\"testOutput\",\"testId\":\"t\",\"text\":${obj_string(data)}}")?
+            Message.event("job", 107.0, r#"{"type":"testEnd","testId":"t","status":"failed"}"#)?
+            Message.event("job", 108.0, r#"{"type":"testBegin","testId":"t","file":"a.ts","title":"test"}"#)?
+            Message.event("job", 109.0, r#"{"type":"testOutput","testId":"t","text":"final"}"#)?
+            Message.event("job", 110.0, r#"{"type":"processExited","code":1}"#)?
+        ]
+        r.save(store, next)?
+        d.receive(store, next)
+        d.refresh_history(store)?
+        assert d.pane.transcript.page == 10 && d.pane.transcript.lines.len() == 4005
+        assert d.other.transcript.page == 10 && d.other.transcript.lines.len() == 4005
+        assert d.pane.transcript.lines[2003].value == "line 0" && d.other.transcript.lines[4004].value == "final"
+        assert d.history.player.player.at == 102.0
+    }
+}
+
 test "reading the complete log at an earlier watch cycle never selects the next case with the same ID" {
     provide { std.sys.Host, SQLite } {
         let tmp = std.r#test.TempDir.new()?
@@ -370,6 +431,63 @@ test "reading the complete log at an earlier watch cycle never selects the next 
     }
 }
 
+test "watch pages keep their own steps, verdict and rerun target when a later cycle reuses the ID" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention { failed_only: true } }
+        let events: Vec<str> = [
+            r#"{"type":"runStarted","runner":"vitest","label":"watch","cwd":"/app"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testBegin","testId":"t","title":"before","file":"before.ts","line":9,"titlePath":["before"]}"#
+            r#"{"type":"pageOpened","pageId":"p","testId":"t"}"#
+            r#"{"type":"pageOpened","pageId":"shared"}"#
+            r#"{"type":"stepBegin","testId":"t","stepId":"click","title":"Click"}"#
+            r#"{"type":"pageClosed","pageId":"p"}"#
+            r#"{"type":"pageClosed","pageId":"shared"}"#
+            r#"{"type":"testEnd","testId":"t","status":"failed"}"#
+            r#"{"type":"runEnd","status":"failed"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testBegin","testId":"t","title":"after","file":"after.ts","line":11,"browserMode":true,"titlePath":["after"]}"#
+            r#"{"type":"stepBegin","testId":"t","stepId":"type","title":"Type"}"#
+            r#"{"type":"testEnd","testId":"t","status":"passed"}"#
+            r#"{"type":"runEnd","status":"passed"}"#
+            r#"{"type":"processExited","code":0}"#
+        ]
+        let batch: Vec<Message> = []
+        for i in 0..events.len() { batch.push(Message.event("watch", 100.0 + i.to_f64(), events[i])?) }
+        for page in ["p", "shared"] {
+            let frame = Message.event("watch", 105.5, "{\"pageId\":\"$page\"}")?
+            frame.jpeg = std.bytes.of_str("jpeg")
+            batch.insert(6, move frame)?
+        }
+        r.save(s, batch)?
+        let d = Desktop { live: [Model { id: "watch" }] }
+        d.receive(s, batch)
+        assert d.model().pages.len() == 2
+        for page in d.model().pages {
+            assert d.model().page_status(page) == "failed"
+            assert exists(frame_path(s.data, "watch", page.id))
+        }
+        assert page_for_test(d.model(), "t").is_empty()
+        let tiles = grid_tiles(d.model(), 116.0, false)
+        assert tiles.len() == 3 && tiles[0].title == "before" && tiles[2].file == "after.ts"
+        assert s.prior("after.ts", ["after"], "", "other")?.is_empty()
+        d.load(s, "watch", 0.004)?
+        assert page_for_test(d.model(), "t") == "p"
+        d.open("p")?
+        assert d.model().page_status(d.model().pages[0]) == "failed"
+        assert traces(d.model(), .Some(0), Table { tab: "Steps" }).rows[0].message == "Click"
+        d.project.suites.push(Suite { kind: "vitest", dir: "/app", label: "watch", root: "/app", id: "v" })
+        let (_, args, _) = rerun_target(d.model(), d.project, "t", d.pane.focus.page)?
+        assert args == ["--testNamePattern=^before$", "before.ts:9"]
+        d.back()
+        assert d.model().tests[0].title == "before" && d.model().tests[0].steps.is_empty()
+    }
+}
+
 test "refreshing an open recording picks up new events and frames without moving the playhead or focus" {
     provide { std.sys.Host, SQLite, Posix } {
         let tmp = std.r#test.TempDir.new()?
@@ -390,7 +508,11 @@ test "refreshing an open recording picks up new events and frames without moving
         d.history.player.player.speed = 1.5
         d.history.player.player.playing = true
         assert d.history.player.player.end == 103.0
-        recorder.save(writer, batch.slice(4, 6))?
+        recorder.save(writer, batch.slice(4, 5))?
+        d.handle(.Refresh, store, mut runs, mut helpers)?
+        assert d.history.player.player.at == 102.0 && d.history.player.player.end == 104.0
+        assert d.history.player.full.pages[0].last == 104.0 && d.history.player.full.pages[0].count == 1
+        recorder.save(writer, batch.slice(5, 6))?
         d.handle(.Refresh, store, mut runs, mut helpers)?
         assert d.history.player.player.at == 102.0 && d.history.player.player.end == 105.0
         assert d.history.player.player.playing && d.history.player.player.speed == 1.5
@@ -572,7 +694,7 @@ test "a growing sidebar reserves the full block and keeps expanded errors when f
         hit(mut scene, mut d, job.index(2).child("t195").child("test"))?
         assert d.actions.len() == 1
         d.handle(d.actions.pop()?, store, mut runs, mut helpers)?
-        assert d.pane.expanded.contains("job/t195") && d.pane.log_test == "t195"
+        assert d.pane.expanded.contains("job/0/t195") && d.pane.log_test == "t195"
         d.live[0].tests[95].status = "failed"
         d.live[0].tests[95].error = "unexpected price\nexpected 42\nreceived 50"
         d.back()
@@ -589,7 +711,7 @@ test "a growing sidebar reserves the full block and keeps expanded errors when f
         d.handle(d.actions.pop()?, store, mut runs, mut helpers)?
         paint(mut scene, mut d)
         let .Some(closed) = scene.rect_of(row) else { assert false; return }
-        assert closed.h < expanded.h && !d.pane.expanded.contains("job/t195")
+        assert closed.h < expanded.h && !d.pane.expanded.contains("job/0/t195")
     }
 }
 

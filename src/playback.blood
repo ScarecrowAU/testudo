@@ -13,16 +13,36 @@ priv const LOG_PAGE: u64 = 200
 pub struct Transcript {
     id: str = ""
     first_seq: u64 = 0
+    last_output_seq: u64 = 0
     page: u64 = 0
     lines: Vec<Line> = []
 }
 
 pub fn Transcript.matches(log: Transcript, t: Case) -> bool {
-    !log.id.is_empty() && log.id == t.id && log.first_seq == t.first_seq
+    !log.id.is_empty() && log.id == t.id && log.first_seq == t.first_seq && log.last_output_seq == t.last_output_seq
+}
+
+pub fn Transcript.refresh(mut log: Transcript, s: Store, m: Model) needs { SQLite } fails { Error } {
+    if log.id.is_empty() { return }
+    let .Some(i) = m.test_no(log.id) else { log = Transcript {}; return }
+    let t = m.tests[i]
+    if log.first_seq != t.first_seq { log = Transcript {}; return }
+    if log.last_output_seq == t.last_output_seq { return }
+    // Most updates fit in the live preview. Only read the database again
+    // after a burst or retry that already evicted some of the new output.
+    if log.lines.len() <= t.output_count && t.output_count - log.lines.len() <= t.lines.len() {
+        let first = t.lines.len() - (t.output_count - log.lines.len())
+        for j in first..t.lines.len() { log.lines.push(t.lines[j].clone()) }
+        log.last_output_seq = t.last_output_seq
+    } else {
+        let fresh = Transcript.load(s, m.id, t)?
+        fresh.page = log.page
+        log = move fresh
+    }
 }
 
 pub fn Transcript.load(s: Store, run: str, t: Case) -> Transcript needs { SQLite } fails { Error } {
-    let log = Transcript { id: t.id.clone(), first_seq: t.first_seq }
+    let log = Transcript { id: t.id.clone(), first_seq: t.first_seq, last_output_seq: t.last_output_seq }
     if t.lines.len() == t.output_count { log.lines = t.lines.clone(); return log }
     let rows = s.db.rows("""
         SELECT seq,at,json FROM events WHERE run_id=?1 AND json_extract(json,'$.type')='testOutput'
@@ -88,13 +108,24 @@ pub struct Replay {
     priv cursor: u64 = 0
 }
 
-pub fn Replay.load(s: Store, id: str, seconds: f64 = 0.0) -> Replay needs { SQLite } fails { Error } {
+// A writer can finish between the two selects. Keep them in one snapshot,
+// releasing it before parsing the log or reading any recording files.
+priv fn replay_snapshot(s: Store, id: str) -> (RunRow, Vec<Vec<str>>) needs { SQLite } fails { Error } {
+    s.db.exec("BEGIN")?
+    errdefer { let _ = try s.db.exec("ROLLBACK") }
     let row = s.run(id)?
+    let events = s.events(id)?
+    s.db.exec("COMMIT")?
+    (row, events)
+}
+
+pub fn Replay.load(s: Store, id: str, seconds: f64 = 0.0) -> Replay needs { SQLite, std.sys.Fs } fails { Error } {
+    let (row, events) = replay_snapshot(s, id)?
     let r = Replay {}
     let open: Map<str, u64> = Map.new()
     let lanes: Vec<u64> = []
     let end = later(row.start + 1.0, row.end)
-    for event in s.events(id)? {
+    for event in events {
         let at = row_time(event, 0)
         let message = Message.event(id, at, event[1])?
         end = later(at, end)
@@ -117,6 +148,16 @@ pub fn Replay.load(s: Store, id: str, seconds: f64 = 0.0) -> Replay needs { SQLi
         }
         r.full.apply(message)
         r.messages.push(move message)
+    }
+    // Open pages may have no lifecycle events for minutes while the video
+    // advances. Only complete frame headers can extend the seek range.
+    for page in mut r.full.pages {
+        if page.closed != 0.0 { continue }
+        let rec = Recording.open(frame_path(s.data, id, page.id)) catch { Error { .. } => continue }
+        if rec.frames.is_empty() { continue }
+        page.count = rec.frames.len()
+        page.last = rec.frames[page.count - 1].at
+        end = later(end, page.last)
     }
     for span in mut r.spans {
         if span.status == "running" && row.status != "running" { span.status = "interrupted" }
@@ -157,6 +198,10 @@ pub fn Replay.open_log(mut r: Replay) {
         r.current.apply(r.messages[r.cursor])
         r.cursor += 1
     }
+}
+
+pub fn Replay.log_model(r: Replay) -> view Model from { r } {
+    if r.current.cycle == r.full.cycle { r.full } else { r.current }
 }
 
 // Repeated actions are matched by title AND occurrence. A divergent step
@@ -204,18 +249,11 @@ pub fn Comparison.show(mut c: Comparison, store: Store, offset: u64, count: u64)
         let steps: Vec<Step> = []
         // The most recent recorded page may belong to a failed attempt
         // (a later attempt can finish without opening a browser).
-        let previous = Model {}
-        let rows = store.db.rows("""
-            SELECT at,json
-            FROM events WHERE run_id=?1 AND json_extract(json,'$.testId')=?2
-              AND json_extract(json,'$.type') IN ('stepBegin','testBegin','testEnd','pageOpened') ORDER BY seq
-            """, [info.run.clone(), info.test_id.clone()])?
-        for row in rows { previous.apply(Message.event(info.run, row_time(row, 0), row[1])?) }
-        if previous.test_no(info.test_id) is .Some(j) && previous.page_no(info.page) is .Some(k) {
-            let t = previous.tests[j]
+        let previous = store.page_model(info.run, info.test_id)?
+        if previous.page_no(info.page) is .Some(k) && previous.page_case(previous.pages[k]) is .Some(t) {
             let p = previous.pages[k]
             steps = t.steps_for(p).to_owned()
-            if p.attempt < t.earlier.len() { info.status = t.status_for(p) }
+            info.status = t.status_for(p)
         }
         lanes.push(Lane { info, steps })
     }

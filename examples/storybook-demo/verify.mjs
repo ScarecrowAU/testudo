@@ -1,7 +1,7 @@
 // Run with npm test after building testudo-cli and installing Chromium.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PNG } from 'pngjs';
@@ -135,6 +135,16 @@ try {
   assert.deepEqual(readdirSync(join(data, 'runs')), before);
   const recovered = run(0, 'recover', '--', '--retry=1');
   assert.match(exec(['show', recovered.id]), /attempt 1 · Error:.*attempt 2 · .*Pass/s);
+  retention = 'failed';
+  const retry = run(0, 'retry', '--', '--retry=1', 'Button.stories.jsx');
+  assert.match(retry.log, /attempt 1 · .*Fail.*attempt 2 · .*Pass/s);
+  const review = exec(['visuals', retry.id]).trim();
+  const attempts = JSON.parse(readFileSync(review, 'utf8').match(/const entries = (.*);/)[1]);
+  assert.deepEqual(attempts.map(entry => entry.attempt), [1]);
+  assert.match(attempts[0].recorded.join(' '), /Fail/);
+  assert.ok(readdirSync(join(data, 'runs', retry.id, 'frames')).some(name => name.endsWith('.tfr')));
+  retention = 'all';
+  assert.ok(run(0, '', '--', 'Button.stories.jsx').log.includes(`Run ${retry.id}: Pass`));
   assert.match(run(1, 'assert').log, /Original play assertion/);
   assert.match(run(1, 'unstable', '--', '--testTimeout=10000').log, /Unstable story/);
   // Make the design match the changed render exactly. History must still fail.

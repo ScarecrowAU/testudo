@@ -2,7 +2,9 @@
 // protocol with other Testudo processes. Only prepared statements carry data.
 namespace testudo
 
-priv extern service SQLite {
+// The library can serve independent connections concurrently. A Database
+// still owns its handle linearly and is never shared between workers.
+priv shareable extern service SQLite {
     fn open(path: std.ffi.CStr, mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
     fn close(db: u64) -> i32 = "sqlite3_close_v2"
     fn readonly(db: u64, name: std.ffi.CStr) -> i32 = "sqlite3_db_readonly"

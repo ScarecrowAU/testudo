@@ -61,12 +61,18 @@ test "same-line reruns select one tagged Playwright loop case and one Vitest eac
               for (const title of $names) test(title, {tag:'@extra'}, () => {})
             })
             """)?
-        fixture(dir, "cart.test.mjs", """
+        let unit = """
             import {describe,test} from 'vitest'
             describe('outer > inner', () => {
-              test.each($names)('%s', () => {})
+              test.each($names)('%s', async () => {
+                console.log('inside case')
+                await new Promise(resolve => setTimeout(resolve, 30))
+              })
             })
-            """)?
+            """
+        fixture(dir, "cart.test.mjs", unit)?
+        // Vitest normally matches both files even with an absolute path.
+        fixture(dir, "other-cart.test.mjs", unit)?
         let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", std.sys.Fs.resolve("adapters/js")?)?
         provide { std.sys.Env.Overlay(move patch) } {
             let store = Store.open(dir)?
@@ -78,14 +84,86 @@ test "same-line reruns select one tagged Playwright loop case and one Vitest eac
             assert project.suites.len() == 2
             for suite in project.suites {
                 let original = recorded_suite(mut runs, store, suite, [])?
-                assert original.counts().passed == 3
-                let chosen = for item in original.tests { if item.title == name { break item.id.clone() } } else { "" }
+                assert original.counts().passed == (if suite.kind == "vitest" { 6 } else { 3 })
+                if suite.kind == "vitest" {
+                    // Vitest can flush the test log before its ready callback.
+                    // The first line must already belong to a running case.
+                    for item in original.tests {
+                        assert item.lines.len() == 1 && item.lines[0].value == "inside case"
+                        assert item.start <= item.lines[0].at && item.earlier.is_empty()
+                    }
+                }
+                let chosen = for item in original.tests {
+                    if item.title == name && !item.file.ends_with("other-cart.test.mjs") { break item.id.clone() }
+                } else { "" }
                 assert !chosen.is_empty()
                 let (target, args, id) = rerun_target(original, project, chosen)?
                 let rerun = recorded_suite(mut runs, store, target, args, id)?
                 let .Some(i) = rerun.test_no(chosen) else { fail Error { message: "Selected test missing from ${suite.kind} rerun" } }
                 assert rerun.counts().passed == 1 && rerun.tests[i].status == "passed"
             }
+        }
+    }
+}
+
+test "Vitest browser reruns select one case despite source maps and overlapping filenames" {
+    provide { std.sys.Env.Test, std.sys.MemFs, SQLite } {
+        std.sys.Env.Test.set("TESTUDO_VITEST_RERUN", "inherited")
+        fixture("/app", "node_modules/.bin/vitest")?
+        let suite = Suite { id: "web", dir: "/app", root: "/app", label: "web", kind: "vitest" }
+        let t = Case { id: "1", title: "Primary", file: "/app/Button.stories.jsx", line: 10, project: "chromium", browser_mode: true }
+        let args = rerun_args("vitest", suite.dir, t)
+        let single = Launch.prepare(suite, args, "/adapters", true)?
+        assert single.args == ["Button.stories.jsx:10", "--project=chromium", "--testNamePattern=^Primary$"]
+        assert single.vars.get("TESTUDO_VITEST_RERUN")? == r#"["Button.stories.jsx:10","chromium"]"#
+        assert !Launch.prepare(suite, args, "/adapters")?.vars.contains("TESTUDO_VITEST_RERUN")
+    }
+    provide { std.sys.Host, SQLite, Posix } {
+        let .Some(modules) = std.sys.Env.var("TESTUDO_BROWSER_MODULES") else { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.symlink(std.sys.Fs.resolve(modules)?, join(dir, "node_modules"))?
+        fixture(dir, "package.json", r#"{"type":"module","private":true}"#)?
+        fixture(dir, "vitest.config.mjs", """
+            import { playwright } from '@vitest/browser-playwright'
+            export default {test:{browser:{
+              enabled:true, headless:true, provider:playwright(), instances:[{browser:'chromium'}]
+            }}}
+            """)?
+        let source = """
+            import { test, expect } from 'vitest'
+
+            type Title = string
+            const title: Title = 'Primary'
+
+            test(title, () => { expect(document.title).toBeDefined() })
+            test('Secondary', () => {})
+            """
+        fixture(dir, "Button.test.ts", source)?
+        fixture(dir, "nested/Button.test.ts", source)?
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", std.sys.Fs.resolve("adapters/js")?)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let store = Store.open(dir)?
+            defer store.close()
+            let runs = Runs.new(dir)
+            defer runs.close()
+            runs.recorder.policy = Retention {}
+            let project = ProjectView { suites: discover(dir) }
+            let original = recorded_suite(mut runs, store, project.suites[0], ["Button.test.ts"])?
+            assert original.counts().passed == 4
+            let chosen = for item in original.tests {
+                if item.file == join(dir, "Button.test.ts") && item.title == "Primary" {
+                    assert item.browser_mode && item.line == 6
+                    break item.id.clone()
+                }
+            } else { "" }
+            assert !chosen.is_empty()
+            let (target, args, id) = rerun_target(original, project, chosen)?
+            let rerun = recorded_suite(mut runs, store, target, args, id)?
+            let .Some(i) = rerun.test_no(chosen) else { fail Error { message: "Missing browser test" } }
+            assert rerun.counts().passed == 1 && rerun.tests[i].status == "passed"
+            assert rerun.tests.len() == 2 && rerun.counts().skipped == 1
         }
     }
 }
