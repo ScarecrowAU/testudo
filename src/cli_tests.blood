@@ -38,6 +38,44 @@ test "prune rejects the whole command before applying destructive defaults or pa
     }
 }
 
+// Query from a separate connection as soon as stdout publishes runEnd.
+// Keep the reporter alive until then so process exit cannot mask a stale count.
+priv layer ReadWatchSummary(dir: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs, SQLite } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if std.bytes.starts_with(bytes, r#"{"type":"runEnd","#) {
+            let db = Database.open(join(dir, "testudo.db"), true) catch { Error { .. } => fail std.sys.io_of(std.os.EIO, dir) }
+            let count = db.scalar("SELECT passed FROM runs WHERE total=1 AND status='running'") ?? ""
+            db.close()
+            std.sys.write_text(join(dir, "observed"), count)?
+        }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    ..
+}
+
+test "CLI publishes a watch cycle after its counts are visible to history readers" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", tmp.path())?.unset("TESTUDO_KEEP_RUNS")
+        let reporter = r#"my $s = IO::Socket::UNIX->new(Peer => $ENV{TESTUDO_SOCKET}) or die $!;
+            for my $event ('{"type":"hello","runId":"'.$ENV{TESTUDO_RUN_ID}.'"}',
+                '{"type":"runBegin"}', '{"type":"testBegin","testId":"t","title":"cart"}',
+                '{"type":"testEnd","testId":"t","status":"passed"}', '{"type":"runEnd","status":"passed"}') {
+                print $s pack("NC", 1+length($event), 1), $event;
+            }
+            alarm 10;
+            until (-e 'observed') { select undef,undef,undef,0.005 }"#
+        let opts = invocation(["cmd:/usr/bin/perl", tmp.path().clone(), "--", "-MIO::Socket::UNIX", "-e", reporter])?
+        provide { std.sys.Env.Overlay(move patch), std.sys.Stdio.Capture } {
+            provide { ReadWatchSummary(tmp.path()) } {
+                assert cli_run(opts, tmp.path(), Settings {})? == 0
+            }
+            assert read_text(tmp.join("observed")?)? == "1"
+        }
+    }
+}
+
 test "a closed output pipe interrupts the active runner and finishes its history once" {
     provide { std.sys.Host, SQLite, Posix } {
         let tmp = std.r#test.TempDir.new()?

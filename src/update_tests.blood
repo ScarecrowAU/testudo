@@ -218,6 +218,52 @@ test "closing the desktop lets an install helper finish cleanup on interrupt" {
     }
 }
 
+test "a slow installation survives the desktop shutdown deadline and completes its rollback" {
+    provide { std.sys.Host, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let cmd = std.sys.command("/bin/sh")
+        cmd.cwd = tmp.path().clone()
+        cmd.args = ["-c", r#"trap '' INT TERM; echo ready; sleep 0.25; echo restored > finished"#]
+        let deadline = now_ms() + 6000
+        {
+            let helper = Helper { process: Process.spawn(cmd)?, task: .Install(1) }
+            defer helper.close(1000000)
+            while helper.process.stdout.is_empty() && now_ms() < deadline {
+                assert !helper.process.advance()?
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert helper.process.stdout.to_str()? == "ready\n"
+        }
+        let file = tmp.join("finished")?
+        while !exists(file) && now_ms() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
+        assert read_text(file)? == "restored\n"
+    }
+}
+
+test "minisign accepts the signed fixture and rejects a different key or payload" {
+    provide { std.sys.Host } {
+        if env("TESTUDO_REQUIRE_MINISIGN") != "1" && (try tool_output("minisign", ["-v"], 5)).is_err() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        // An independent, disposable test key. No production signing material.
+        let key = "RWQm/1uY2PTkgJSD1Jl7jBVC735IJLZZNlFyvhwKFQYpTkM9lsMIrudJ"
+        let file = tmp.join("fixture")?
+        write_text(file, "Testudo minisign verification fixture\n")?
+        write_text("$file.minisig", """
+            untrusted comment: signature from minisign secret key
+            RUQm/1uY2PTkgPpre3n43fXRm/D0mvISBPiOIkQ/uIuNbhlxBmb59CwA/76bMn19Zu1l/eC0XsOQaF/ffgDgA/sqN4/jPQ1kew8=
+            trusted comment: Testudo test fixture
+            HWcMjK3+SWQGKUMoR+zqTBuEi1WB8fWmut9Xo9+7WIQGE2sJU/kzQ9C6veklhpqgjn585VcxBOT52DmnPY8QDw==
+
+            """)?
+        verify_signature(file, key)?
+        assert (try verify_release(file)).is_err()
+        write_text(file, "Changed payload\n")?
+        assert (try verify_signature(file, key)).is_err()
+    }
+}
+
 // Set TESTUDO_SIGNED_ARCHIVE to an unmodified published .tar.gz with its
 // .minisig sibling to exercise the embedded release key without network I/O.
 test "the published release key accepts a signed archive and rejects a different payload" {

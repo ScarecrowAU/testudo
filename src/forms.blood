@@ -197,8 +197,10 @@ priv fn storage_view(mut v: ui.View<Action>, d: Desktop) {
     let header = row(mut v, "header", 12.0)
     heading(mut v, "Storage")
     v.space()
-    if d.storage_error.is_empty() { mono(mut v, "${p.runs} finished runs  ·  ${decimal(p.bytes.to_f64() / 1048576.0)} MB") }
-    else { label(mut v, "Recording disabled", GOLD, 12.0) }
+    if !d.storage_error.is_empty() { label(mut v, "Recording disabled", GOLD, 12.0) }
+    else if p.storage_busy { label(mut v, "Updating storage…", MUTED, 12.0) }
+    else if p.bytes is .Some(bytes) { mono(mut v, "${p.runs} finished runs  ·  ${decimal(bytes.to_f64() / 1048576.0)} MB") }
+    else { mono(mut v, "${p.runs} finished runs  ·  Size unavailable", GOLD) }
     v.end(move header)
     label(mut v, "Current folder: ${short_path(d.data, d.home)}", BODY, 12.5)
     let folder = row(mut v, "folder")
@@ -208,7 +210,7 @@ priv fn storage_view(mut v: ui.View<Action>, d: Desktop) {
     v.end(move folder)
     if p.override_dir { label(mut v, "TESTUDO_DATA_DIR overrides the folder setting.", GOLD, 12.0) }
     label(mut v, "Folder changes take effect on restart. Existing recordings stay where they are.", MUTED, 12.0)
-    if !d.storage_error.is_empty() { v.end(move group); return }
+    if !d.storage_error.is_empty() || p.storage_busy { v.end(move group); return }
     rule(mut v, "line")
     let age_group = row(mut v, "age")
     label(mut v, "Older than", BODY, 12.0)

@@ -18,36 +18,45 @@ pub struct Transcript {
     lines: Vec<Line> = []
 }
 
-pub fn Transcript.matches(log: Transcript, t: Case) -> bool {
-    !log.id.is_empty() && log.id == t.id && log.first_seq == t.first_seq && log.last_output_seq == t.last_output_seq
+pub fn Transcript.selected(log: Transcript, t: Case) -> bool {
+    !log.id.is_empty() && log.id == t.id && log.first_seq == t.first_seq
 }
 
-pub fn Transcript.refresh(mut log: Transcript, s: Store, m: Model) needs { SQLite } fails { Error } {
+pub fn Transcript.matches(log: Transcript, t: Case) -> bool {
+    log.selected(t) && log.last_output_seq == t.last_output_seq
+}
+
+pub fn Transcript.refresh(mut log: Transcript, s: Store, m: Model, written: u64 = std.u64.MAX) needs { SQLite } fails { Error } {
     if log.id.is_empty() { return }
     let .Some(i) = m.test_no(log.id) else { log = Transcript {}; return }
     let t = m.tests[i]
     if log.first_seq != t.first_seq { log = Transcript {}; return }
     if log.last_output_seq == t.last_output_seq { return }
-    // Most updates fit in the live preview. Only read the database again
-    // after a burst or retry that already evicted some of the new output.
-    if log.lines.len() <= t.output_count && t.output_count - log.lines.len() <= t.lines.len() {
-        let first = t.lines.len() - (t.output_count - log.lines.len())
-        for j in first..t.lines.len() { log.lines.push(t.lines[j].clone()) }
-        log.last_output_seq = t.last_output_seq
-    } else {
-        let fresh = Transcript.load(s, m.id, t)?
-        fresh.page = log.page
-        log = move fresh
-    }
+    // A truncated or deleted run can supply only part of the requested
+    // range. Return to the preview instead of appending that prefix again.
+    errdefer { log = Transcript {} }
+    log.extend(s, m.id, t, written)?
 }
 
-pub fn Transcript.load(s: Store, run: str, t: Case) -> Transcript needs { SQLite } fails { Error } {
-    let log = Transcript { id: t.id.clone(), first_seq: t.first_seq, last_output_seq: t.last_output_seq }
-    if t.lines.len() == t.output_count { log.lines = t.lines.clone(); return log }
+priv fn Transcript.append_preview(mut log: Transcript, t: Case) -> bool {
+    if log.lines.len() > t.output_count || t.output_count - log.lines.len() > t.lines.len() { return false }
+    let first = t.lines.len() - (t.output_count - log.lines.len())
+    for j in first..t.lines.len() { log.lines.push(t.lines[j].clone()) }
+    log.last_output_seq = t.last_output_seq
+    true
+}
+
+// A burst or a retry can evict the missing lines from the live preview.
+// Read just the committed gap, then catch up from memory when possible.
+priv fn Transcript.extend(mut log: Transcript, s: Store, run: str, t: Case, written: u64) needs { SQLite } fails { Error } {
+    if log.append_preview(t) { return }
+    let first = std.num.max(t.first_seq, log.last_output_seq + 1)
+    if first >= written { return }
+    let last = std.num.min(t.last_output_seq, written - 1)
     let rows = s.db.rows("""
         SELECT seq,at,json FROM events WHERE run_id=?1 AND json_extract(json,'$.type')='testOutput'
           AND json_extract(json,'$.testId')=?2 AND seq BETWEEN ?3 AND ?4 ORDER BY seq
-        """, [run.clone(), t.id.clone(), "${t.first_seq}", "${t.last_output_seq}"])?
+        """, [run.clone(), t.id.clone(), "$first", "$last"])?
     for row in rows {
         let obj = json(row[2])?
         let source = text(obj, "stream")
@@ -55,7 +64,16 @@ pub fn Transcript.load(s: Store, run: str, t: Case) -> Transcript needs { SQLite
             log.lines.push(Line { seq: row_count(row, 0), at: row_time(row, 1), source: source.clone(), value: strip_ansi(value) })
         }
     }
-    if log.lines.len() < t.output_count { fail Error { message: "The complete log is no longer available in this recording." } }
+    if log.lines.len() < t.output_count && last == t.last_output_seq {
+        fail Error { message: "The complete log is no longer available in this recording." }
+    }
+    log.last_output_seq = last
+    let _ = log.append_preview(t)
+}
+
+pub fn Transcript.load(s: Store, run: str, t: Case, written: u64 = std.u64.MAX) -> Transcript needs { SQLite } fails { Error } {
+    let log = Transcript { id: t.id.clone(), first_seq: t.first_seq }
+    log.extend(s, run, t, written)?
     log
 }
 
@@ -130,6 +148,9 @@ pub fn Replay.load(s: Store, id: str, seconds: f64 = 0.0) -> Replay needs { SQLi
         let message = Message.event(id, at, event[1])?
         end = later(at, end)
         match text(message.obj, "type") {
+            "visualComparison" => {
+                if r.full.reviews.is_none() { r.full.reviews = .Some(retained_reviews(s.data, id)) }
+            }
             "testBegin" => {
                 let lane: u64 = 0
                 while lane < lanes.len() && r.spans[lanes[lane]].end > at { lane += 1 }
@@ -173,7 +194,9 @@ pub fn Replay.load(s: Store, id: str, seconds: f64 = 0.0) -> Replay needs { SQLi
 }
 
 pub fn Replay.sync(mut r: Replay) {
-    if r.cursor > 0 && r.messages[r.cursor - 1].at > r.player.at {
+    // A recovered run has no processExited. Its last JPEG can be later
+    // than every event, so moving off the end also undoes synthetic finish.
+    if r.current.end > r.player.at || (r.cursor > 0 && r.messages[r.cursor - 1].at > r.player.at) {
         r.current = Model {}
         r.cursor = 0
     }

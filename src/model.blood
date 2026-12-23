@@ -33,7 +33,7 @@ pub struct Case {
     file: str = ""
     line: u64 = 0
     project: str = ""
-    browser_mode: bool = false
+    browser_mode: Option<bool> = .None
     status: str = "pending"
     start: f64 = 0.0
     end: f64 = 0.0
@@ -97,6 +97,7 @@ pub struct Model {
     total: u64 = 0
     tests: Vec<Case> = []
     pages: Vec<Page> = []
+    reviews: Option<Set<str>> = .None
     lines: Vec<Line> = []
     priv test_index: Map<str, u64> = Map.new()
     priv page_index: Map<str, u64> = Map.new()
@@ -113,11 +114,12 @@ pub fn Model.page_no(m: Model, id: str) -> Option<u64> { m.page_index.lookup(id)
 // of pages, without retaining the old cycle's terminal previews or test list.
 priv fn Model.archive_cycle(mut m: Model) {
     let saved: Map<str, u64> = Map.new()
+    let shared = m.shared_status()
     for p in mut m.pages {
         if !p.cycle_status.is_empty() { continue }
         // Vitest can reuse an open, unassociated browser for the next edit.
         if p.test_id.is_empty() && p.closed == 0.0 { continue }
-        p.cycle_status = m.status.clone()
+        p.cycle_status = if p.test_id.is_empty() { shared.clone() } else { m.status.clone() }
         let id = p.test_id.clone()
         let .Some(j) = m.test_index.lookup(id) else { continue }
         if !saved.contains(id) {
@@ -134,9 +136,11 @@ priv fn Model.archive_cycle(mut m: Model) {
 
 // A shared recording may span a failed visual check, a passing retry and
 // several watch cycles. No single test ID identifies the frames to keep.
-priv fn Model.mark_shared_failure(mut m: Model) {
+priv fn Model.mark_shared_failure(mut m: Model, since: f64 = 0.0) {
     for p in mut m.pages {
-        if p.test_id.is_empty() && p.cycle_status.is_empty() { p.shared_failure = true }
+        if p.test_id.is_empty() && p.cycle_status.is_empty() && (p.closed == 0.0 || p.closed >= since) {
+            p.shared_failure = true
+        }
     }
 }
 
@@ -147,12 +151,16 @@ pub fn Model.page_case(m: Model, p: Page) -> Option<view Case> from { m } {
 }
 
 priv fn page_for_test(m: Model, id: str) -> str {
-    let i = m.pages.len()
-    while i > 0 {
-        i -= 1
-        if m.pages[i].cycle_status.is_empty() && m.pages[i].test_id == id { return m.pages[i].id.clone() }
+    // The previous worker can announce a page after its retry has started.
+    let best = ""
+    let attempt: u64 = 0
+    for p in m.pages {
+        if p.cycle_status.is_empty() && p.test_id == id && p.attempt >= attempt {
+            best = p.id.clone()
+            attempt = p.attempt
+        }
     }
-    ""
+    best
 }
 
 priv fn push_limited<T>(mut rows: Vec<T>, move item: T, cap: u64 = 5000) {
@@ -169,12 +177,23 @@ pub fn Page.url_at(p: Page, at: f64) -> str {
     p.url.clone()
 }
 
+// A Node failure can fail a mixed workspace without failing its browser
+// tests. Keep the run verdict for unattributed failures (e.g. setup errors).
+priv fn Model.shared_status(m: Model) -> str {
+    if failed(m.status) {
+        for t in m.tests {
+            if failed(t.status) && t.browser_mode is .Some(false) { return "passed" }
+        }
+    }
+    m.status.clone()
+}
+
 pub fn Model.page_status(m: Model, p: Page) -> str {
     if p.closed == 0.0 && p.cycle_status.is_empty() { return "running" }
     if m.page_case(p) is .Some(t) { return t.status_for(p) }
     if p.shared_failure { return "failed" }
     if !p.cycle_status.is_empty() { return p.cycle_status.clone() }
-    if m.end > 0.0 { return m.status.clone() }
+    if m.end > 0.0 { return m.shared_status() }
     "closed"
 }
 
@@ -241,7 +260,7 @@ priv fn apply_case(mut t: Case, event: Message, kind: str, seq: u64) {
                 })
                 t.lines.clear()
             }
-            t.browser_mode = flag(event.obj, "browserMode", t.browser_mode)
+            if field(event.obj, "browserMode").as_bool() is .Some(web) { t.browser_mode = .Some(web) }
             t.status = "running"
             t.start = at
             t.end = 0.0
@@ -278,7 +297,7 @@ priv fn apply_case(mut t: Case, event: Message, kind: str, seq: u64) {
                 push_limited(mut t.lines, Line { seq, at, source: source.clone(), value: strip_ansi(value) }, 2000)
             }
         }
-        "visualComparison" => t.visuals.push(Artifact { id: text(event.obj, "artifact"), summary: text(event.obj, "summary") })
+        "visualComparison" => t.visuals.push(Artifact { id: text(event.obj, "artifact"), summary: text(event.obj, "summary"), seq })
         _ => ()
     }
 }
@@ -331,12 +350,21 @@ pub fn Model.apply(mut m: Model, event: Message) {
             m.tests.push(Case {
                 id: id.clone(), title: text(event.obj, "title"), path: string_list(field(event.obj, "titlePath")) ?? []
                 file: text(event.obj, "file"), line: uint(event.obj, "line"), project: text(event.obj, "project")
-                grep_title: text(event.obj, "grepTitle"), browser_mode: flag(event.obj, "browserMode"), first_seq: seq
+                grep_title: text(event.obj, "grepTitle"), browser_mode: field(event.obj, "browserMode").as_bool(), first_seq: seq
             })
             // Vitest discovers the total one module at a time.
             m.total = std.num.max(m.total, m.tests.len())
         }
-        if m.test_no(id) is .Some(i) { apply_case(mut m.tests[i], event, kind, seq) }
+        if m.test_no(id) is .Some(i) {
+            apply_case(mut m.tests[i], event, kind, seq)
+            // Older adapters omit browserMode. Preserve potentially relevant
+            // footage, excluding known Node tests in a mixed workspace.
+            if kind == "testEnd" && m.tests[i].browser_mode != .Some(false) &&
+                (failed(m.tests[i].status) || flag(event.obj, "flaky")) {
+                let start = m.tests[i].start
+                m.mark_shared_failure(start)
+            }
+        }
         return
     }
     match kind {
@@ -358,7 +386,7 @@ pub fn Model.apply(mut m: Model, event: Message) {
         }
         "runEnd" => {
             m.status = text(event.obj, "status", "failed")
-            if failed(m.status) { m.mark_shared_failure() }
+            if failed(m.shared_status()) { m.mark_shared_failure() }
         }
         "processExited" => {
             m.status = final_status(m.status, event.obj)
@@ -462,7 +490,7 @@ priv fn grid_tiles(m: Model, at: f64, hide_completed: bool) -> Vec<Tile> {
     let groups: Map<str, Vec<u64>> = Map.new()
     let shared = vitest && paged.contains("")
     for i in 0..m.tests.len() {
-        if paged.contains(m.tests[i].id) || (shared && m.tests[i].browser_mode) { continue }
+        if paged.contains(m.tests[i].id) || (shared && m.tests[i].browser_mode == .Some(true)) { continue }
         if vitest && !m.tests[i].file.is_empty() {
             let indices = groups.remove(m.tests[i].file) ?? []
             indices.push(i)

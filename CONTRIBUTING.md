@@ -7,12 +7,12 @@ Bug reports, runner requests and pull requests are welcome. For anything bigger 
 You need:
 
 - Git, Make, curl, tar, Clang with C23 `#embed` support, and SQLite 3.42 or newer. `make toolchain` downloads the pinned [Blood](https://github.com/anomalyco/blood) compiler and standard library into `target/` and verifies the archive's SHA-256. You can also set `BLOOD` to the absolute path of a matching compiler.
-- Node 24 for the example projects. Testudo runs each project's own Node tools.
+- Perl for the process and Unix socket tests, and Node 24 for the example projects. Testudo runs each project's own Node tools.
 - On Apple silicon, macOS 15 or newer and the Xcode command line tools. CI uses Xcode 26.3 for C23 `#embed` in the Metal shaders.
 - On Linux, an x86-64-v3 or ARM64 system, a Vulkan driver and the desktop development libraries. For example, on Ubuntu 24.04:
 
   ```sh
-  sudo apt install git make curl unzip clang-20 lld-20 libsqlite3-dev \
+  sudo apt install git make curl unzip perl clang-20 lld-20 libsqlite3-dev \
     libfontconfig-dev libfreetype-dev libharfbuzz-dev libwayland-dev \
     libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libvulkan1 mesa-vulkan-drivers
   ```
@@ -61,7 +61,16 @@ make lint   # Blood type, ownership and lint checks
 make build  # both release entry points
 ```
 
-CI tests the locked dependencies and stages an install on Ubuntu and macOS. On Linux it runs the Playwright and Vitest suites, replays a recording, and verifies Storybook comparisons and the review controls in Chromium.
+CI tests the locked dependencies, stages an install and records Vitest on Ubuntu and macOS. On Linux it also runs Playwright, checks the rendered pixels in History and focused comparisons, and verifies Storybook comparisons and the review controls in Chromium.
+
+To check the native renderer locally after `make build`, run:
+
+```sh
+TESTUDO_SCREENSHOT_BIN="$PWD/target/release/testudo" \
+BLOOD_NO_VERDICT_CACHE=1 scripts/blood test src/pictures_tests.blood --timeout 90
+```
+
+Set `TESTUDO_HISTORY_PNG` as well to check a History screenshot taken at the end of an Acme Shop Playwright run.
 
 To exercise single-test reruns locally, install the Acme Shop and Storybook demo dependencies and Chromium as above, then run:
 

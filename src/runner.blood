@@ -6,6 +6,9 @@ pub struct Job {
     process: Process
     socket: Ingest
     label: str
+    priv out_scanned: u64 = 0
+    priv err_scanned: u64 = 0
+    priv source: u64 = 0
 }
 
 @derive(std.Json)
@@ -28,20 +31,31 @@ priv fn output_line(mut batch: Vec<Message>, run: str, stream: str, line: str) n
     batch.push(Message.event(run, timestamp(), raw)?)
 }
 
-priv fn output_lines(mut batch: Vec<Message>, run: str, stream: str, mut bytes: std.bytes.Bytes, eof: bool)
+priv fn output_lines(mut batch: Vec<Message>, run: str, stream: str, mut bytes: std.bytes.Bytes, mut scanned: u64, eof: bool, mut budget: Intake)
     needs { std.sys.Clock } fails { Error } {
     let start: u64 = 0
-    for i in 0..bytes.len() {
-        if bytes.view_of()[i] != 10 && i - start < 1048576 { continue }
-        let next = if bytes.view_of()[i] == 10 { i + 1 } else { i }
-        let end = if i > start && bytes.view_of()[i - 1] == 13 { i - 1 } else { i }
-        let line = std.text.from_utf8_lossy(bytes.view_of()[start..end])
-        output_line(mut batch, run, stream, line)?
+    while !budget.full() && start < bytes.len() {
+        // A child may hold an unfinished line for minutes between writes.
+        let limit = std.num.min(bytes.len(), start + 1048577)
+        let i = std.bytes.find_byte(bytes, start + scanned, limit, 10)
+        scanned = 0
+        let end = i
+        let next = i
+        if i < limit {
+            if i > start && bytes.view_of()[i - 1] == 13 { end -= 1 }
+            next += 1
+        } else if i - start > 1048576 {
+            // Split oversized lines without bisecting a UTF-8 character.
+            end -= 1
+            while i - end < 4 && bytes.view_of()[end] & 192 == 128 { end -= 1 }
+            next = end
+        } else if !eof {
+            scanned = i - start
+            break
+        }
+        budget.consume(next - start)
+        output_line(mut batch, run, stream, std.text.from_utf8_lossy(bytes.view_of()[start..end]))?
         start = next
-    }
-    if eof && start < bytes.len() {
-        output_line(mut batch, run, stream, std.text.from_utf8_lossy(bytes.view_of()[start..bytes.len()]))?
-        start = bytes.len()
     }
     if start > 0 { bytes.consume(start) }
 }
@@ -73,19 +87,35 @@ pub fn Job.start(s: Suite, user: Vec<str>, selected: str, settings: Settings, da
     Job { process: move process, socket: move socket, label: s.label.clone() }
 }
 
-pub fn Job.advance(mut job: Job, mut batch: Vec<Message>) -> bool
+pub fn Job.advance(mut job: Job, mut batch: Vec<Message>, mut budget: Intake) -> bool
     needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Fs, Posix } fails { Error } {
-    let done = job.process.advance()?
+    // Do not pile a fresh read on top of lines still waiting for decoding.
+    let before = job.process.stdout.len() + job.process.stderr.len()
+    let buffered = before > job.out_scanned + job.err_scanned
+    let allowance = if buffered { 0u64 } else { std.num.min(131072, (budget.read + 1) / 2) }
+    let done = job.process.advance(true, allowance)?
+    let read = job.process.stdout.len() + job.process.stderr.len() - before
+    budget.read -= std.num.min(budget.read, read)
     let run = job.socket.id.clone()
-    output_lines(mut batch, run, "stdout", mut job.process.stdout, done || job.process.out_eof)?
-    output_lines(mut batch, run, "stderr", mut job.process.stderr, done || job.process.err_eof)?
-    job.socket.receive(mut batch)?
-    if !done { return false }
-    let since = now_ms() - job.process.ended
-    if since < 20 || (since < 3000 && !job.socket.peers.is_empty_linear()) { return false }
+    // Rotate after exhausting a turn so a noisy stream cannot starve the
+    // reporter or the other pipe. Always drain before publishing exit.
+    for _ in 0..3 {
+        let source = job.source
+        job.source = (source + 1) % 3
+        match source {
+            0 => output_lines(mut batch, run, "stdout", mut job.process.stdout, mut job.out_scanned, done || job.process.out_eof, mut budget)?
+            1 => output_lines(mut batch, run, "stderr", mut job.process.stderr, mut job.err_scanned, done || job.process.err_eof, mut budget)?
+            _ => job.socket.receive(mut batch, mut budget, job.process.ended)?
+        }
+        if budget.full() { return false }
+    }
+    if !done || buffered || budget.read == 0 || budget.events < 2 { return false }
+    if now_ms() < job.process.ended + 20 || !job.socket.peers.is_empty_linear() { return false }
     if job.process.signal != 0 {
+        budget.consume(64)
         batch.push(Message.event(run, timestamp(), r#"{"type":"runEnd","status":"interrupted"}"#)?)
     }
+    budget.consume(64)
     let code = if job.process.exit is .Some(.Code(n)) { "$n" } else { "null" }
     batch.push(Message.event(run, timestamp(), "{\"type\":\"processExited\",\"code\":$code}")?)
     true
@@ -102,21 +132,15 @@ pub struct Completed { id: str, label: str, code: u8, stopped: bool }
 pub struct Runs {
     jobs: Vec<Job>
     next: u64 = 1
+    priv cursor: u64 = 0
     batch: Vec<Message> = []
-    recorder: Recorder
+    storage_error: str = ""
     record: bool
     data: str
 }
 
-pub fn Runs.new(data: str, record: bool = true) -> Runs needs { std.sys.Env } {
-    Runs { data: data.clone(), record, jobs: Vec.new_linear(), recorder: Recorder { policy: Retention.load() } }
-}
-
-pub fn Runs.prepare(mut runs: Runs, store: Store) needs { SQLite, std.sys.Process, std.sys.Fs, Posix } {
-    if !runs.record { return }
-    store.prepare_recording(runs.recorder.policy) catch {
-        Error { message } => runs.recorder.problem = "Preparing recordings: $message"
-    }
+pub fn Runs.new(data: str, record: bool = true) -> Runs {
+    Runs { data: data.clone(), record, jobs: Vec.new_linear() }
 }
 
 pub fn Runs.start(mut runs: Runs, suite: Suite, args: Vec<str>, settings: Settings, selected: str = "") -> str
@@ -134,38 +158,46 @@ pub fn Runs.stop(mut runs: Runs, id: str = "") needs { std.sys.Fs, std.sys.Clock
     }
 }
 
-pub fn Runs.advance(mut runs: Runs, store: Store) -> Vec<Completed>
-    needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Posix, SQLite } fails { Error } {
+priv const STORAGE_LIMIT: u64 = 64 * 1024 * 1024
+priv const STOP_LIMIT: u64 = STORAGE_LIMIT + 8 * 1024 * 1024
+
+pub fn Runs.advance(mut runs: Runs, pending: u64 = 0) -> Vec<Completed>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Posix } fails { Error } {
     let completed: Vec<Completed> = []
-    let i = runs.jobs.len_linear()
-    while i > 0 {
-        i -= 1
-        if runs.jobs[i].advance(mut runs.batch)? {
+    let budget = Intake {}
+    for _ in 0..runs.jobs.len_linear() {
+        if budget.full() || budget.read == 0 { break }
+        if runs.cursor >= runs.jobs.len_linear() { runs.cursor = 0 }
+        let i = runs.cursor
+        if pending >= STORAGE_LIMIT {
+            runs.cursor += 1
+            if runs.jobs[i].process.signal == 0 { continue }
+            // Cancellation has a small reserve. Beyond it only progress
+            // signals and reaping until the writer acknowledges more work.
+            if pending >= STOP_LIMIT { let _ = runs.jobs[i].process.advance(true, 0)?; continue }
+            runs.cursor = i
+        }
+        if runs.jobs[i].advance(mut runs.batch, mut budget)? {
             let job = runs.jobs.swap_remove(i) catch { NotFound { .. } => continue }
             completed.push(Completed {
                 id: job.socket.id.clone(), label: job.label.clone(), code: exit_code(job.process.exit)
                 stopped: job.process.signal != 0 || !(job.process.exit is .Some(.Code(_)))
             })
             job.close()
-        }
-    }
-    if runs.record {
-        // The runner owns the exit code. An unavailable history database must
-        // neither cancel other suites nor discard their live output.
-        runs.recorder.save(store, runs.batch) catch {
-            Error { message } => runs.recorder.problem = "Saving history: $message"
-        }
+        } else { runs.cursor += 1 }
     }
     completed
 }
 
-priv fn stop_and_drain(mut runs: Runs, store: Store) needs { std.sys.Host, Posix, SQLite } {
+pub fn Runs.stop_and_drain(mut runs: Runs, save: |move Vec<Message>| -> ()) needs { std.sys.Host, Posix } {
     runs.stop()
     while !runs.jobs.is_empty_linear() {
-        let _ = runs.advance(store) catch { Error { message } => { warn(message); break } }
-        runs.batch.clear()
+        let _ = runs.advance() catch { Error { message } => { warn(message); break } }
+        if runs.record && !runs.batch.is_empty() { save(std.mem.replace(mut runs.batch, [])) }
+        else { runs.batch.clear() }
         if !runs.jobs.is_empty_linear() { std.sys.Clock.sleep(std.time.millis(5)) }
     }
+    if runs.record && !runs.batch.is_empty() { save(std.mem.replace(mut runs.batch, [])) }
 }
 
 pub fn Runs.close(move runs: Runs) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, Posix } {

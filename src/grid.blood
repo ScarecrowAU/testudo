@@ -104,7 +104,10 @@ priv fn grid_cell(mut v: ui.View<Action>, d: Desktop, m: Model, tile: Tile, i: u
         w: fixed(w), h: .Fill, gap: 2.0, pad: ui.Insets.all(5.0)
         style: surface(mut v, CARD, 7.0, if selected { BLUE } else { EDGE }, true)
     })
-    v.on_click(.Tile(i))
+    let target = if !tile.page.is_empty() { TileTarget.Page(tile.page.clone()) }
+        else if !tile.file.is_empty() { TileTarget.File(tile.file.clone()) }
+        else { TileTarget.Test(m.tests[tile.tests[0]].id.clone()) }
+    v.on_click(.Tile { run: m.id.clone(), cycle: m.cycle, target })
     let path = ""
     if m.page_no(tile.page) is .Some(j) {
         let page = m.pages[j]
@@ -142,6 +145,11 @@ priv fn grid_cell(mut v: ui.View<Action>, d: Desktop, m: Model, tile: Tile, i: u
 
 priv struct PreviewLine { value: str, color: u32 }
 
+priv fn step_line(step: Step) -> PreviewLine {
+    if !step.error.is_empty() { return PreviewLine { value: "× ${step.title}", color: RED } }
+    PreviewLine { value: "› ${step.title}", color: MUTED }
+}
+
 priv fn terminal_lines(m: Model, tile: Tile, limit: u64) -> Vec<PreviewLine> {
     let lines: Vec<PreviewLine> = []
     let first_error = std.u64.MAX
@@ -154,6 +162,9 @@ priv fn terminal_lines(m: Model, tile: Tile, limit: u64) -> Vec<PreviewLine> {
         }
         for line in t.lines {
             lines.push(PreviewLine { value: "  ${line.value}", color: if line.source == "stderr" { GOLD } else { BODY } })
+        }
+        if t.output_count == 0 && tile.file.is_empty() {
+            for step in t.steps { lines.push(step_line(step)) }
         }
         if !t.note.is_empty() { lines.push(PreviewLine { value: t.note.clone(), color: GOLD }) }
         if !t.error.is_empty() {
@@ -185,7 +196,8 @@ priv fn log_lines(mut v: ui.View<Action>, lines: Vec<Line>, first: u64, end: u64
 
 priv fn log_output(mut v: ui.View<Action>, d: Desktop, t: Case) {
     let log = d.pane.transcript
-    if log.matches(t) {
+    let waiting = !d.replay && d.unwritten.contains(d.model().id) && log.selected(t)
+    if log.matches(t) || (waiting && !log.lines.is_empty()) {
         let first = std.num.min(log.page * LOG_PAGE, log.lines.len())
         let end = std.num.min(first + LOG_PAGE, log.lines.len())
         let controls = row(mut v, "pages")
@@ -197,12 +209,13 @@ priv fn log_output(mut v: ui.View<Action>, d: Desktop, t: Case) {
         log_lines(mut v, log.lines, first, end)
         return
     }
-    let available = d.storage_error.is_empty()
+    let available = d.recorded(d.model().id)
     let n = if available { std.num.min(t.lines.len(), LOG_PAGE) } else { t.lines.len() }
     if t.output_count > n {
         let controls = row(mut v, "preview")
         mono(mut v, "Latest $n of ${t.output_count} lines")
-        if available { small(mut v, "full", "Read full log", .Transcript { id: t.id.clone(), page: 0 }, .Normal) }
+        if waiting { label(mut v, "Loading full log…", MUTED, 11.0) }
+        else if available { small(mut v, "full", "Read full log", .Transcript { id: t.id.clone(), page: 0 }, .Normal) }
         else { label(mut v, "Recording disabled", GOLD, 11.0) }
         v.end(move controls)
     }
@@ -227,18 +240,22 @@ priv fn log_view(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32) {
         let rerun = t.line > 0 && !t.file.is_empty() && (m.runner == "playwright" || m.runner == "vitest")
         flex(mut v, "name", t.title, w - (if rerun { 395.0 } else { 290.0 }), INK, 13.5, ui.FACE_MEDIUM)
         if t.end > 0.0 { mono(mut v, duration(t.duration)) }
-        if d.storage_error.is_empty() && !t.visuals.is_empty() {
-            small(mut v, "review", "Visual", .Visual { run: m.id.clone(), artifact: t.visuals[0].id.clone() }, .Active)
-        }
+        review_button(mut v, d, m, t)
         if rerun { small(mut v, "retry", "Re-run test", .RerunTest(t.id.clone()), .Normal) }
         v.end(move header)
+        if t.path.len() > 1 { mono(mut v, std.text.join(t.path.slice(0, t.path.len() - 1), " › ")) }
         if !t.file.is_empty() { mono(mut v, "${t.file}:${t.line}") }
         if !t.note.is_empty() { label(mut v, t.note, GOLD) }
-        log_output(mut v, d, t)
+        if t.output_count == 0 {
+            for step in t.steps {
+                let line = step_line(step)
+                mono(mut v, line.value, line.color, 12.0)
+            }
+        } else { log_output(mut v, d, t) }
         if !t.error.is_empty() {
             mono(mut v, t.error, RED, 12.0)
             small(mut v, "copy", "Copy error", .Copy(t.error.clone()), .Normal)
-        } else if t.output_count == 0 && t.note.is_empty() { label(mut v, "No console output", DIM, 12.0) }
+        } else if t.output_count == 0 && t.steps.is_empty() && t.note.is_empty() { label(mut v, "No console output", DIM, 12.0) }
         v.end(move card)
     }
     v.end(move list)

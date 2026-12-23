@@ -16,6 +16,7 @@ pub struct Argument {
 priv fn canonical(name: str) -> str from {} {
     match name {
         "--max-workers" => "--maxWorkers"
+        "--min-workers" => "--minWorkers"
         "--test-timeout" => "--testTimeout"
         "--hook-timeout" => "--hookTimeout"
         "-j" => "--workers"
@@ -26,7 +27,7 @@ priv fn canonical(name: str) -> str from {} {
 
 priv fn vitest_scalar(name: str) -> bool {
     match name {
-        "--maxWorkers" | "--retry" | "--testTimeout" | "--hookTimeout" | "--bail" => true
+        "--maxWorkers" | "--minWorkers" | "--retry" | "--testTimeout" | "--hookTimeout" | "--bail" => true
         _ => false
     }
 }
@@ -70,7 +71,15 @@ priv fn optional_operand(kind: str, name: str, next: str) -> bool {
         "mergereports" | "listtags" | "tagsfilter" | "outputfile" | "configloader" | "teardowntimeout" |
         "slowtestthreshold" | "maxconcurrency" | "attachmentsdir" | "execargv" | "vmmemorylimit" |
         "browser" | "browser.name" | "browser.api" | "browser.api.host" | "browser.api.port" | "browser.trace" |
-        "browser.connecttimeout" | "browser.detailspanelposition" | "browser.locators" |
+        "browser.connecttimeout" | "browser.detailspanelposition" | "browser.locators" | "browser.provider" |
+        "browser.provideroptions" | "coverage.extension" | "pooloptions" | "pooloptions.threads" |
+        "pooloptions.vmthreads" | "pooloptions.forks" | "pooloptions.vmforks" |
+        "pooloptions.threads.maxthreads" | "pooloptions.threads.minthreads" | "pooloptions.vmthreads.maxthreads" |
+        "pooloptions.vmthreads.minthreads" | "pooloptions.vmthreads.memorylimit" | "pooloptions.forks.maxforks" |
+        "pooloptions.forks.minforks" | "pooloptions.vmforks.maxforks" | "pooloptions.vmforks.minforks" |
+        "pooloptions.vmforks.memorylimit" | "experimental" | "experimental.vcsprovider" |
+        "experimental.importdurations.print" | "experimental.importdurations.limit" |
+        "experimental.importdurations.thresholds.warn" | "experimental.importdurations.thresholds.danger" |
         "sequence" | "sequence.hooks" | "sequence.setupfiles" | "retry.count" | "retry.delay" | "retry.condition" |
         "coverage.provider" | "coverage.include" | "coverage.exclude" | "coverage.reportsdirectory" |
         "coverage.reporter" | "coverage.ignoreclassmethods" | "coverage.processingconcurrency" |
@@ -152,7 +161,14 @@ priv fn without_selectors(kind: str, args: Vec<str>) -> Vec<str> fails { Error }
     validate_options(opts)?
     let result: Vec<str> = []
     for opt in opts {
+        if opt.start == 0 && kind == "vitest" && vitest_command(args) {
+            // `related` is itself a file selector. Keep execution modes,
+            // including an explicit `run` overriding a configured `watch`.
+            result.push(if args[0] == "related" { "run" } else { args[0].clone() })
+            continue
+        }
         if !opt.name.starts_with("-") { continue }
+        if kind == "vitest" && opt.name == "--standalone" { continue }
         match opt.name {
             "--grep" | "-G" | "--grep-invert" | "-t" | "--testNamePattern" | "--test-name-pattern" => continue
             "--project" | "--shard" | "--last-failed" | "--test-list" | "--test-list-invert" |

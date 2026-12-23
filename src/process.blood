@@ -2,7 +2,7 @@
 // require an additional snapshot taken while the parent is still alive.
 namespace testudo
 
-priv extern service Posix {
+priv shareable extern service Posix {
     fn signal(pid: i32, sig: i32) -> i32 = "kill"
     fn accept(fd: i32, addr: u64, len: u64) -> i32 fails { std.os.Errno } = "accept"
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
@@ -118,8 +118,8 @@ pub fn Process.stop(mut p: Process) needs { std.sys.Fs, std.sys.Process, std.sys
     signal_group(p.pid, 2)
 }
 
-priv fn pump_pipe(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, stderr: bool) -> bool fails { Error } {
-    let limit = buf.len() + 1048576
+priv fn pump_pipe(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, stderr: bool, allowance: u64) -> bool fails { Error } {
+    let limit = buf.len() + allowance
     while buf.len() < limit {
         let n = try {
             if stderr { child.read_stderr_within(mut buf, 0)? } else { child.read_stdout_within(mut buf, 0)? }
@@ -134,10 +134,11 @@ priv fn pump_pipe(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, stderr: 
     false
 }
 
-pub fn Process.advance(mut p: Process) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, Posix } fails { Error } {
+pub fn Process.advance(mut p: Process, allow_kill: bool = true, allowance: u64 = 1048576) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, Posix } fails { Error } {
     let now = now_ms()
-    if !p.out_eof { p.out_eof = pump_pipe(mut p.io, mut p.stdout, false)? }
-    if !p.err_eof { p.err_eof = pump_pipe(mut p.io, mut p.stderr, true)? }
+    if !p.out_eof { p.out_eof = pump_pipe(mut p.io, mut p.stdout, false, allowance)? }
+    if !p.err_eof { p.err_eof = pump_pipe(mut p.io, mut p.stderr, true, allowance)? }
     if p.exit.is_none() {
         p.exit = p.io.try_wait() catch { e => fail io_error(e) }
         if p.exit.is_some() {
@@ -147,7 +148,7 @@ pub fn Process.advance(mut p: Process) -> bool needs { std.sys.Process, std.sys.
         } else if p.signal == 2 && now >= p.interrupt + 5000 {
             signal_group(p.pid, 15)
             p.signal = 15
-        } else if p.signal == 15 && now >= p.interrupt + 7000 {
+        } else if allow_kill && p.signal == 15 && now >= p.interrupt + 7000 {
             signal_group(p.pid, 9)
             p.signal = 9
         }
@@ -168,6 +169,8 @@ pub fn Process.close(move p: Process) needs { std.sys.Fs, std.sys.Process, Posix
         let _ = stop_survivors(tree, pid, 9)
     }
     if survivors || exit.is_none() { let _ = stop_survivors(snapshot, pid, 9) }
+    // IoChild owns the original group. abort() kills remaining members
+    // even after try_wait() reaped the leader; snapshots cover other groups.
     io.abort()
 }
 

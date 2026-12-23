@@ -6,13 +6,80 @@ test "run IDs separate simultaneous processes without changing the timestamp and
     assert run_id(1000, 4294967295, 5) == "1000-42949672955"
 }
 
+test "runner pipes resume partial lines across idle polls, CRLF, UTF-8 splits and EOF" {
+    provide { std.sys.Host } {
+        let batch: Vec<Message> = []
+        let buf = std.bytes.Bytes.new()
+        let scanned: u64 = 0
+        let budget = Intake {}
+        buf.push_str("one\r")
+        output_lines(mut batch, "r", "stdout", mut buf, mut scanned, false, mut budget)?
+        assert scanned == 4 && batch.is_empty()
+        buf.push_str("\n\n")
+        buf.push_str(std.text.repeat("a", 1048575))
+        buf.push_byte(0xf0)
+        for _ in 0..10 { output_lines(mut batch, "r", "stdout", mut buf, mut scanned, false, mut budget)? }
+        assert scanned == 1048576 && buf.len() == scanned && batch.len() == 2
+        assert text(batch[0].obj, "line") == "one" && text(batch[1].obj, "line").is_empty()
+        buf.push_bytes([0x9f, 0x90, 0xa2])
+        buf.push_str("end")
+        output_lines(mut batch, "r", "stdout", mut buf, mut scanned, false, mut budget)?
+        assert batch.len() == 3 && text(batch[2].obj, "line").len() == 1048575 && scanned == 7
+        output_lines(mut batch, "r", "stdout", mut buf, mut scanned, true, mut budget)?
+        assert text(batch[3].obj, "line") == "🐢end" && scanned == 0 && buf.is_empty()
+    }
+}
+
+test "short output lines share a budget across jobs and streams, and only stopping jobs use the reserve" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", tmp.path())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let runs = Runs.new(tmp.path())
+            defer runs.close()
+            let suite = command_suite(tmp.path(), "/bin/sh")
+            let a = runs.start(suite, ["-c", "exec sleep 30"], Settings {})?
+            let b = runs.start(suite, ["-c", "exec sleep 30"], Settings {})?
+            for i in 0..2 {
+                runs.jobs[i].process.stdout.push_str(std.text.repeat("out\n", 1024))
+                runs.jobs[i].process.stderr.push_str(std.text.repeat("err\n", 1024))
+            }
+            for id in [a.clone(), b.clone(), a.clone(), b.clone()] {
+                runs.batch.clear()
+                let _ = runs.advance()?
+                assert runs.batch.len() == 512
+                for event in runs.batch { assert event.run == id }
+            }
+            assert text(runs.batch[0].obj, "line") == "err"
+            runs.batch.clear()
+            runs.stop(a)
+            let _ = runs.advance(STOP_LIMIT)?
+            assert runs.batch.is_empty()
+            let _ = runs.advance(STORAGE_LIMIT)?
+            assert runs.batch.len() == 512
+            for event in runs.batch { assert event.run == a }
+            assert runs.jobs[1].process.stdout.len() == 2048 && runs.jobs[1].process.stderr.len() == 2048
+            let count = runs.batch.len()
+            runs.batch.clear()
+            runs.stop_and_drain { move batch =>
+                for event in batch { if text(event.obj, "type") == "stdio" { count += 1 } }
+            }
+            assert count == 2048 && runs.jobs.is_empty_linear()
+        }
+    }
+}
+
 priv fn recorded_suite(mut runs: Runs, s: Store, suite: Suite, args: Vec<str>, selected: str = "") -> Model
     needs { std.sys.Host, SQLite, Posix } fails { Error } {
     let id = runs.start(suite, args, Settings {}, selected)?
+    let recorder = Recorder { policy: Retention {} }
     let deadline = now_ms() + 20000
     while !runs.jobs.is_empty_linear() {
         if now_ms() > deadline { fail Error { message: "${suite.kind} timed out" } }
-        for done in runs.advance(s)? {
+        let completed = runs.advance()?
+        recorder.save(s, runs.batch)?
+        for done in completed {
             if done.code != 0 {
                 for event in s.events(id)? {
                     let line = text(json(event[1])?, "line")
@@ -79,7 +146,6 @@ test "same-line reruns select one tagged Playwright loop case and one Vitest eac
             defer store.close()
             let runs = Runs.new(dir)
             defer runs.close()
-            runs.recorder.policy = Retention {}
             let project = ProjectView { suites: discover(dir) }
             assert project.suites.len() == 2
             for suite in project.suites {
@@ -111,7 +177,7 @@ test "Vitest browser reruns select one case despite source maps and overlapping 
         std.sys.Env.Test.set("TESTUDO_VITEST_RERUN", "inherited")
         fixture("/app", "node_modules/.bin/vitest")?
         let suite = Suite { id: "web", dir: "/app", root: "/app", label: "web", kind: "vitest" }
-        let t = Case { id: "1", title: "Primary", file: "/app/Button.stories.jsx", line: 10, project: "chromium", browser_mode: true }
+        let t = Case { id: "1", title: "Primary", file: "/app/Button.stories.jsx", line: 10, project: "chromium", browser_mode: .Some(true) }
         let args = rerun_args("vitest", suite.dir, t)
         let single = Launch.prepare(suite, args, "/adapters", true)?
         assert single.args == ["Button.stories.jsx:10", "--project=chromium", "--testNamePattern=^Primary$"]
@@ -148,13 +214,12 @@ test "Vitest browser reruns select one case despite source maps and overlapping 
             defer store.close()
             let runs = Runs.new(dir)
             defer runs.close()
-            runs.recorder.policy = Retention {}
             let project = ProjectView { suites: discover(dir) }
             let original = recorded_suite(mut runs, store, project.suites[0], ["Button.test.ts"])?
             assert original.counts().passed == 4
             let chosen = for item in original.tests {
                 if item.file == join(dir, "Button.test.ts") && item.title == "Primary" {
-                    assert item.browser_mode && item.line == 6
+                    assert item.browser_mode == .Some(true) && item.line == 6
                     break item.id.clone()
                 }
             } else { "" }
@@ -178,7 +243,7 @@ test "runner captures both streams, partial lines and exact exit codes across si
             defer s.close()
             let runs = Runs.new(tmp.path())
             defer runs.close()
-            runs.recorder.policy = Retention {}
+            let recorder = Recorder { policy: Retention {} }
             let suite = command_suite(tmp.path(), "/bin/sh")
             let id = runs.start(suite, ["-c", "printf '\\033[31mok\\033[0m\\nlast'; printf 'problem\\n' >&2; exit 7"], Settings {})?
             let id2 = runs.start(suite, ["-c", r#"test "$TESTUDO_FRAME_RATE" = 15"#], Settings { frame_rate: 15 })?
@@ -186,7 +251,8 @@ test "runner captures both streams, partial lines and exact exit codes across si
             let deadline = now_ms() + 6000
             let codes: Map<str, u8> = Map.new()
             while !runs.jobs.is_empty_linear() && now_ms() < deadline {
-                for done in runs.advance(s)? { codes.insert(done.id.clone(), done.code) }
+                for done in runs.advance()? { codes.insert(done.id.clone(), done.code) }
+                recorder.save(s, runs.batch)?
                 runs.batch.clear()
                 std.sys.Clock.sleep(std.time.millis(2))
             }
@@ -216,6 +282,7 @@ test "a database write failure preserves live output and runner exit codes" {
             s.db.exec("PRAGMA query_only=ON")?
             let runs = Runs.new(tmp.path())
             defer runs.close()
+            let recorder = Recorder { policy: Retention {} }
             let suite = command_suite(tmp.path(), "/bin/sh")
             let _ = runs.start(suite, ["-c", "echo one; exit 3"], Settings {})?
             let _ = runs.start(suite, ["-c", "echo two"], Settings {})?
@@ -223,14 +290,27 @@ test "a database write failure preserves live output and runner exit codes" {
             let codes: Vec<u8> = []
             let deadline = now_ms() + 6000
             while !runs.jobs.is_empty_linear() && now_ms() < deadline {
-                for done in runs.advance(s)? { codes.push(done.code) }
+                for done in runs.advance()? { codes.push(done.code) }
+                recorder.write(s, runs.batch)
                 for event in runs.batch { lines.push(text(event.obj, "line")) }
                 runs.batch.clear()
                 std.sys.Clock.sleep(std.time.millis(2))
             }
-            assert runs.recorder.problem.contains("SQLite")
+            assert recorder.retry_error.contains("SQLite")
             assert lines.contains("one") && lines.contains("two")
             assert codes.contains(0) && codes.contains(3)
+            // Nothing else will arrive to trigger a retry after the last
+            // process exits. The shutdown path is responsible for it.
+            s.db.exec("PRAGMA query_only=OFF")?
+            runs.stop_and_drain { move batch => recorder.write(s, batch) }
+            recorder.finish(s)
+            assert recorder.retry_error.is_empty() && recorder.problem.is_empty()
+            assert s.finished()?.len() == 2
+            for row in s.runs()? {
+                let events = s.events(row.id)?
+                assert events.len() == 3 && text(json(events[2][1])?, "type") == "processExited"
+                assert (row.code == "0" && row.status == "passed") || (row.code == "3" && row.status == "failed")
+            }
         }
     }
 }
@@ -245,13 +325,14 @@ test "interrupt gives the runner time to flush and records an interrupted exit" 
             defer s.close()
             let runs = Runs.new(tmp.path())
             defer runs.close()
-            runs.recorder.policy = Retention {}
+            let recorder = Recorder { policy: Retention {} }
             let args: Vec<str> = ["-c", "trap 'echo cleanup; exit 0' INT; echo ready; while :; do sleep 1; done"]
             let id = runs.start(command_suite(tmp.path(), "/bin/sh"), args, Settings {})?
             let deadline = now_ms() + 9000
             let cleanup = false
             while !runs.jobs.is_empty_linear() && now_ms() < deadline {
-                let _ = runs.advance(s)?
+                let _ = runs.advance()?
+                recorder.save(s, runs.batch)?
                 let stop = false
                 for event in runs.batch {
                     if text(event.obj, "line") == "ready" { stop = true }
@@ -263,6 +344,82 @@ test "interrupt gives the runner time to flush and records an interrupted exit" 
             }
             assert cleanup
             assert s.run(id)?.status == "interrupted"
+        }
+    }
+}
+
+test "closing a reaped runner kills a same-group helper that ignores interrupt and terminate" {
+    provide { std.sys.Host, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let cmd = std.sys.command("/bin/sh")
+        cmd.cwd = tmp.path().clone()
+        cmd.args = ["-c", r#"trap 'exit 0' INT
+            /bin/sh -c 'trap "" INT TERM; echo $$ > ready; exec sleep 30' >/dev/null 2>&1 &
+            wait"#]
+        let pid: i32 = 0
+        let group: i32 = 0
+        let ready = join(tmp.path(), "ready")
+        let deadline = now_ms() + 6000
+        {
+            let runner = Process.spawn(cmd)?
+            defer runner.close()
+            group = runner.pid
+            while pid == 0 && now_ms() < deadline {
+                pid = parse_pid((read_text(ready) ?? "").trim())
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert pid > 1 && pid != group && Posix.signal(pid, 0) == 0
+            runner.stop()
+            while !runner.advance()? && now_ms() < deadline { std.sys.Clock.sleep(std.time.millis(5)) }
+            assert runner.exit.is_some() && Posix.signal(pid, 0) == 0
+        }
+        // A container's PID 1 may not reap immediately. A zombie is no
+        // longer running and linux_info excludes it from process_list.
+        loop {
+            let alive = for p in process_list() { if p.pid == pid && p.group == group { break true } } else { false }
+            if !alive { break }
+            assert now_ms() < deadline
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+}
+
+test "stopping a runner finds and terminates an uncooperative helper in another session" {
+    provide { std.sys.Host, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let cmd = std.sys.command("/bin/sh")
+        cmd.cwd = tmp.path().clone()
+        // macOS lacks setsid(1). Perl exposes the same syscall on both hosts.
+        cmd.args = ["-c", r#"trap 'exit 0' INT
+            /usr/bin/perl -MPOSIX -e '
+                POSIX::setsid() > 1 or die;
+                $SIG{INT} = $SIG{TERM} = "IGNORE";
+                open(my $f, ">", "ready") or die; print $f $$; close($f);
+                sleep 30;
+            ' >/dev/null 2>&1 &
+            wait"#]
+        let runner = Process.spawn(cmd)?
+        defer runner.close()
+        let ready = join(tmp.path(), "ready")
+        let deadline = now_ms() + 9000
+        let pid: i32 = 0
+        while pid == 0 && now_ms() < deadline {
+            pid = parse_pid((read_text(ready) ?? "").trim())
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert pid > 1 && pid != runner.pid
+        runner.stop()
+        let detached = for p in runner.snapshot { if p.pid == pid && p.group == pid { break true } } else { false }
+        assert detached
+        while !runner.advance()? && now_ms() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
+        assert runner.exit.is_some() && !runner.survivors
+        loop {
+            let alive = for p in process_list() { if p.pid == pid && p.group == pid { break true } } else { false }
+            if !alive { break }
+            assert now_ms() < deadline
+            std.sys.Clock.sleep(std.time.millis(10))
         }
     }
 }

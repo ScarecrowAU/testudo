@@ -50,6 +50,9 @@ test "explicit retry indices associate pages even when worker and reporter event
     model_event(mut m, 4.0, r#"{"type":"pageOpened","testId":"t","pageId":"second","retry":1}"#)?
     model_event(mut m, 5.0, r#"{"type":"testBegin","testId":"t","title":"retry"}"#)?
     model_event(mut m, 6.0, r#"{"type":"pageOpened","testId":"t","pageId":"first","retry":0}"#)?
+    assert page_for_test(m, "t") == "second"
+    model_event(mut m, 6.5, r#"{"type":"pageOpened","testId":"t","pageId":"latest","retry":1}"#)?
+    assert page_for_test(m, "t") == "latest"
     model_event(mut m, 7.0, r#"{"type":"testEnd","testId":"t","status":"skipped","note":"no cart"}"#)?
     m.finish(8.0)
     assert m.page_status(m.pages[0]) == "skipped" && m.tests[0].note_for(m.pages[0]) == "no cart"

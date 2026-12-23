@@ -16,7 +16,7 @@ priv fn minimum_level(filter: str) -> std.log.Level {
 }
 
 priv fn local_logs(options: Startup)
-    needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.Log } fails { Error } {
+    needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.Log, std.tasks.Tasks } fails { Error } {
     let level = minimum_level(env("TESTUDO_LOG", env("RUST_LOG", "info")))
     let file = env("TESTUDO_LOG_FILE")
     provide { log.Stderr(log.Stderr.Config { min_level: level }) } {
@@ -87,7 +87,7 @@ priv fn action_label(action: Action) -> str {
         .Start | .Queue(_) | .All | .Now(_) => "enqueue"
         .Rerun(_) | .RerunTest(_) => "rerun"
         .Stop(_) => "stop"
-        .Tile(_) | .OpenTest { .. } => "focus"
+        .Tile { .. } | .OpenTest { .. } => "focus"
         .Replay(_) => "open_replay"
         .Player(.Compare) | .Player(.Lanes { .. }) => "compare"
         .Visual { .. } => "visual_review"

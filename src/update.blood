@@ -171,9 +171,13 @@ priv fn unpack(archive: [u8], top: str) -> Bundle fails { Error } {
     bundle
 }
 
-priv fn verify_release(path: str) needs { std.sys.Env, std.sys.Process } fails { Error } {
+priv fn verify_signature(path: str, key: str) needs { std.sys.Env, std.sys.Process } fails { Error } {
     // Capture normal output: quiet mode also suppresses signature errors.
-    let _ = tool_output("minisign", ["-V", "-P", RELEASE_KEY, "-m", path.clone(), "-x", "$path.minisig"], 90)?
+    let _ = tool_output("minisign", ["-V", "-P", key.clone(), "-m", path.clone(), "-x", "$path.minisig"], 90)?
+}
+
+priv fn verify_release(path: str) needs { std.sys.Env, std.sys.Process } fails { Error } {
+    verify_signature(path, RELEASE_KEY)?
 }
 
 priv fn fetch_release(tag: str) -> Bundle needs { std.sys.Host } fails { Error } {

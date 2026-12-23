@@ -33,7 +33,7 @@ pub enum Task {
     Review
 }
 
-pub struct Helper { process: Process, task: Task }
+pub struct Helper { process: Process, task: Task, priv listing: TagListing = TagListing {} }
 
 pub struct Helpers {
     items: Vec<Helper>
@@ -41,17 +41,29 @@ pub struct Helpers {
 
 pub fn Helpers.new() -> Helpers { Helpers { items: Vec.new_linear() } }
 
+// SIGINT interrupts downloads and builds. During publication the installer
+// catches it until replacement or rollback has finished. Never send SIGKILL
+// to that helper, even if a slow filesystem outlasts the shutdown grace period.
+pub fn Helper.close(move item: Helper, grace_ns: u64 = 7000000000) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Posix } {
+    if item.task is .Install(_) && item.process.exit.is_none() {
+        item.process.stop()
+        if (item.process.io.wait_within(grace_ns) ?? .None).is_none() {
+            warn("The update helper is still finishing. Wait for it before restarting Testudo.")
+            let Helper { process, .. } = move item
+            let Process { io, .. } = move process
+            if move io.detach() is .Err(e) {
+                let std.sys.IoDetachError { child, .. } = move e
+                if (try child.wait()) is .Err(e) { warn("Waiting for the update helper: ${e.kind.message()}") }
+            }
+            return
+        }
+    }
+    item.process.close()
+}
+
 pub fn Helpers.close(move h: Helpers) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Posix } {
     let Helpers { items } = move h
-    items.drain_with { move item =>
-        if item.task is .Install(_) && item.process.exit.is_none() {
-            item.process.stop()
-            if (item.process.io.wait_within(7000000000) ?? .None).is_none() {
-                warn("Stopping the update helper before it finished. Check the installation before retrying.")
-            }
-        }
-        item.process.close()
-    }
+    items.drain_with { move item => item.close() }
 }
 
 pub fn Helpers.tags(mut h: Helpers, mut p: ProjectView, index: u64) needs { std.sys.Host, SQLite } {
@@ -125,7 +137,7 @@ priv fn complete_helper(item: Helper, mut d: Desktop) fails { Error } {
             d.project.drafts[index].loading = false
             d.project.drafts[index].loaded = true
             if !success { d.project.drafts[index].problem = error; return }
-            d.project.drafts[index].tags = read_tags(stdout) catch {
+            d.project.drafts[index].tags = item.listing.result() catch {
                 Error { message } => { d.project.drafts[index].problem = message; return }
             }
         }
@@ -164,7 +176,14 @@ pub fn Helpers.advance(mut h: Helpers, mut d: Desktop) -> bool
             h.items[i].process.stdout.len() > 8388608 || h.items[i].process.stderr.len() > 8388608 {
             h.items[i].process.stop()
         }
-        let ended = h.items[i].process.advance() catch { Error { .. } => true }
+        let allow_kill = !(h.items[i].task is .Install(_))
+        let ended = h.items[i].process.advance(allow_kill) catch { Error { .. } => true }
+        if h.items[i].task is .Tags { .. } {
+            let eof = ended || h.items[i].process.out_eof
+            h.items[i].listing.consume(mut h.items[i].process.stdout, eof)
+            let len = h.items[i].process.stderr.len()
+            if len > 8192 { h.items[i].process.stderr.consume(len - 8192) }
+        }
         if !ended {
             if h.items[i].task is .Install(_) && !h.items[i].process.stderr.is_empty() {
                 let line = tail_line(h.items[i].process.stderr.to_str() ?? "")
@@ -173,7 +192,7 @@ pub fn Helpers.advance(mut h: Helpers, mut d: Desktop) -> bool
             continue
         }
         let item = h.items.swap_remove(i) catch { NotFound { .. } => continue }
-        defer item.process.close()
+        defer item.close()
         complete_helper(item, mut d)?
         dirty = true
     }

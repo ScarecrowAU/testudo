@@ -81,6 +81,20 @@ test "eviction cannot move an expanded row to a different event at the same time
     }
 }
 
+test "API tests without console output show their steps and failed assertions" {
+    let m = Model { runner: "playwright" }
+    model_event(mut m, 1.0, r#"{"type":"testBegin","testId":"a","title":"login","titlePath":["api","login"]}"#)?
+    model_event(mut m, 2.0, r#"{"type":"stepBegin","testId":"a","stepId":"1","title":"GET /"}"#)?
+    model_event(mut m, 3.0, r#"{"type":"stepBegin","testId":"a","stepId":"2","title":"expect 200"}"#)?
+    model_event(mut m, 4.0, r#"{"type":"stepEnd","testId":"a","stepId":"2","error":"503"}"#)?
+    let tile = grid_tiles(m, 2000.0, false)
+    let preview = terminal_lines(m, tile[0], 3)
+    assert preview.len() == 2 && preview[0].value == "› GET /"
+    assert preview[1].value == "× expect 200" && preview[1].color == RED
+    model_event(mut m, 5.0, r#"{"type":"testOutput","testId":"a","text":"offline"}"#)?
+    assert terminal_lines(m, tile[0], 3)[0].value.trim() == "offline"
+}
+
 test "comparison layout uses the page aspect ratio and terminal previews keep failures visible" {
     assert best_columns(2, 1000.0, 300.0, 1.6, 26.0) == 2
     assert best_columns(2, 530.0, 900.0, 1.6, 26.0) == 1

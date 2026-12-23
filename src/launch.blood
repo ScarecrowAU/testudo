@@ -44,7 +44,7 @@ priv fn runner_args(s: Suite, args: Vec<str>, adapters: str) -> Vec<str> {
         } else { result.push("run") }
         // Vitest 3 finds its workspace in the suite directory. Passing the
         // project's array to Vite as a config object prevents startup.
-        let workspace = (std.path.file_name(s.config) ?? "").starts_with("vitest.workspace.")
+        let workspace = vitest_workspace(std.path.file_name(s.config) ?? "")
         if config && !workspace { result.push("--config=${s.config}") }
         result.push("--reporter=default")
         result.push("--reporter=$adapters/vitest-reporter.mjs")
@@ -60,11 +60,12 @@ pub fn Launch.prepare(s: Suite, user: Vec<str>, adapters: str, single: bool = fa
     let cfg = s.config_now()?
     if single { cfg.args = without_selectors(s.kind, cfg.args)? }
     let args = merge_args(s.kind, cfg.args, user)?
+    let position: u64 = if s.kind == "vitest" && vitest_command(args) { 1 } else { 0 }
     if single {
-        // rerun_args ends with the file:line. Put it before both sets of
-        // flags so a bare optional switch cannot consume the location.
+        // Keep the subcommand first, then the file:line before either set
+        // of flags so a bare optional switch cannot consume the location.
         let .Some(location) = args.try_pop() else { fail Error { message: "Missing test location" } }
-        args.insert(0, move location) catch { NotFound { .. } => fail Error { message: "Cannot set test location" } }
+        args.insert(position, move location) catch { NotFound { .. } => fail Error { message: "Cannot set test location" } }
     }
     let notes: Vec<str> = []
     let vars = host_vars()
@@ -77,7 +78,7 @@ pub fn Launch.prepare(s: Suite, user: Vec<str>, adapters: str, single: bool = fa
     // tighten it for a single case; leave ordinary suite filters untouched.
     let _ = vars.remove("TESTUDO_VITEST_RERUN")
     if single && s.kind == "vitest" {
-        let selection: Vec<str> = [args[0].clone(), option_value(options(s.kind, args), "--project")]
+        let selection: Vec<str> = [args[position].clone(), option_value(options(s.kind, args), "--project")]
         vars.insert("TESTUDO_VITEST_RERUN", std.json.encode(selection))
     }
     let bin = s.bin.clone()
@@ -99,7 +100,7 @@ pub fn Launch.prepare(s: Suite, user: Vec<str>, adapters: str, single: bool = fa
 }
 
 pub fn Launch.instrument(mut launch: Launch, kind: str, settings: Settings, socket: Ingest, data: str, record: bool)
-    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    needs { std.sys.Fs, std.sys.Process, SQLite } fails { Error } {
     let adapters = launch.adapters.clone()
     let preload = file_url(join(adapters, "preload.mjs"))
     let node_options = launch.vars.get("NODE_OPTIONS") ?? ""
@@ -116,6 +117,7 @@ pub fn Launch.instrument(mut launch: Launch, kind: str, settings: Settings, sock
         launch.vars.insert("PW_TEST_REPORTER", join(adapters, "playwright-reporter.mjs"))
     } else if kind == "vitest" {
         write_text(join(socket.scratch, "config.json"), launch.visuals)?
+        write_text(join(socket.scratch, "baselines.json"), freeze_baselines(data, launch.cmd.cwd, socket.id))?
         launch.vars.insert("TESTUDO_VISUAL_TEMP", socket.scratch.clone())
         launch.vars.insert("TESTUDO_VISUAL_DATA", data.clone())
         launch.vars.insert("TESTUDO_VISUAL_EXE", executable()?)
@@ -133,12 +135,45 @@ priv fn tag_command(s: Suite, adapters: str) -> std.sys.Command needs { std.sys.
     launch.cmd
 }
 
-priv fn read_tags(stdout: str) -> Vec<str> fails { Error } {
-    let raw = ""
-    for line in stdout.lines() {
-        if line.starts_with("TESTUDO_TAGS=") { raw = line[13..line.len()].clone() }
+// A project can log arbitrarily much while Playwright loads its config.
+// Keep the last reporter line and the unfinished prefix of the next one.
+priv const TAG_PREFIX: str = "TESTUDO_TAGS="
+priv const TAG_LIMIT: u64 = 1048576
+
+pub struct TagListing {
+    raw: str = ""
+    oversized: bool = false
+    skipping: bool = false
+    scanned: u64 = 0
+}
+
+pub fn TagListing.consume(mut tags: TagListing, mut bytes: std.bytes.Bytes, eof: bool) {
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes, start + tags.scanned, bytes.len(), 10)
+        tags.scanned = 0
+        let partial = end == bytes.len() && !eof
+        let line = bytes.view_of()[start..end]
+        if !tags.skipping {
+            let marker = std.bytes.starts_with(line, TAG_PREFIX)
+            let large = line.len() > TAG_PREFIX.len() + TAG_LIMIT
+            if partial && !large && (marker || std.bytes.starts_with(TAG_PREFIX, line)) {
+                tags.scanned = line.len()
+                break
+            }
+            if marker {
+                tags.oversized = large
+                tags.raw = if large { "" } else { std.text.from_utf8_slice(line[TAG_PREFIX.len()..line.len()]) ?? "" }
+            }
+        }
+        tags.skipping = partial
+        start = std.num.min(bytes.len(), end + 1)
     }
-    if raw.is_empty() { fail Error { message: "Playwright did not return tags" } }
-    if raw.len() > 1048576 { fail Error { message: "Tag list exceeds 1 MiB" } }
-    string_list(json(raw)?)?
+    bytes.consume(start)
+}
+
+pub fn TagListing.result(tags: TagListing) -> Vec<str> fails { Error } {
+    if tags.oversized { fail Error { message: "Tag list exceeds 1 MiB" } }
+    if tags.raw.is_empty() { fail Error { message: "Playwright did not return tags" } }
+    string_list(json(tags.raw)?)?
 }

@@ -11,7 +11,7 @@ priv fn sidebar(mut v: ui.View<Action>, d: Desktop, w: f32, h: f32) {
             }
         }
     } else {
-        suite_list(mut v, d.project, w, h)
+        suite_list(mut v, d, w, h)
         rule(mut v, "suite-run")
         let header = v.open_row("runs-head", ui.Box { align: .Center, pad: ui.Insets.xy(14.0, 10.0), gap: 8.0 })
         heading(mut v, "Runs")
@@ -29,7 +29,8 @@ priv fn sidebar(mut v: ui.View<Action>, d: Desktop, w: f32, h: f32) {
     v.end(move side)
 }
 
-priv fn suite_list(mut v: ui.View<Action>, p: ProjectView, w: f32, h: f32) {
+priv fn suite_list(mut v: ui.View<Action>, d: Desktop, w: f32, h: f32) {
+    let p = d.project
     let section = v.open_col("suites", ui.Box { gap: 9.0, pad: ui.Insets.all(12.0) })
     let header = row(mut v, "head", 8.0)
     heading(mut v, "Suites")
@@ -41,7 +42,7 @@ priv fn suite_list(mut v: ui.View<Action>, p: ProjectView, w: f32, h: f32) {
         label(mut v, if p.root.is_empty() { "Choose a project to scan for tests." } else { "No Playwright or Vitest configs found." }, MUTED, 12.5)
     } else {
         v.scroll("list", ui.Box { gap: 4.0, max_h: px(h * 0.32, 72.0, 340.0) }) { mut v =>
-            for i in 0..p.suites.len() { suite_row(mut v, p, p.suites[i], i, w - 24.0) }
+            for i in 0..p.suites.len() { suite_row(mut v, d, p.suites[i], i, w - 24.0) }
         }
     }
     if !p.queue.is_empty() {
@@ -54,11 +55,11 @@ priv fn suite_list(mut v: ui.View<Action>, p: ProjectView, w: f32, h: f32) {
     v.end(move section)
 }
 
-priv fn suite_row(mut v: ui.View<Action>, p: ProjectView, s: Suite, i: u64, w: f32) {
-    let selected = p.configuring == .Some(i)
+priv fn suite_row(mut v: ui.View<Action>, d: Desktop, s: Suite, i: u64, w: f32) {
+    let selected = d.project.configuring == .Some(i)
     let block = v.open_col(s.id, ui.Box { gap: 5.0, pad: ui.Insets.xy(5.0, 4.0), style: surface(mut v, if selected { ACTIVE } else { CARD }, 6.0) })
     let g = row(mut v, "suite", 4.0)
-    let queued = p.position(s.id)
+    let queued = d.project.position(s.id)
     if queued is .Some(n) { badge(mut v, "number", "#${n + 1}", BLUE) }
     else if s.problem.is_empty() {
         play_button(mut v, "run", "Run ${s.label}", false, false, .Queue(i))
@@ -70,7 +71,8 @@ priv fn suite_row(mut v: ui.View<Action>, p: ProjectView, s: Suite, i: u64, w: f
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM), text_align: .Some(.Left)
     }), .Configure(i))
     if queued is .Some(n) {
-        small(mut v, "now", "Start", .Now(n), .Active)
+        if d.saving_baselines(s) { label(mut v, "Saving…", MUTED, 11.0) }
+        else { small(mut v, "now", "Start", .Now(n), .Active) }
         small(mut v, "remove", "×", .Remove(n))
     } else { mono(mut v, clipped(s.version, 9), MUTED, 10.5) }
     v.end(move g)
@@ -116,7 +118,9 @@ priv fn run_view(mut v: ui.View<Action>, d: Desktop, m: Model, index: u64, w: f3
         if m.end == 0.0 { small(mut v, "stop", "Stop", .Stop(m.id.clone()), .Danger) }
         else {
             small(mut v, "again", "Re-run", .Rerun(m.id.clone()), .Normal)
-            if !d.replay && d.storage_error.is_empty() { small(mut v, "replay", "Replay", .Replay(m.id.clone()), .Normal) }
+            if !d.replay && d.recorded(m.id) && !d.unwritten.contains(m.id) {
+                small(mut v, "replay", "Replay", .Replay(m.id.clone()), .Normal)
+            }
             v.space()
             mono(mut v, duration(later(m.end - m.start, 0.0)))
         }
@@ -219,6 +223,16 @@ priv fn recent_strip(mut v: ui.View<Action>, results: Vec<str>) {
     v.end(move recent)
 }
 
+priv fn review_button(mut v: ui.View<Action>, d: Desktop, m: Model, t: Case) {
+    let i = t.visuals.len()
+    while i > 0 {
+        i -= 1
+        if !d.can_review(m, t.visuals[i]) { continue }
+        small(mut v, "review", "Visual", .Visual { run: m.id.clone(), artifact: t.visuals[i].id.clone() }, .Active)
+        break
+    }
+}
+
 priv fn test_row(mut v: ui.View<Action>, d: Desktop, m: Model, t: Case, w: f32) {
     let key = "${m.id}/${m.cycle}/${t.id}"
     let group = v.open_col(t.id, ui.Box { gap: 3.0 })
@@ -243,7 +257,7 @@ priv fn test_row(mut v: ui.View<Action>, d: Desktop, m: Model, t: Case, w: f32) 
     if !t.visuals.is_empty() {
         let visual = row(mut v, "visual")
         let last = t.visuals[t.visuals.len() - 1]
-        if d.storage_error.is_empty() { small(mut v, "review", "Visual", .Visual { run: m.id.clone(), artifact: last.id.clone() }, .Active) }
+        review_button(mut v, d, m, t)
         flex(mut v, "summary", last.summary, w - 75.0, MUTED, 11.0)
         v.end(move visual)
     }

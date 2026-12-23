@@ -117,6 +117,18 @@ test "settings preserve defaults, round trip and clamp recording limits" {
     assert y.frame_rate == 1 && y.frame_max_px == 160
 }
 
+test "failed-only retention accepts the same case variations as previous installations" {
+    provide { std.sys.Env.Test } {
+        assert !Retention.load().failed_only
+        for value in ["failed", "Failed", "FAILED", "FaILeD"] {
+            std.sys.Env.Test.set("TESTUDO_KEEP_FRAMES", value)
+            assert Retention.load().failed_only
+        }
+        std.sys.Env.Test.set("TESTUDO_KEEP_FRAMES", "all")
+        assert !Retention.load().failed_only
+    }
+}
+
 test "relative recording paths stay anchored to the launcher before their parents exist" {
     provide { std.sys.Host } {
         let cwd = std.sys.Fs.resolve(".")?

@@ -35,11 +35,55 @@ priv struct Verdict {
     passed: bool
 }
 
+@derive(std.Json)
 priv struct Prior {
     run: str
     artifact: str
     status: str
     start: f64
+}
+
+@derive(std.Json)
+priv struct Baselines {
+    matches: Map<str, Prior> = Map.new()
+    problem: str = ""
+}
+
+// Story IDs, projects and viewport sizes are reported only after Vitest
+// starts. Freeze the eligible identities now, without copying the PNGs of
+// every story the suite might run. A missing selection stays missing, and
+// deleting a selected run cannot silently promote the next older one.
+priv fn eligible_baselines(data: str, cwd: str, run: str) -> Baselines needs { SQLite, std.sys.Fs } fails { Error } {
+    let database = join(data, "testudo.db")
+    let result = Baselines {}
+    if !(std.sys.Fs.exists(database) catch { e => fail io_error(e) }) { return result }
+    let db = Database.open(database, true)?
+    defer db.close()
+    db.wait_limit(0)
+    if db.scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='visuals'")? == "0" { return result }
+    let before = std.num.parse_u64(run.split("-")[0]) catch { _ => fail Error { message: "Invalid run timestamp: $run" } }
+    let root = std.sys.Fs.resolve(cwd) catch { e => fail io_error(e) }
+    let rows = db.rows("""
+        WITH final AS (SELECT max(rowid) AS last FROM visuals GROUP BY run_id,test_id),
+        candidates AS (
+          SELECT v.identity,v.run_id,v.artifact,r.started_at,
+            row_number() OVER (PARTITION BY v.identity ORDER BY r.ended_at DESC,v.rowid DESC) AS position
+          FROM final f JOIN visuals v ON v.rowid=f.last
+            JOIN tests t USING(run_id,test_id) JOIN runs r ON r.id=v.run_id
+          WHERE instr(v.identity,?1)=1 AND r.ended_at < ?2 AND r.status IN ('passed','failed') AND t.status='passed'
+        )
+        SELECT identity,run_id,artifact,started_at FROM candidates WHERE position=1
+        """, ["[${obj_string(root)},", "$before"])?
+    for row in rows {
+        result.matches.insert(row[0].clone(), Prior { run: row[1].clone(), artifact: row[2].clone(), start: row_time(row, 3), status: "passed" })
+    }
+    result
+}
+
+priv fn freeze_baselines(data: str, cwd: str, run: str) -> str needs { SQLite, std.sys.Fs } {
+    // History failure should affect only stories that request a prior render.
+    let saved = eligible_baselines(data, cwd, run) catch { Error { message } => Baselines { problem: message } }
+    std.json.encode(saved)
 }
 
 priv fn prior_image(data: str, p: Prior) -> str needs { std.sys.Fs } {
@@ -61,7 +105,7 @@ priv fn visual_history(db: Database, identity: str, run: str, passing: bool) -> 
           AND t.status IN ('passed',?3)
           AND v.rowid=(SELECT max(x.rowid) FROM visuals x
                        WHERE x.run_id=v.run_id AND x.test_id=v.test_id)
-        ORDER BY r.ended_at DESC LIMIT ?4
+        ORDER BY r.ended_at DESC,v.rowid DESC LIMIT ?4
         """, [identity.clone(), "$before", if passing { "passed" } else { "failed" }, if passing { "1" } else { "20" }])?
     let result: Vec<Prior> = []
     for row in rows {
@@ -70,22 +114,29 @@ priv fn visual_history(db: Database, identity: str, run: str, passing: bool) -> 
     result
 }
 
-priv fn select_prior(data: str, identity: str, run: str) -> (str, str) needs { SQLite, std.sys.Fs } fails { Error } {
+priv fn select_prior(data: str, run: str, scratch: str, snap: Snapshot) -> (str, str) needs { SQLite, std.sys.Fs } fails { Error } {
+    if !scratch.is_empty() {
+        let raw = read_text(join(scratch, "baselines.json"))?
+        let saved: Baselines = std.json.decode(raw) catch { _ => fail Error { message: "Invalid Storybook baseline list" } }
+        if !saved.problem.is_empty() { fail Error { message: "Reading Storybook history at launch: ${saved.problem}" } }
+        let .Some(p) = saved.matches.get_view(snap.identity) else { return ("", "") }
+        return (p.run.clone(), prior_image(data, p))
+    }
+    // Standalone workers without a launcher have no run scratch directory.
     let database = join(data, "testudo.db")
     if !exists(database) { return ("", "") }
     let db = Database.open(database, true)?
     defer db.close()
-    let rows = visual_history(db, identity, run, true)?
+    let rows = visual_history(db, snap.identity, run, true)?
     if rows.is_empty() { return ("", "") }
     (rows[0].run.clone(), prior_image(data, rows[0]))
 }
 
-// Freeze even a negative lookup. Retries must use the same baseline if
-// another run completes, or a recording is cleaned up, between attempts.
+// Keep a private pixel copy from the first attempt through the final retry.
 priv fn baseline(data: str, run: str, scratch: str, snap: Snapshot) -> (str, str)
     needs { SQLite, std.sys.Fs } fails { Error } {
     let key = text(snap.capture, "baseline_key")
-    if scratch.is_empty() || key.is_empty() { return select_prior(data, snap.identity, run)? }
+    if scratch.is_empty() || key.is_empty() { return select_prior(data, run, scratch, snap)? }
     if !safe_id(key) { fail Error { message: "Invalid baseline key" } }
     let dir = join(scratch, "prior-${sanitize(key)}")
     let selection = join(dir, "selection")
@@ -95,7 +146,7 @@ priv fn baseline(data: str, run: str, scratch: str, snap: Snapshot) -> (str, str
         if saved.len() != 2 || saved[0] != snap.identity { fail Error { message: "Story identity or viewport changed during retry" } }
         return (saved[1].clone(), file)
     }
-    let (id, path) = select_prior(data, snap.identity, run)?
+    let (id, path) = select_prior(data, run, scratch, snap)?
     mkdir(dir)?
     if !id.is_empty() && exists(path) {
         let _ = std.sys.Fs.copy_file(path, file) catch { e => fail io_error(e) }

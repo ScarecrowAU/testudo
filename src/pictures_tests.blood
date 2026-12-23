@@ -6,8 +6,59 @@ test "live previews replace each page's JPEG and evict the least recently update
     cache.remember("run", "0", [3])
     cache.remember("another", "0", [4, 5, 6])
     assert cache.latest.len() == GRID_LIMIT * 2 && cache.bytes == GRID_LIMIT * 4
-    assert cache.latest.get("run/0")? == [3] && cache.latest.get("another/0")? == [4, 5, 6]
+    assert cache.latest.get("run/0")?.bytes == [3] && cache.latest.get("another/0")?.bytes == [4, 5, 6]
     assert !cache.latest.contains("run/1")
+}
+
+test "writer acknowledgments retire previews without bringing back pages discarded by retention" {
+    let cache = Previews { ticket: 1 }
+    cache.remember("earlier", "p", [1])
+    cache.remember("active", "p", [2])
+    cache.ticket = 2
+    cache.remember("active", "p", [3, 4])
+    cache.retire(1)
+    assert !cache.latest.contains("earlier/p") && cache.latest.get("active/p")?.bytes == [3, 4] && cache.bytes == 2
+    cache.retire(2)
+    cache.ticket = 3
+    cache.remember("new", "p", [5])
+    assert cache.latest.len() == 1 && cache.bytes == 1 && cache.latest.contains("new/p")
+}
+
+test "removing the selected live recording releases a scrubbed texture and stops its comparison" {
+    provide { std.sys.Host, SQLite, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let d = Desktop { data: tmp.path().clone(), now: 300.0, live: [Model { id: "new" }] }
+        let r = Recorder { policy: Retention {} }
+        r.save(s, sample_recording("old", 100.0, "passed")?)?
+        let batch = sample_recording("new", 200.0, "passed")?
+        r.save(s, batch)?
+        d.receive(s, batch)
+        d.open("p")?
+        d.transport(s, .Compare)?
+        d.transport(s, .Seek(204.0))?
+        d.transport(s, .Toggle)?
+        assert d.playing() && d.pane.focus.compare.lanes.len() == 1
+        d.pictures.push(Picture {
+            run: "new", page: "p", texture: ui.ImageId { raw: 1 }, offset: 20, index: 1, attempted: true
+            recording: Recording.open(frame_path(d.data, "new", "p"))?
+        })
+        let report = Pruned {}
+        s.delete(["new"], mut report)?
+        d.switch(true)
+        d.invalidate_pictures()
+        d.forget_recordings(report.runs)
+        d.switch(false)
+        d.advance(0.0, false)
+        let window = ui.Window.headless(.Dark)
+        let pixels: Vec<u8> = []
+        sync_pictures(mut d, mut window, mut pixels)
+        assert d.pictures[0].texture.is_none() && d.pictures[0].problem == "Preview unavailable"
+        assert d.pictures.len() == 1 && !d.playing() && d.pane.focus.compare.lanes.is_empty()
+        assert d.model().status == "passed" && d.pane.focus.page == "p"
+    }
 }
 
 test "grid tiles and playback replace the previous JPEG in the shared pixel buffer" {
@@ -21,4 +72,105 @@ test "grid tiles and playback replace the previous JPEG in the shared pixel buff
     assert pixels[0] < 5 && pixels[3] == 255
     let _ = decode_frame(white, 4, mut pixels)?
     assert pixels.len() == 16 * 8 * 4 && pixels[0] > 250
+}
+
+test "refresh retires pruned frame indexes and offsets for the main page and earlier comparisons" {
+    provide { std.sys.Host, SQLite, ui.WindowHost } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let d = Desktop { data: tmp.path().clone() }
+        let r = Recorder { policy: Retention {} }
+        for run in ["old", "new"] {
+            r.save(s, sample_recording(run, if run == "old" { 100.0 } else { 200.0 }, "passed")?)?
+            let rec = Recording.open(frame_path(d.data, run, "p"))?
+            d.pictures.push(Picture {
+                run: run.clone(), page: "p", offset: rec.frames[0].offset, scale: 8, index: 1, attempted: true, recording: rec
+            })
+        }
+        d.load(s, "new", 1.0)?
+        d.open("p")?
+        d.transport(s, .Compare)?
+        d.advance(0.0, false)
+        assert d.pane.focus.compare.lanes.len() == 1
+        let _ = s.prune(Retention { frame_mb: 0 })?
+        d.refresh_history(s)?
+        let window = ui.Window.headless(.Dark)
+        let pixels: Vec<u8> = []
+        sync_pictures(mut d, mut window, mut pixels)
+        assert d.pictures.len() == 2
+        for pic in d.pictures {
+            assert pic.problem == "No recording" && pic.recording.frames.is_empty()
+            assert pic.index == 0 && pic.offset == 0 && pic.texture.is_none()
+        }
+    }
+}
+
+// The native renderer needs a platform graphics driver. CI opts in with
+// the installed desktop binary after building it in the staging directory.
+test "focused replay and comparison select the correct recordings and render their browser pixels" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let s = Store.open(dir)?
+        defer s.close()
+        let r = Recorder { policy: Retention {} }
+        let frames: Vec<(str, f64, u32)> = [("old", 100.0, 0xff00ff00), ("new", 200.0, 0xff0000ff)]
+        for (run, start, color) in frames {
+            let batch = sample_recording(run, start, "passed")?
+            batch[4].jpeg = image.jpeg_encode(solid(160, 90, color), 95)?
+            r.save(s, batch)?
+        }
+        let d = Desktop { data: dir.clone() }
+        d.load(s, "new", 1.0)?
+        d.open("p")?
+        let solo = wanted(d, d.model())
+        assert solo.len() == 1 && solo[0].run == "new" && solo[0].page == "p" && !solo[0].small
+        d.transport(s, .Compare)?
+        d.advance(0.0, false)
+        let pair = wanted(d, d.model())
+        assert pair.len() == 2 && pair[0].run == "new" && pair[1].run == "old"
+        assert pair[0].at >= 204.0 && pair[1].at >= 104.0
+        let .Some(exe) = std.sys.Env.var("TESTUDO_SCREENSHOT_BIN") else { return }
+        for compare in [false, true] {
+            let path = join(dir, if compare { "comparison.png" } else { "replay.png" })
+            let patch = std.sys.EnvPatch.new().set("TESTUDO_DATA_DIR", dir)?.set("TESTUDO_CONFIG_DIR", dir)?
+                .set("TESTUDO_NO_SHELL_ENV", "1")?.set("TESTUDO_DEBUG_COMPARE", if compare { "step" } else { "" })?
+                .unset("TESTUDO_OTLP_ENDPOINT").unset("TESTUDO_KEEP_RUNS").unset("TESTUDO_MAX_FRAMES_MB")
+            provide { std.sys.Env.Overlay(move patch) } {
+                let _ = tool_output(exe, [dir.clone(), "--replay", "new", "--focus", "p", "--at", "1", "--screenshot", path.clone()], 30)?
+            }
+            let img = png(std.sys.Fs.read(path)?)?
+            let red: u64 = 0
+            let green: u64 = 0
+            let n = img.w.to_u64() * img.h.to_u64()
+            for i in 0..n {
+                let r8 = img.pixels[4 * i]
+                let g8 = img.pixels[4 * i + 1]
+                let b8 = img.pixels[4 * i + 2]
+                if r8 > 220 && g8 < 40 && b8 < 40 { red += 1 }
+                if g8 > 220 && r8 < 40 && b8 < 40 { green += 1 }
+            }
+            assert red > n / 50
+            if compare { assert green > n / 50 } else { assert green < n / 1000 }
+        }
+    }
+}
+
+test "the Acme Shop History screenshot shows light storefronts against the dark desktop" {
+    provide { std.sys.Host } {
+        let file = env("TESTUDO_HISTORY_PNG", "docs/screenshots/history.png")
+        let img = png(std.sys.Fs.read(file)?)?
+        assert img.w >= 760 && img.h >= 560
+        let light: u64 = 0
+        let dark: u64 = 0
+        let n = img.w.to_u64() * img.h.to_u64()
+        for i in 0..n {
+            if img.pixels[4 * i] > 230 && img.pixels[4 * i + 1] > 230 && img.pixels[4 * i + 2] > 230 { light += 1 }
+            if img.pixels[4 * i] < 50 && img.pixels[4 * i + 1] < 50 && img.pixels[4 * i + 2] < 50 { dark += 1 }
+        }
+        assert light > n / 25 && dark > n / 5
+    }
 }

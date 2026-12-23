@@ -41,6 +41,16 @@ priv fn is_config(name: str, tool: str) -> bool {
     false
 }
 
+// Vitest 3 resolves these exact names from the working directory. A backup
+// or README with the same prefix must not hide the suites below it.
+priv fn vitest_workspace(name: str) -> bool {
+    let ext = name.strip_prefix("vitest.workspace.") ?? name.strip_prefix("vitest.projects.") ?? ""
+    match ext {
+        "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" | "json" => true
+        _ => false
+    }
+}
+
 priv fn variant(name: str, tool: str) -> str {
     let end = name.find(".config.") ?? tool.len()
     if end <= tool.len() { return "" }
@@ -59,7 +69,7 @@ priv fn walk(dir: str, depth: u64, mut files: Vec<str>) needs { std.sys.Fs } {
         if entry.kind is .Dir {
             if !skip.contains(name) && !exists(join(path, ".git")) { walk(path, depth + 1, mut files) }
         } else if is_config(name, "playwright") || is_config(name, "vitest") ||
-            name.starts_with("vitest.workspace.") || name.starts_with("vite.config.") || name == "go.mod" {
+            vitest_workspace(name) || name.starts_with("vite.config.") || name == "go.mod" {
             files.push(move path)
         }
     }
@@ -105,8 +115,9 @@ priv fn browser_cache(dir: str, core: str, cfg: RunConfig) -> (str, Option<str>)
     if path.is_empty() {
         let base = if std.os.macos() { "" } else { cfg.variable("XDG_CACHE_HOME") ?? "" }
         if base.is_empty() {
-            let home = cfg.variable("HOME") ?? ""
-            if home.is_empty() { return ("", .None) }
+            // Node treats HOME="" as relative. An unset HOME uses the system
+            // account directory, which we can't infer from the environment.
+            let .Some(home) = cfg.variable("HOME") else { return ("", .None) }
             base = join(home, if std.os.macos() { "Library/Caches" } else { ".cache" })
         }
         path = join(base, "ms-playwright")
@@ -114,9 +125,12 @@ priv fn browser_cache(dir: str, core: str, cfg: RunConfig) -> (str, Option<str>)
     }
     if !path.starts_with("/") {
         let initial = cfg.playwright_var("INIT_CWD") ?? ""
-        path = std.path.normalize(join(join(dir, initial), path))
+        path = join(join(dir, initial), path)
         pin = pin || !initial.is_empty() || (setting ?? "").is_empty()
     }
+    // Playwright joins each browser revision with Node's path.join, which
+    // folds ".." even when the preceding directory doesn't exist.
+    path = std.path.normalize(path)
     if pin { setting = .Some(path.clone()) }
     (move path, move setting)
 }
@@ -195,11 +209,12 @@ priv fn discover(path: str) -> Vec<Suite> needs { std.sys.Fs, std.sys.Env, SQLit
     let explicit: Set<str> = Set.new()
     for file in files {
         let name = std.path.file_name(file) ?? ""
-        if is_config(name, "vitest") || name.starts_with("vitest.workspace.") {
+        let workspace = vitest_workspace(name)
+        if is_config(name, "vitest") || workspace {
             let dir = std.path.parent(file) catch { NotFound { .. } => continue }
             let _ = explicit.insert(dir.clone())
             let source = read_text(file) ?? ""
-            if name.starts_with("vitest.workspace.") || source.contains("projects:") || source.contains("workspace:") {
+            if workspace || source.contains("projects:") || source.contains("workspace:") {
                 workspaces.push(move dir)
             }
         }

@@ -94,12 +94,15 @@ export default class TestudoVitestReporter {
   onTestCaseResult(testCase) {
     if (!this.begun.has(testCase.id)) this.onTestCaseReady(testCase);
     const result = testCase.result();
+    const diagnostic = testCase.diagnostic();
     this.visual?.report(testCase, this.t);
     this.t.send({
       type: 'testEnd',
       testId: testCase.id,
       status: STATUS[result.state] ?? 'unknown',
-      durationMs: testCase.diagnostic()?.duration,
+      durationMs: diagnostic?.duration,
+      // Vitest can collapse several attempts into a single passing result.
+      flaky: diagnostic?.flaky || undefined,
       error: result.errors?.[0]?.message && plain(result.errors[0].message),
       note: result.state === 'skipped' && result.note ? plain(result.note) : undefined,
     });

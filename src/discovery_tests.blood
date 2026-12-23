@@ -30,6 +30,24 @@ test "scan stops at checkout boundaries and Vitest workspaces but keeps Playwrig
     }
 }
 
+test "only workspace filenames recognized by Vitest hide nested suites" {
+    provide { std.sys.Env.Test, std.sys.MemFs, SQLite } {
+        for file in ["vitest.workspace.ts.bak", "vitest.workspace.md", "vitest.workspace.json.old",
+            "a/vitest.config.ts", "b/vitest.workspace.json", "b/app/vitest.config.mjs",
+            "c/vitest.projects.mts", "c/app/vitest.config.js"] {
+            fixture("/repo", file)?
+        }
+        let suites = discover("/repo")
+        assert suites.len() == 3
+        assert suites[0].id == "a/vitest.config.ts"
+        assert suites[1].id == "b/vitest.workspace.json"
+        assert suites[2].id == "c/vitest.projects.mts"
+        for i in 1..3 {
+            assert !runner_args(suites[i], [], "/adapters").contains("--config=${suites[i].config}")
+        }
+    }
+}
+
 priv fn playwright_fixture(root: str, config: str) needs { std.sys.Fs } fails { Error } {
     fixture(root, config)?
     fixture(root, "node_modules/.bin/playwright")?
@@ -105,6 +123,26 @@ test "Playwright resolves relative caches from INIT_CWD and honours explicit and
         fixture("/repo", ".testudo/config.json", "{rules:[{env:{PLAYWRIGHT_BROWSERS_PATH:'0'}}]}")?
         assert discover("/repo")[0].install.contains("PLAYWRIGHT_BROWSERS_PATH=0 ")
         fixture("/repo", "node_modules/playwright-core/.local-browsers/chromium-1255/installed")?
+        assert discover("/repo")[0].warning.is_empty()
+    }
+}
+
+test "Playwright normalizes absolute browser paths and treats an explicit empty home as relative" {
+    provide { std.sys.Env.Test, std.sys.MemFs, SQLite } {
+        playwright_fixture("/repo", "web/playwright.config.ts")?
+        let cfg = RunConfig {}
+        std.sys.Env.Test.set("PLAYWRIGHT_BROWSERS_PATH", "/cache/new/../browsers")
+        let (cache, _) = browser_cache("/repo/web", "/core", cfg)
+        assert cache == "/cache/browsers"
+        fixture("/cache", "browsers/chromium-1255/installed")?
+        assert discover("/repo")[0].warning.is_empty()
+        std.sys.Env.Test.set("PLAYWRIGHT_BROWSERS_PATH", "")
+        std.sys.Env.Test.set("HOME", "")
+        std.sys.Env.Test.set("INIT_CWD", "/repo")
+        let base = if std.os.macos() { "Library/Caches" } else { ".cache" }
+        let missing = discover("/repo")[0].clone()
+        assert missing.install.contains("PLAYWRIGHT_BROWSERS_PATH=/repo/$base/ms-playwright ")
+        fixture("/repo", "$base/ms-playwright/chromium_headless_shell-1256/installed")?
         assert discover("/repo")[0].warning.is_empty()
     }
 }

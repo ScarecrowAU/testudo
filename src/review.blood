@@ -23,7 +23,19 @@ priv struct Review {
     originals: u64 = 0
 }
 
-pub struct Artifact { id: str, summary: str }
+pub struct Artifact { id: str, summary: str, seq: u64 = 0 }
+
+// A retained baseline PNG is enough for future comparisons, but only an
+// attempt directory can supply a review. Snapshot once outside the draw loop.
+priv fn retained_reviews(data: str, run: str) -> Set<str> needs { std.sys.Fs } {
+    let ids: Set<str> = Set.new()
+    for entry in std.sys.Fs.list(frames_folder(data, run)) ?? [] {
+        if !(entry.kind is .Dir) { continue }
+        let id = entry.name.strip_prefix("visual-") catch { NotFound { .. } => continue }
+        let _ = ids.insert(id.clone())
+    }
+    ids
+}
 
 priv fn prior_source(data: str, run: str, p: Prior, img: image.Image, policy: Policy) -> Source needs { std.sys.Fs } fails { Error } {
     let label = "${p.run} · ${p.status} · ${img.w}×${img.h}"

@@ -4,10 +4,27 @@
 // itself with a hello for the matching run.
 namespace testudo
 
+// One turn shares both read and decode limits across all runners. An
+// individual packet may exceed the byte target; finish it, then yield.
+@derive(Copy)
+pub struct Intake {
+    read: u64 = 2097152
+    bytes: u64 = 2097152
+    events: u64 = 512
+}
+
+pub fn Intake.full(b: Intake) -> bool { b.events == 0 || b.bytes == 0 }
+
+pub fn Intake.consume(mut b: Intake, size: u64) {
+    b.events -= 1
+    b.bytes -= std.num.min(b.bytes, size)
+}
+
 pub struct Peer {
     fd: std.os.Fd
     bytes: std.bytes.Bytes
     hello: bool = false
+    drained: u64 = 0
 }
 
 pub struct Ingest {
@@ -16,6 +33,8 @@ pub struct Ingest {
     path: str
     listener: std.os.Fd
     peers: Vec<Peer>
+    accepting: bool = true
+    priv cursor: u64 = 0
 }
 
 priv fn scratch_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
@@ -98,13 +117,14 @@ priv fn decode_body(id: str, at: f64, body: [u8]) -> Option<Message> {
 
 // Consume malformed bodies as a unit; a bad length loses framing and closes
 // just that peer. Keep partial messages until the next nonblocking read.
-priv fn decode_messages(id: str, mut bytes: std.bytes.Bytes, mut hello: bool, mut batch: Vec<Message>) -> bool
+priv fn decode_messages(id: str, mut bytes: std.bytes.Bytes, mut hello: bool, mut batch: Vec<Message>, mut budget: Intake) -> bool
     needs { std.sys.Clock } {
     let pos: u64 = 0
-    while pos + 4 <= bytes.len() {
+    while !budget.full() && pos + 4 <= bytes.len() {
         let len = std.bytes.load_u32_be(bytes, pos).to_u64()
         if len == 0 || len > MAX_MESSAGE { return false }
         if pos + 4 + len > bytes.len() { break }
+        budget.consume(len + 4)
         let start = pos + 4
         pos = start + len
         let .Some(msg) = decode_body(id, timestamp(), bytes.view_of()[start..pos]) else {
@@ -122,17 +142,28 @@ priv fn decode_messages(id: str, mut bytes: std.bytes.Bytes, mut hello: bool, mu
     true
 }
 
-priv fn read_peer(mut peer: Peer, id: str, mut batch: Vec<Message>) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let received: u64 = 0
-    while received < 2097152 {
-        let n = std.sys.Net.recv(peer.fd, mut peer.bytes) catch {
-            std.sys.IoError { kind, .. } => return kind is .WouldBlock
+priv fn read_peer(mut peer: Peer, id: str, mut batch: Vec<Message>, ended: u64, mut budget: Intake) -> bool needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        // An earlier turn can have stopped in the middle of a block. Empty
+        // the buffered packets before reading again, even at EOF.
+        if !decode_messages(id, mut peer.bytes, mut peer.hello, mut batch, mut budget) { return false }
+        if budget.full() || budget.read == 0 { return true }
+        // Allow one maximum-size packet after exit. A surviving helper
+        // cannot keep shutdown busy indefinitely.
+        if peer.drained >= MAX_MESSAGE + 4 { return false }
+        let limit = std.num.min(std.sys.READ_SPARE, std.num.min(budget.read, MAX_MESSAGE + 4 - peer.drained))
+        let n = std.sys.Net.recv_upto(peer.fd, mut peer.bytes, limit) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { return false }
+                // Check for idle peers only after draining the socket. Time
+                // spent waiting for storage does not consume the read budget.
+                return ended == 0 || now_ms() < ended + 3000
+            }
         }
         if n == 0 { return false }
-        received += n
-        if !decode_messages(id, mut peer.bytes, mut peer.hello, mut batch) { return false }
+        budget.read -= n
+        if ended != 0 { peer.drained += n }
     }
-    true
 }
 
 // A short-lived reporter may have sent all its data and exited before we
@@ -163,8 +194,10 @@ priv fn accept_reader(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, Pos
     move peer
 }
 
-pub fn Ingest.receive(mut s: Ingest, mut batch: Vec<Message>) needs { std.sys.Net, std.sys.Unix, std.sys.Clock, Posix } fails { Error } {
+pub fn Ingest.receive(mut s: Ingest, mut batch: Vec<Message>, mut budget: Intake, ended: u64 = 0)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, Posix } fails { Error } {
     for _ in s.peers.len_linear()..512 {
+        if !s.accepting { break }
         let fd = try {
             if std.os.macos() { accept_reader(s.listener)? } else { std.sys.Unix.accept(s.listener)? }
         } catch {
@@ -182,12 +215,16 @@ pub fn Ingest.receive(mut s: Ingest, mut batch: Vec<Message>) needs { std.sys.Ne
         }
         s.peers.push_linear(Peer { fd: move fd, bytes: std.bytes.Bytes.new() })
     }
-    let i = s.peers.len_linear()
-    while i > 0 {
-        i -= 1
-        if !read_peer(mut s.peers[i], s.id, mut batch) {
+    // Give already queued connections one last accept, including on a
+    // delayed poll, but never extend shutdown for a reconnecting helper.
+    if ended != 0 && now_ms() >= ended + 3000 { s.accepting = false }
+    for _ in 0..s.peers.len_linear() {
+        if budget.full() || budget.read == 0 { break }
+        if s.cursor >= s.peers.len_linear() { s.cursor = 0 }
+        let i = s.cursor
+        if !read_peer(mut s.peers[i], s.id, mut batch, ended, mut budget) {
             let peer = s.peers.swap_remove(i) catch { NotFound { .. } => continue }
             peer.close()
-        }
+        } else { s.cursor += 1 }
     }
 }

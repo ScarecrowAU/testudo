@@ -100,8 +100,50 @@ test "runner env and tag listing isolate host settings while keeping project var
         let listing = cmd.env ?? []
         assert !listing.contains("PW_TEST_REPORTER=unexpected") && !listing.contains("PWTEST_WATCH=1")
         assert !listing.contains("TESTUDO_OTLP_TOKEN=omitted") && !listing.contains("TESTUDO_LOG_FILE=local")
-        assert read_tags("banner\nTESTUDO_TAGS=[\"@Smoke\",\"@slow\"]\n")? == ["@Smoke","@slow"]
-        assert (try read_tags("noise")).is_err()
+    }
+}
+
+test "tag listing accepts split UTF-8, bounds the payload and ignores false markers inside long lines" {
+    let tags = TagListing {}
+    let bytes = std.bytes.Bytes.new()
+    for b in std.bytes.of_str("banner\nTESTUDO_TAGS=[\"@Café\",\"@slow\"]\r\n") {
+        bytes.push_byte(b)
+        tags.consume(mut bytes, false)
+    }
+    assert tags.result()? == ["@Café", "@slow"]
+    bytes.push_str("TESTUDO_TAGS=")
+    for _ in 0..1025 { bytes.push_bytes([0u8; 1024]) }
+    tags.consume(mut bytes, false)
+    assert bytes.is_empty() && (try tags.result()).is_err()
+    bytes.push_str("TESTUDO_TAGS=[]\n")
+    tags.consume(mut bytes, false)
+    assert (try tags.result()).is_err()
+    bytes.push_str("TESTUDO_TAGS=[]")
+    tags.consume(mut bytes, true)
+    assert tags.result()?.is_empty()
+}
+
+test "tag discovery drains verbose project output around a small reporter payload" {
+    provide { std.sys.Host, Posix } {
+        let h = Helpers.new()
+        defer h.close()
+        let d = Desktop {}
+        d.project.replace("/app", [Suite { dir: "/app", root: "/app", label: "a", id: "a", kind: "playwright" }])
+        d.project.drafts[0].loading = true
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", """
+            dd if=/dev/zero bs=65536 count=145 2>/dev/null
+            printf 'TESTUDO_TAGS=["@ignore"]\\nTESTUDO_TAGS=["@smoke"]\\n'
+            dd if=/dev/zero bs=65536 count=145 >&2 2>/dev/null
+            """]
+        h.items.push_linear(Helper { process: Process.spawn(cmd)?, task: .Tags { revision: d.project.revision, index: 0 } })
+        let deadline = now_ms() + 15000
+        while !h.items.is_empty_linear() && now_ms() < deadline {
+            let _ = h.advance(mut d)?
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert !d.project.drafts[0].loading && d.project.drafts[0].problem.is_empty()
+        assert d.project.drafts[0].tags == ["@smoke"]
     }
 }
 

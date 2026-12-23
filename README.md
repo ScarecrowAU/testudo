@@ -161,6 +161,8 @@ Open **Settings** at the top right to set the recording resolution, frame rate a
 
 If the desktop can't open your history, you can still run tests and watch live previews. Testudo shows the storage error and disables recording for that session. Check the folder in **Settings → Storage** and restart to resume recording.
 
+If another process is writing to the database, Testudo keeps showing live output and retries the recording. **Replay** appears once the finished run is saved. The recorder buffers up to 32 MiB of pending events across runs and writes browser frames separately. If that buffer fills, Testudo warns you and marks partial recordings as interrupted. A run that couldn't fit even its first event is unavailable in History. If SQLite repeatedly rejects an event for another reason, Testudo stops recording that run, reports the error and lets the queue continue. Recording errors leave the runner's exit code intact.
+
 | Environment variable | Default | Effect |
 |---|---|---|
 | `TESTUDO_DATA_DIR` | `~/.local/share/testudo` | Where history and recordings live. Relative paths start in the directory where you launched Testudo. |
@@ -198,7 +200,7 @@ A project can give its runs extra environment variables and arguments in `.testu
 
 Run arguments from the GUI or after the CLI's `--` normally follow project arguments. Three exceptions apply.
 
-- Vitest run values for `--maxWorkers`, `--retry`, `--testTimeout`, `--hookTimeout` and `--bail` replace the corresponding project defaults. Clearing a field restores its project default.
+- Vitest run values for `--maxWorkers`, `--minWorkers` (Vitest 3), `--retry`, `--testTimeout`, `--hookTimeout` and `--bail` replace the corresponding project defaults. Clearing a field restores its project default.
 - Playwright rejects a run grep (including a tag selection) if the project also supplies `--grep` or `-g`.
 - If project arguments include a runner `--` separator, Playwright and Vitest receive run options before that separator. Project positional arguments follow it, then any positional arguments after the run's own separator.
 
@@ -239,6 +241,7 @@ The adapters in `adapters/js` are injected only through the runner's command lin
 | `src/discovery.blood`, `src/project.blood`, `src/launch.blood` | Suite discovery, project rules and runner setup. |
 | `src/runner.blood`, `src/protocol.blood` | Process orchestration and wire protocol shared with `adapters/js/transport.mjs`. |
 | `src/store.blood`, `src/recorder.blood`, `src/frames.blood` | SQLite history, frame recordings, retention and MP4 export. |
+| `src/storage_worker.blood` | Desktop background thread for recording, measuring storage and deleting old runs. |
 | `src/visual.blood`, `src/pixels.blood`, `src/review.blood` | Storybook comparisons, lossless snapshots and review pages. |
 | `src/main.blood`, `src/desktop.blood`, `src/view.blood` | Native desktop built with Blood's `ui` and `ui.app` packages. |
 | `src/cli.blood`, `src/dev.blood` | The headless CLI and development watcher. |

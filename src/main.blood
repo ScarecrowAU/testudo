@@ -21,14 +21,14 @@ priv fn desktop_store(mut runs: Runs) -> Store needs { std.sys.Fs, SQLite } fail
     let store = Store.open(runs.data) catch {
         Error { message } => {
             runs.record = false
-            runs.recorder.problem = message
+            runs.storage_error = message
             return Store.open(runs.data, false)?
         }
     }
     if !store.db.readonly() { return move store }
     store.close()
     runs.record = false
-    runs.recorder.problem = "The history database is read-only."
+    runs.storage_error = "The history database is read-only."
     Store.open(runs.data, false)?
 }
 
@@ -59,7 +59,7 @@ priv fn start_desktop(dirs: Startup, store: Store, settings: Settings, mut runs:
         if d.project.queue.is_empty() { d.message = "No runnable suites matched ${dirs.filter}." }
     }
     if !runs.record {
-        d.storage_error = "Recording disabled. Check Settings → Storage and restart. ${runs.recorder.problem}"
+        d.storage_error = "Recording disabled. Check Settings → Storage and restart. ${runs.storage_error}"
         if dirs.headless && !dirs.replay.is_empty() { fail Error { message: d.storage_error.clone() } }
         warn(d.storage_error)
     } else if !dirs.replay.is_empty() {
@@ -79,8 +79,8 @@ priv fn start_desktop(dirs: Startup, store: Store, settings: Settings, mut runs:
     d
 }
 
-priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, mut helpers: Helpers, options: Startup)
-    needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.Log } fails { Error } {
+priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, queue: StorageQueue, mut helpers: Helpers, options: Startup)
+    needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.Log, std.tasks.Tasks } fails { Error } {
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail io_error(e) }
     defer { let _ = try signals.close() }
     let capture = !options.screenshot.is_empty()
@@ -96,17 +96,19 @@ priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, mut helpers: H
     let peak: u64 = 0
     let rendered: u64 = 0
     let dirty = true
-    let reported = ""
+    let single_thread = std.tasks.Tasks.width() == 1
     while !d.quit {
         let time = now_ms()
         d.now = timestamp()
         let was_playing = d.playing()
         if (std.sys.Signals.try_recv(signals) catch { e => fail io_error(e) }).is_some() { break }
+        if queue.receive(mut d, mut runs, store) { dirty = true }
         if !d.actions.is_empty() {
             let actions = std.mem.replace(mut d.actions, [])
             for action in move actions {
                 apply_action(mut d, move action, store, mut runs, mut helpers)
             }
+            queue.settings(mut d)
             dirty = true
         }
         if d.quit { break }
@@ -118,22 +120,15 @@ priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, mut helpers: H
             dirty = true
         }
         if !runs.jobs.is_empty_linear() {
-            let completed = runs.advance(store)?
+            let completed = runs.advance(d.pending + d.deferred_bytes)?
             for result in completed {
                 std.Log.info("Runner exited", [.Uint("code", result.code.to_u64()), .Bool("stopped", result.stopped)])
             }
-            d.receive(store, runs.batch)
-            if !runs.batch.is_empty() { dirty = true }
-            runs.batch.clear()
-            if !completed.is_empty() && d.replay {
-                d.refresh_history(store) catch { Error { message } => d.message = message }
+            if !runs.batch.is_empty() {
+                if runs.record { queue.submit(mut d, store, std.mem.replace(mut runs.batch, [])) }
+                else { d.receive(store, runs.batch); runs.batch.clear() }
+                dirty = true
             }
-        }
-        if runs.record && runs.recorder.problem != reported {
-            reported = runs.recorder.problem.clone()
-            d.message = "Recording may be incomplete. $reported"
-            warn(d.message)
-            dirty = true
         }
         if d.can_dequeue() {
             let launch = std.Log.span("launch")
@@ -166,7 +161,10 @@ priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, mut helpers: H
             rendered = 0
             peak = 0
         }
-        runner.set_idle_wait_ms(if active { 4 } else if watching { 15 } else if !helpers.items.is_empty_linear() { 32 } else { 250 })
+        let saving = d.pending > 0 || d.prefs.storage_busy
+        runner.set_idle_wait_ms(if active { 4 } else if watching { 15 } else if saving || !helpers.items.is_empty_linear() { 32 } else { 250 })
+        // A native window wait does not lend the Blood scheduler its slot.
+        if single_thread && (saving || d.delayed) { std.sys.Clock.sleep(std.time.millis(1)) }
         if !runner.next(mut d, shell, draw, on_action) { break }
         if runner.take_slot(0) is .Some(slot) {
             defer runner.restore_slot(0, move slot)
@@ -186,7 +184,7 @@ priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, mut helpers: H
     }
 }
 
-priv fn desktop(options: Startup) needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.Log } fails { Error } {
+priv fn desktop(options: Startup) needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.Log, std.tasks.Tasks } fails { Error } {
     std.Log.info("Starting Testudo", [.Str("version", VERSION)])
     defer std.Log.info("Closing Testudo")
     let startup_span = std.Log.span("startup")
@@ -197,17 +195,28 @@ priv fn desktop(options: Startup) needs { std.sys.Host, SQLite, Posix, ui.Window
         Error { message } => { startup_span.end_with(.Error, []); fail Error { message } }
     }
     defer store.close()
-    let d = try {
-        runs.prepare(store)
-        start_desktop(options, store, settings, mut runs)?
-    } catch {
+    let d = start_desktop(options, store, settings, mut runs) catch {
         Error { message } => { startup_span.end_with(.Error, []); fail Error { message } }
     }
     startup_span.end_with(.Ok, [.Uint("suites", d.project.suites.len()), .Bool("replay", d.replay)])
     let helpers = Helpers.new()
     defer helpers.close()
-    defer stop_and_drain(mut runs, store)
-    window_loop(mut d, store, mut runs, mut helpers, options)?
+    let queue = StorageQueue.new()
+    defer queue.release()
+    let owner = std.perf.thread_id()
+    let data = store.data.clone()
+    let policy = Retention.load()
+    let enabled = runs.record
+    scope {
+        let worker = fork { queue.work(data, policy, enabled, owner) }
+        defer {
+            let pending = d.pending
+            runs.stop_and_drain { move batch => queue.drain(mut pending, move batch) }
+            queue.requests.close()
+            let _ = std.tasks.Task.join(move worker)
+        }
+        window_loop(mut d, store, mut runs, queue, mut helpers, options)?
+    }
 }
 
 priv fn desktop_dispatch(args: Vec<str>) needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.tasks.Tasks } fails { Error } {

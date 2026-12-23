@@ -1,0 +1,224 @@
+// The desktop owns a read connection. One worker owns the writer and all
+// recording indexes, and processes batches, retention and Settings in order.
+namespace testudo
+
+priv enum StorageRequest {
+    Record { batch: Vec<Message>, weight: u64, ticket: u64 }
+    Storage(Vec<str>)
+}
+
+priv struct Usage {
+    runs: u64 = 0
+    bytes: Option<u64> = .None
+    removed: Option<Pruned> = .None
+    problem: str = ""
+}
+
+priv struct StorageReply {
+    weight: u64 = 0
+    ticket: u64 = 0
+    committed: Vec<Committed> = []
+    unrecorded: Vec<str> = []
+    deleted: Vec<str> = []
+    expired: Vec<str> = []
+    deferred_bytes: u64 = 0
+    refresh: bool = false
+    cleaned: bool = false
+    delayed: bool = false
+    disabled: bool = false
+    problem: str = ""
+    usage: Option<Usage> = .None
+}
+
+pub struct StorageQueue {
+    requests: std.sync.Channel<StorageRequest>
+    replies: std.sync.Channel<StorageReply>
+}
+
+pub fn StorageQueue.new() -> StorageQueue {
+    StorageQueue { requests: std.sync.Channel.unbounded(), replies: std.sync.Channel.unbounded() }
+}
+
+pub fn StorageQueue.release(move q: StorageQueue) {
+    let StorageQueue { requests, replies } = move q
+    requests.release()
+    replies.release()
+}
+
+// Bound ordinary intake by the volume of unacknowledged work. A runner
+// stopping on a signal still needs to drain its pipes and progress to exit.
+pub fn StorageQueue.enqueue(q: StorageQueue, move batch: Vec<Message>, ticket: u64 = 0) -> u64 {
+    if batch.is_empty() { return 0 }
+    let weight: u64 = 0
+    for m in batch { weight += 256 + m.jpeg.len() + 2 * m.raw.len() }
+    if q.requests.try_send(.Record { batch: move batch, weight, ticket }).is_err() { return 0 }
+    weight
+}
+
+pub fn StorageQueue.submit(q: StorageQueue, mut d: Desktop, store: Store, move batch: Vec<Message>) needs { SQLite, std.sys.Fs } {
+    d.receive(store, batch, true)
+    d.pending += q.enqueue(move batch, d.previews.ticket)
+}
+
+// After the window closes there is no UI loop to collect acknowledgments.
+// Bound the final drain by the same outstanding work as normal recording.
+pub fn StorageQueue.drain(q: StorageQueue, mut pending: u64, move batch: Vec<Message>) {
+    pending += q.enqueue(move batch)
+    while pending >= STORAGE_LIMIT {
+        let reply = q.replies.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if reply.disabled { q.requests.close(); pending = 0; break }
+        pending -= reply.weight
+    }
+}
+
+pub fn StorageQueue.settings(q: StorageQueue, mut d: Desktop) {
+    if move d.prefs.storage_request.take() is .Some(ids) {
+        let _ = q.requests.try_send(.Storage(move ids))
+    }
+}
+
+priv fn storage_usage(s: Store, ids: Vec<str>) -> Usage needs { SQLite, std.sys.Fs } {
+    let usage = Usage {}
+    if !ids.is_empty() {
+        let report = Pruned {}
+        s.delete(ids, mut report) catch { Error { message } => usage.problem = message }
+        usage.removed = .Some(move report)
+    }
+    usage.bytes = try { .Some(directory_size(join(s.data, "runs"))?) } catch {
+        Error { message } => { if usage.problem.is_empty() { usage.problem = message }; .None }
+    }
+    let finished: Vec<str> = s.finished() catch { Error { message } => { if usage.problem.is_empty() { usage.problem = message }; [] } }
+    usage.runs = finished.len()
+    usage
+}
+
+pub fn StorageQueue.acknowledge(q: StorageQueue, mut recorder: Recorder, weight: u64, ticket: u64) {
+    let delayed = recorder.delayed()
+    let problem = recorder.problem.clone()
+    if delayed {
+        if !problem.is_empty() { problem.push(" ") }
+        problem.push(recorder.retry_error)
+    }
+    let _ = q.replies.send(StorageReply {
+        weight, ticket, committed: std.mem.replace(mut recorder.committed, [])
+        unrecorded: std.mem.replace(mut recorder.unrecorded, [])
+        deleted: std.mem.replace(mut recorder.deleted, [])
+        expired: std.mem.replace(mut recorder.expired, [])
+        refresh: recorder.refresh, cleaned: recorder.cleaned, delayed, deferred_bytes: recorder.deferred_bytes, problem
+    })
+}
+
+priv fn storage_loop(q: StorageQueue, store: Store, policy: Retention)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, SQLite, Posix } {
+    let recorder = Recorder { policy }
+    recorder.prepare(store)
+    q.acknowledge(mut recorder, 0, 0)
+    loop {
+        // Even a final batch can hit a temporary SQLite failure. Retry it
+        // while idle, without waiting for another runner or a window event.
+        let next = if recorder.delayed() { 250000000u64 } else { std.u64.MAX }
+        let weight: u64 = 0
+        let ticket: u64 = 0
+        match move q.requests.recv_timeout(next) {
+            .Err(.Closed) => break
+            .Err(.Timeout) => recorder.write(store, [])
+            .Ok(.Storage(ids)) => {
+                let usage = storage_usage(store, ids)
+                let _ = q.replies.send(StorageReply { refresh: !ids.is_empty(), cleaned: !ids.is_empty(), usage: .Some(move usage) })
+                continue
+            }
+            .Ok(.Record { batch, weight: size, ticket: generation }) => {
+                weight = size
+                ticket = generation
+                recorder.write(store, batch)
+            }
+        }
+        q.acknowledge(mut recorder, weight, ticket)
+    }
+    recorder.finish(store)
+    if !recorder.problem.is_empty() { warn("Recording may be incomplete. ${recorder.problem}") }
+}
+
+pub fn StorageQueue.work(q: StorageQueue, data: str, policy: Retention, enabled: bool, owner: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, SQLite, Posix } {
+    if !enabled { return }
+    // Under thread exhaustion a scoped fork may run inline. Never let a
+    // worker wait for requests from the very thread it is occupying.
+    if owner == std.perf.thread_id() {
+        let _ = q.replies.send(StorageReply { disabled: true, problem: "Could not start a recording thread." })
+        return
+    }
+    let store = Store.open(data) catch {
+        Error { message } => { let _ = q.replies.send(StorageReply { disabled: true, problem: message }); return }
+    }
+    defer store.close()
+    storage_loop(q, store, policy)
+}
+
+pub fn StorageQueue.receive(q: StorageQueue, mut d: Desktop, mut runs: Runs, store: Store) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, SQLite } {
+    let dirty = false
+    let refresh = false
+    while move q.replies.try_recv() is .Ok(reply) {
+        dirty = true
+        if reply.disabled {
+            runs.record = false
+            d.storage_error = "Recording disabled. Check Settings → Storage and restart. ${reply.problem}"
+            d.pending = 0
+            d.unwritten = Map.new()
+            d.prefs.storage_busy = false
+            d.prefs.storage_request = .None
+            d.prefs.deleting.clear()
+            q.requests.close()
+            while move q.requests.try_recv() is .Ok(_) {}
+            warn(d.storage_error)
+            continue
+        }
+        if reply.cleaned { d.invalidate_pictures() }
+        if move reply.usage is .Some(usage) {
+            d.prefs.storage_busy = false
+            d.prefs.bytes = usage.bytes
+            d.prefs.runs = usage.runs
+            if usage.removed is .Some(report) {
+                d.forget_recordings(report.runs)
+                d.message = "Deleted ${report.runs.len()} runs and freed ${decimal(report.bytes.to_f64() / 1048576.0)} MB."
+                if !usage.problem.is_empty() { d.message.push(" ${usage.problem}") }
+            }
+            else if !usage.problem.is_empty() { d.message = usage.problem.clone() }
+            refresh = refresh || reply.refresh
+            continue
+        }
+        d.pending -= reply.weight
+        d.deferred_bytes = reply.deferred_bytes
+        // Omitted headers can share a batch with their first live JPEG.
+        // Explicitly pruned recordings, in contrast, must lose their preview.
+        d.forget_recordings(reply.unrecorded)
+        d.previews.retire(reply.ticket, d.unavailable)
+        d.forget_recordings(reply.deleted)
+        for change in move reply.committed {
+            let count = d.unwritten.remove(change.run) ?? 0
+            if !change.ended && count > change.count { d.unwritten.insert(change.run.clone(), count - change.count) }
+            if change.reviews.is_some() {
+                for m in mut d.live { if m.id == change.run { m.reviews = move change.reviews; break } }
+            }
+        }
+        if !reply.expired.is_empty() {
+            for m in mut d.live { if reply.expired.contains(m.id) { m.reviews = .Some(Set.new()) } }
+        }
+        d.delayed = reply.delayed
+        if reply.refresh && d.replay { refresh = true }
+        if d.recording_problem != reply.problem {
+            if !reply.problem.is_empty() {
+                let prefix = if reply.delayed { "Retrying recording." } else { "Recording may be incomplete." }
+                d.message = "$prefix ${reply.problem}"
+                warn(d.message)
+            } else if d.message == "Retrying recording. ${d.recording_problem}" { d.message = "" }
+            d.recording_problem = reply.problem.clone()
+        }
+    }
+    if dirty {
+        if refresh { d.refresh_history(store) catch { Error { message } => d.message = message } }
+        d.refresh_live_log(store)
+    }
+    dirty
+}

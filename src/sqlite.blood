@@ -17,9 +17,12 @@ priv shareable extern service SQLite {
     fn columns(stmt: u64) -> i32 = "sqlite3_column_count"
     fn value(stmt: u64, i: i32) -> Option<str> = "sqlite3_column_text"
     fn message(db: u64) -> Option<str> = "sqlite3_errmsg"
+    fn code(db: u64) -> i32 = "sqlite3_errcode"
 }
 
 pub linear struct Database { priv handle: u64 }
+
+priv const BUSY_TIMEOUT_MS: u64 = 5000
 
 priv fn sql_error(db: u64) -> Error needs { SQLite } {
     let reason = SQLite.message(db) ?? "unknown error"
@@ -38,7 +41,7 @@ pub fn Database.open(path: str, readonly: bool = false) -> Database needs { SQLi
             let _ = SQLite.close(db)
             fail err
         }
-        let _ = SQLite.timeout(db, 5000)
+        let _ = SQLite.timeout(db, BUSY_TIMEOUT_MS.to_i32())
         Database { handle: db }
     }
 }
@@ -51,6 +54,23 @@ pub fn Database.close(move db: Database) needs { SQLite } {
 // SQLITE_OPEN_READWRITE can succeed with a read-only handle.
 pub fn Database.readonly(db: Database) -> bool needs { SQLite } {
     SQLite.readonly(db.handle, c"main") != 0
+}
+
+pub fn Database.busy(db: Database) -> bool needs { SQLite } {
+    let code = SQLite.code(db.handle)
+    code == 5 || code == 6 // SQLITE_BUSY or SQLITE_LOCKED
+}
+
+pub fn Database.wait_limit(db: Database, wait_ms: u64) needs { SQLite } {
+    let _ = SQLite.timeout(db.handle, std.num.min(wait_ms, BUSY_TIMEOUT_MS).to_i32())
+}
+
+// Live recording retries in the event loop. Limit only the wait for a
+// writer slot; explicit maintenance and schema operations keep their timeout.
+pub fn Database.begin_write(db: Database, wait_ms: u64) needs { SQLite } fails { Error } {
+    db.wait_limit(wait_ms)
+    defer db.wait_limit(BUSY_TIMEOUT_MS)
+    db.exec("BEGIN IMMEDIATE")?
 }
 
 pub fn Database.rows(db: Database, sql: str, args: Vec<str> = []) -> Vec<Vec<str>> needs { SQLite } fails { Error } {

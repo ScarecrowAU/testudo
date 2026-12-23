@@ -191,7 +191,7 @@ priv fn player_column(mut v: ui.View<Action>, d: Desktop, m: Model, p: Page, w: 
         flex(mut v, "source", source, w - (if w > 465.0 { 336.0 } else { 265.0 }), if note.is_empty() { MUTED } else { GOLD }, 11.0)
         if !d.pane.follow_run.is_empty() { label(mut v, "Re-running…", BLUE, 11.5) }
         else if t.line > 0 && !t.file.is_empty() { small(mut v, "retry", "Re-run test", .RerunTest(t.id.clone()), .Normal) }
-        if d.storage_error.is_empty() {
+        if d.recorded(m.id) {
             small(mut v, "compare", if compare { "End comparison" } else { "Compare" }, .Player(.Compare), if compare { .Active } else { .Normal })
         }
     }
@@ -207,7 +207,7 @@ priv fn player_column(mut v: ui.View<Action>, d: Desktop, m: Model, p: Page, w: 
     let frame_h = px(h - (if compare { 251.0 } else { 218.0 }), 36.0, 8192.0)
     if compare { comparison_grid(mut v, d, m, p, w, frame_h) }
     else { picture(mut v, d, m.id, p.id, w, frame_h) }
-    if !d.storage_error.is_empty() { v.end(move group); return }
+    if !d.recorded(m.id) { v.end(move group); return }
     v.on_input { move event =>
         if event.kind is .Wheel { dx, dy, precise } {
             let distance = if dx.abs() > dy.abs() { dx } else { dy }

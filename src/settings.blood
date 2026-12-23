@@ -60,6 +60,6 @@ pub fn Retention.load() -> Retention needs { std.sys.Env } {
     Retention {
         runs: std.num.parse_u64(env("TESTUDO_KEEP_RUNS")) ?? 200
         frame_mb: std.num.parse_u64(env("TESTUDO_MAX_FRAMES_MB")) ?? 5120
-        failed_only: env("TESTUDO_KEEP_FRAMES") == "failed"
+        failed_only: std.text.lower(env("TESTUDO_KEEP_FRAMES")) == "failed"
     }
 }

@@ -312,7 +312,10 @@ pub fn History.refresh(mut h: History, store: Store) needs { SQLite, std.sys.Fs 
     // The selected row may have been pruned, or fallen outside the recent
     // list. Only a recording that was still open can have grown.
     if store.runs(1, id)?.is_empty() { h.player = Replay {}; return }
-    if h.player.full.end != 0.0 { return }
+    if h.player.full.end != 0.0 {
+        if h.player.full.reviews.is_some() { h.player.full.reviews = .Some(retained_reviews(store.data, id)) }
+        return
+    }
     let old = h.player.player
     let fresh = Replay.load(store, id)?
     fresh.player.seek(old.at)

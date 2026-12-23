@@ -33,6 +33,16 @@ test "single-test selection preserves snapshot modes, optional switches and Vite
     assert without_selectors("vitest", ["--no-color", "file.ts", "-u", "--retry", "1"])? == ["--no-color", "-u", "--retry", "1"]
 }
 
+test "Vitest reruns execute immediately and preserve worker, browser and coverage operands" {
+    let keep: Vec<str> = ["watch", "--minWorkers", "2", "--poolOptions.vmForks.memoryLimit", "256MB",
+        "--browser.provider", "playwright", "--coverage.extension", ".ts", "--pool-options.threads.min-threads", "1"]
+    let args = keep.clone()
+    args.append_move(["--standalone", "old.ts", "--project", "other"])
+    assert without_selectors("vitest", args)? == keep
+    assert without_selectors("vitest", ["dev", "--standalone=true", "--min-workers", "2", "old.ts"])? == ["dev", "--min-workers", "2"]
+    assert merge_args("vitest", ["--min-workers", "1"], ["--minWorkers=2"])? == ["--minWorkers=2"]
+}
+
 test "argument editor preserves unicode, shell escapes, empty words and incomplete input" {
     let args: Vec<str> = ["--workers=4", "a b", "can't", r"$ref", "", "🧪", "--grep=^a b$", "\\", "line\nbreak"]
     assert words(format_args(args))? == args

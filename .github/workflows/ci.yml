@@ -82,7 +82,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang-20 lld-20 libsqlite3-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev \
             libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
-            libvulkan1 mesa-vulkan-drivers fonts-dejavu-core python3-jsonschema
+            libvulkan1 mesa-vulkan-drivers fonts-dejavu-core python3-jsonschema minisign perl
 
       - name: Select Clang for the embedded Metal shaders
         if: runner.os == 'macOS'
@@ -120,6 +120,8 @@ jobs:
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME, package.blood $version"; exit 1; }
 
       - name: Check, lint and test
+        env:
+          TESTUDO_REQUIRE_MINISIGN: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
           make lint test
           git diff --exit-code -- package.blood package.lock
@@ -175,8 +177,15 @@ jobs:
           grep -E 'passed +8 +0 +0 .*Playwright' "$RUNNER_TEMP/runs"
           run=$(awk '/Playwright/ {print $1}' "$RUNNER_TEMP/runs")
           "$bin/testudo-cli" show "$run" | grep -E 'frames=[1-9]'
-          "$bin/testudo" . --replay "$run" --at 3 --screenshot "$RUNNER_TEMP/history.png"
-          test -s "$RUNNER_TEMP/history.png"
+          "$bin/testudo" . --replay "$run" --at 3600 --screenshot "$RUNNER_TEMP/history.png"
+
+      - name: Verify rendered pixels in History and focused comparisons
+        if: runner.os == 'Linux' && github.ref_type != 'tag'
+        env:
+          TESTUDO_HISTORY_PNG: ${{ runner.temp }}/history.png
+          TESTUDO_SCREENSHOT_BIN: ${{ runner.temp }}/stage/usr/local/bin/testudo
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: scripts/blood test src/pictures_tests.blood --timeout 90
 
       - name: Compare Storybook renders and inspect the review in Chromium
         if: runner.os == 'Linux' && github.ref_type != 'tag'

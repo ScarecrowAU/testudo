@@ -187,9 +187,15 @@ priv fn cli_run(options: Invocation, data: str, settings: Settings) -> u8 needs 
     defer store.close()
     let runs = Runs.new(data, options.record)
     defer runs.close()
-    defer stop_and_drain(mut runs, store)
-    runs.prepare(store)
+    let recorder = Recorder { policy: Retention.load() }
+    if options.record { recorder.prepare(store) }
     let labels: Map<str, str> = Map.new()
+    defer {
+        runs.stop_and_drain { move batch => recorder.write(store, batch) }
+        recorder.finish(store)
+        if !recorder.problem.is_empty() { warn("Recording may be incomplete. ${recorder.problem}") }
+        else if options.record && !labels.is_empty() { warn("recorded in $data") }
+    }
     let code: u8 = 0
     for s in selected {
         let id = runs.start(s, options.runner, settings) catch {
@@ -207,7 +213,10 @@ priv fn cli_run(options: Invocation, data: str, settings: Settings) -> u8 needs 
             cancelled = true
             runs.stop()
         }
-        let results = runs.advance(store)?
+        let results = runs.advance()?
+        // A watch client may read history as soon as it sees runEnd. Try
+        // the bounded write first; even a deferred batch still goes to stdout.
+        if options.record { recorder.write(store, runs.batch) }
         let output = try print_batch(runs.batch, labels, options.quiet)
         runs.batch.clear()
         if output is .Err(e) {
@@ -221,8 +230,6 @@ priv fn cli_run(options: Invocation, data: str, settings: Settings) -> u8 needs 
         }
         if !runs.jobs.is_empty_linear() { std.sys.Clock.sleep(std.time.millis(4)) }
     }
-    if !runs.recorder.problem.is_empty() { warn("Recording may be incomplete. ${runs.recorder.problem}") }
-    else if options.record { warn("recorded in $data") }
     if cancelled { 130 } else { code }
 }
 
@@ -243,7 +250,7 @@ priv fn cli_dispatch(args: Vec<str>) -> u8 needs { std.sys.Host, SQLite, Posix }
             let store = Store.open(data)?
             defer store.close()
             let report = store.prune(policy)?
-            out("deleted ${report.runs} runs and ${report.recordings} recordings; frames now take ${decimal(report.bytes.to_f64() / 1048576.0)} MB")
+            out("deleted ${report.runs.len()} runs and ${report.recordings.len()} recordings; frames now take ${decimal(report.bytes.to_f64() / 1048576.0)} MB")
         }
         "history" | "show" | "visuals" => {
             let store = Store.open(data)?
