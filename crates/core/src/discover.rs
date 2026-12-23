@@ -207,18 +207,19 @@ pub fn discover(root: &Path) -> Vec<Suite> {
 /// (`Suite::run_config`), so these are warnings: fixing the file is enough,
 /// no rescan needed, and a run refuses to start while it is still broken.
 fn check_project_config(root: &Path, suites: &mut [Suite]) {
-    let Some(config) = ProjectConfig::find(root) else {
-        return;
-    };
+    let config = ProjectConfig::find(root);
     for suite in suites.iter_mut().filter(|s| s.kind.runner().is_some()) {
         let checked = match &config {
-            Ok(c) => c.resolve(suite.kind, &suite.dir).map(drop),
-            Err(e) => Err(anyhow::anyhow!("{e:#}")),
+            Some(Ok(c)) => c.resolve(suite.kind, &suite.dir),
+            Some(Err(e)) => Err(anyhow::anyhow!("{e:#}")),
+            None => Ok(RunConfig::default()),
         };
-        if let Err(e) = checked {
-            suite
+        match checked {
+            Ok(run) if suite.kind == SuiteKind::Playwright => check_chromium(suite, &run),
+            Ok(_) => {}
+            Err(e) => suite
                 .warnings
-                .push(format!("{e:#}. Runs won't start until it's fixed."));
+                .push(format!("{e:#}. Runs won't start until it's fixed.")),
         }
     }
 }
@@ -234,7 +235,6 @@ fn node_suite(root: &Path, config: &Path, dir: &Path, kind: SuiteKind, variant: 
     };
 
     let mut problems = Vec::new();
-    let mut warnings = Vec::new();
     let tool = find_bin(dir, bin_name).map(|bin| Tool {
         bin,
         version: pkgs.iter().find_map(|p| package_version(dir, p)),
@@ -246,19 +246,6 @@ fn node_suite(root: &Path, config: &Path, dir: &Path, kind: SuiteKind, variant: 
             rel_dir(root, dir)
         ));
     }
-    let mut browser_install = None;
-    if kind == SuiteKind::Playwright
-        && let Some(tool) = &tool
-        && let Some(revision) = missing_chromium(dir)
-    {
-        let version = tool.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
-        warnings.push(format!(
-            "Playwright{version} needs Chromium revision {revision}, which is missing. \
-             Use this suite’s Playwright to install it. pnpx can fetch a different version."
-        ));
-        browser_install = chromium_install_command(dir, &tool.bin);
-    }
-
     Suite {
         id: rel(root, config),
         name,
@@ -267,8 +254,8 @@ fn node_suite(root: &Path, config: &Path, dir: &Path, kind: SuiteKind, variant: 
         config: Some(config.to_owned()),
         tool,
         problems,
-        warnings,
-        browser_install,
+        warnings: Vec::new(),
+        browser_install: None,
         project_root: root.to_owned(),
     }
 }
@@ -296,20 +283,42 @@ pub fn package_version(from: &Path, name: &str) -> Option<String> {
     json.get("version")?.as_str().map(str::to_owned)
 }
 
+fn check_chromium(suite: &mut Suite, run: &RunConfig) {
+    let Some(tool) = &suite.tool else { return };
+    let cache = run
+        .env
+        .iter()
+        .find(|(key, _)| key == "PLAYWRIGHT_BROWSERS_PATH")
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| std::env::var_os("PLAYWRIGHT_BROWSERS_PATH"));
+    if let Some(revision) = missing_chromium(&suite.dir, cache.as_deref()) {
+        let version = tool.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
+        suite.warnings.push(format!(
+            "Playwright{version} needs Chromium revision {revision}, which is missing. \
+             Use this suite’s Playwright to install it. pnpx can fetch a different version."
+        ));
+        suite.browser_install = chromium_install_command(&suite.dir, &tool.bin, cache.as_deref());
+    }
+}
+
 /// Use the same binary as the runner, including hoisted workspace binaries.
-fn chromium_install_command(dir: &Path, bin: &Path) -> Option<String> {
+fn chromium_install_command(dir: &Path, bin: &Path, cache: Option<&std::ffi::OsStr>) -> Option<String> {
     let executable = bin
         .strip_prefix(dir)
         .map(|p| Path::new(".").join(p))
         .unwrap_or_else(|_| bin.to_owned());
     let dir = shlex::try_quote(dir.to_str()?).ok()?;
     let executable = shlex::try_quote(executable.to_str()?).ok()?;
-    Some(format!("cd {dir} && {executable} install chromium"))
+    let env = match cache {
+        Some(path) => format!("PLAYWRIGHT_BROWSERS_PATH={} ", shlex::try_quote(path.to_str()?).ok()?),
+        None => String::new(),
+    };
+    Some(format!("cd {dir} && {env}{executable} install chromium"))
 }
 
 /// Return the required revision when neither Chromium build that this Playwright version expects is in
 /// the browser cache. Each Playwright version pins its own browser revisions.
-fn missing_chromium(dir: &Path) -> Option<String> {
+fn missing_chromium(dir: &Path, cache: Option<&std::ffi::OsStr>) -> Option<String> {
     let test_pkg = resolve_pkg(dir, "@playwright/test").or_else(|| resolve_pkg(dir, "playwright"))?;
     let playwright = if test_pkg.ends_with("playwright") {
         test_pkg.clone()
@@ -327,7 +336,7 @@ fn missing_chromium(dir: &Path) -> Option<String> {
             .and_then(|b| b.get("revision")?.as_str().map(str::to_owned))
     };
 
-    let cache = match std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
+    let cache = match cache {
         Some(p) if p == "0" => core.join(".local-browsers"),
         Some(p) if !p.is_empty() => dir.join(p),
         _ => default_browsers_path()?,
@@ -454,12 +463,52 @@ mod tests {
                 "/workspace/reader's $app/node_modules/.bin/playwright",
             ),
         ] {
-            let command = chromium_install_command(&dir, &bin).unwrap();
+            let command = chromium_install_command(&dir, &bin, None).unwrap();
             assert_eq!(
                 shlex::split(&command).unwrap(),
                 ["cd", dir.to_str().unwrap(), "&&", expected, "install", "chromium"]
             );
         }
+    }
+
+    #[test]
+    fn chromium_warning_and_install_use_the_resolved_suite_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        touch(root, "web/playwright.config.ts", "");
+        fake_pkg(root, "web", "playwright", "1.65.1", "playwright");
+        touch(root, "web/node_modules/playwright-core/package.json", "{}");
+        touch(
+            root,
+            "web/node_modules/playwright-core/browsers.json",
+            r#"{"browsers":[{"name":"chromium","revision":"1255"}]}"#,
+        );
+        touch(root, ".env", "PLAYWRIGHT_BROWSERS_PATH=cache\nOTHER=private");
+        touch(root, ".testudo/config.json", "{rules:[{env_file:'.env'}]}");
+        let scan = || {
+            discover(root)
+                .into_iter()
+                .find(|s| s.kind == SuiteKind::Playwright)
+                .unwrap()
+        };
+        let command = scan().browser_install.unwrap();
+        assert_eq!(shlex::split(&command).unwrap()[3], "PLAYWRIGHT_BROWSERS_PATH=cache");
+        assert!(!command.contains("private"));
+        touch(root, "web/cache/chromium-1255/installed", "");
+        assert!(scan().warnings.is_empty());
+
+        touch(
+            root,
+            ".testudo/config.json",
+            r#"{rules:[{env_file:'.env',env:{PLAYWRIGHT_BROWSERS_PATH:"reader's $cache"}}]}"#,
+        );
+        let command = scan().browser_install.unwrap();
+        assert_eq!(
+            shlex::split(&command).unwrap()[3],
+            "PLAYWRIGHT_BROWSERS_PATH=reader's $cache"
+        );
+        touch(root, "web/reader's $cache/chromium-1255/installed", "");
+        assert!(scan().warnings.is_empty());
     }
 
     #[test]
