@@ -124,6 +124,9 @@ try {
   assert.equal(a.log.match(/No baseline/g)?.length, 2);
   const b = run(0);
   assert.equal(b.log.split(`Run ${a.id}: Pass`).length, 3);
+  cpSync(join(project, 'vitest.config.mjs'), join(project, 'alternate.mjs'));
+  const alternate = run(0, '', '--', '--config=alternate.mjs');
+  assert.equal(alternate.log.match(/No baseline/g)?.length, 2);
   const c = run(1, 'yes', '--', '--retry=1');
   assert.match(c.log, /demo-button--primary · attempt 2 .*counted 12800\/25600/);
   const before = readdirSync(join(data, 'runs'));
@@ -151,6 +154,11 @@ try {
   configure('demo-button--primary');
   retention = 'failed';
   writeFileSync(join(project, 'blue.png'), PNG.sync.write(png));
+  const excluded = run(0, '', '--', '--exclude', '**/Button.stories.jsx');
+  assert.doesNotMatch(excluded.log, /demo-button--primary/);
+  const repeat = run(0, '', '--', '--exclude=**/Button.stories.jsx');
+  assert.ok(repeat.log.includes(`Run ${excluded.id}: Pass`));
+  assert.match(exec(['visuals', excluded.id], 1), /recording expired/);
   const mixed = exec(['visuals', run(1, 'yes').id]);
   assert.match(mixed, /review-.*\.html/);
   assert.match(mixed, /recording expired/);

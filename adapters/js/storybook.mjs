@@ -162,6 +162,8 @@ export function installVisuals(vitest) {
         if (!baselines.has(test)) baselines.set(test, randomUUID());
         result = await compare({
           baseline_key: baselines.get(test),
+          // Vite resolves both the discovered config and any CLI override.
+          suite: vitest.vite.config.configFile || vitest.config.root,
           story, project: project.name ?? '', browser: browser.name,
           environment: `${process.platform} · ${await (await ctx.frame()).evaluate(() => {
             const fonts = new Set(Array.from(document.querySelectorAll('#storybook-root, #storybook-root *'),
@@ -192,7 +194,8 @@ export function installVisuals(vitest) {
       }
     },
     unmatched() {
-      const filtered = vitest.filenamePattern?.length || vitest.config.testNamePattern || vitest.config.project?.length || vitest.config.changed
+      const filtered = vitest.filenamePattern?.length || vitest.config.cliExclude?.length
+          || vitest.config.testNamePattern || vitest.config.project?.length || vitest.config.changed
           || vitest.config.shard || vitest.config.related || vitest.config.tagsFilter?.length
           || process.argv.some(arg => /\.(stories|story)\./.test(arg));
       const missing = [...ids].filter(id => !seen.has(id) && (!filtered || selected.has(id)));

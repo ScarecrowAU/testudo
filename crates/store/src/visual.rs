@@ -16,6 +16,8 @@ use testudo_core::storybook::Comparison;
 #[derive(Deserialize, Serialize)]
 struct Capture {
     #[serde(default)]
+    suite: String,
+    #[serde(default)]
     baseline_key: String,
     #[serde(skip)]
     scratch: Option<PathBuf>,
@@ -181,12 +183,34 @@ pub fn worker() -> Result<()> {
     let (design, actual) = bytes.split_at(capture.design_bytes);
     let run = std::env::var("TESTUDO_RUN_ID")?;
     let record = std::env::var("TESTUDO_VISUAL_RECORD")? == "1";
-    let suite = std::env::var("TESTUDO_VISUAL_SUITE")?;
+    ensure!(!capture.suite.is_empty(), "missing effective Vitest configuration");
     let data = std::env::var_os("TESTUDO_VISUAL_DATA")
         .map(PathBuf::from)
         .unwrap_or_else(super::default_data_dir);
-    let result = evaluate(&data, &run, record, &suite, capture, design, actual)?;
+    let result = evaluate(&data, &run, record, capture, design, actual)?;
     println!("{result}");
+    Ok(())
+}
+
+/// Failed-only retention discards the review pair. Keep just the last
+/// successful history input under the same run's frame budget.
+pub(crate) fn discard_review(data: &Path, run: &str, artifact: &str, final_attempt: bool) -> Result<()> {
+    let dir = folder(data, run, artifact);
+    if !dir.exists() {
+        return Ok(());
+    }
+    if final_attempt {
+        let snapshot: Snapshot = serde_json::from_slice(&fs::read(dir.join("snapshot.json"))?)?;
+        if snapshot.capture.previous {
+            fs::rename(dir.join("actual.png"), dir.with_extension("baseline.png"))?;
+        }
+    }
+    fs::remove_dir_all(dir)?;
+    let _ = fs::remove_file(
+        run_dir(data, run)
+            .join("frames")
+            .join(format!("review-{}.html", sanitize(artifact))),
+    );
     Ok(())
 }
 
@@ -213,7 +237,12 @@ fn baseline(data: &Path, run: &str, identity: &str, capture: &Capture) -> Result
         None
     };
     let mut selected = prior.map(|p| {
-        let file = folder(data, &p.run, &p.artifact).join("actual.png");
+        let dir = folder(data, &p.run, &p.artifact);
+        let file = if dir.exists() {
+            dir.join("actual.png")
+        } else {
+            dir.with_extension("baseline.png")
+        };
         (p.run, file)
     });
     if let Some(dir) = cache {
@@ -237,7 +266,6 @@ fn evaluate(
     data: &Path,
     run: &str,
     record: bool,
-    suite: &str,
     capture: Capture,
     design: &[u8],
     actual: &[u8],
@@ -245,7 +273,7 @@ fn evaluate(
     let image = decode(actual)?;
     let identity = json!([
         std::env::current_dir()?,
-        suite,
+        capture.suite,
         capture.project,
         capture.story,
         capture.browser,
@@ -348,8 +376,8 @@ mod tests {
                 &data,
                 run,
                 record,
-                "suite",
                 Capture {
+                    suite: "suite".into(),
                     baseline_key: run.into(),
                     scratch: Some(data.clone()),
                     story: "</script> & test".into(),

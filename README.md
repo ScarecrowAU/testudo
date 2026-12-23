@@ -149,7 +149,7 @@ Settings, the ⚙ button at the top right, hold the recording resolution and fra
 | `TESTUDO_CONFIG_DIR` | `~/.config/testudo` | Where settings live. |
 | `TESTUDO_KEEP_RUNS` | 200 | Delete whole runs beyond the newest N. |
 | `TESTUDO_MAX_FRAMES_MB` | 5120 | Cap on recorded frames. The oldest runs lose their frames first and keep their results. |
-| `TESTUDO_KEEP_FRAMES` | `all` | `failed` keeps frames only for failing tests. |
+| `TESTUDO_KEEP_FRAMES` | `all` | `failed` drops passing recordings and review pairs. Stories with `compareToPrevious` keep their final passing PNG as a baseline until frame or run pruning. |
 
 ### Project config
 

@@ -306,8 +306,7 @@ impl Orchestrator {
                 cmd.env("TESTUDO_VISUAL_DATA", std::path::absolute(dir)?);
             }
             cmd.env("TESTUDO_VISUAL_EXE", std::env::current_exe()?)
-                .env("TESTUDO_VISUAL_RECORD", if spec.record_visuals { "1" } else { "0" })
-                .env("TESTUDO_VISUAL_SUITE", spec.config.as_deref().unwrap_or(&cwd));
+                .env("TESTUDO_VISUAL_RECORD", if spec.record_visuals { "1" } else { "0" });
         }
         prepare_child(&mut cmd);
 

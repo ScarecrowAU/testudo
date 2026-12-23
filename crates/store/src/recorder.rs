@@ -312,11 +312,15 @@ impl Writer {
 
     fn drop_passing_frames(&mut self, run_id: &str, run_status: &str) -> Result<()> {
         let mut stmt = self.conn.prepare(
-            "SELECT artifact FROM visuals JOIN tests USING(run_id,test_id)
-            WHERE run_id=? AND status='passed'",
+            "SELECT artifact, v.rowid = max(v.rowid) OVER (PARTITION BY test_id)
+             FROM visuals v JOIN tests USING(run_id,test_id)
+             WHERE run_id=? AND status='passed'",
         )?;
-        for artifact in stmt.query_map([run_id], |r| r.get::<_, String>(0))? {
-            let _ = std::fs::remove_dir_all(crate::visual::folder(&self.dir, run_id, &artifact?));
+        for row in stmt.query_map([run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))? {
+            let (artifact, final_attempt) = row?;
+            if let Err(e) = crate::visual::discard_review(&self.dir, run_id, &artifact, final_attempt) {
+                tracing::warn!("could not discard visual review for {run_id}: {e:#}");
+            }
         }
         let pages: Vec<(String, Option<String>)> = {
             let mut stmt = self.conn.prepare(
