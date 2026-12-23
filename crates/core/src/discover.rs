@@ -491,9 +491,19 @@ mod tests {
                 .find(|s| s.kind == SuiteKind::Playwright)
                 .unwrap()
         };
-        let command = scan().browser_install.unwrap();
-        assert_eq!(shlex::split(&command).unwrap()[3], "PLAYWRIGHT_BROWSERS_PATH=cache");
-        assert!(!command.contains("private"));
+        let suite = scan();
+        assert_eq!(
+            shlex::split(suite.browser_install.as_deref().unwrap()).unwrap(),
+            [
+                "cd",
+                suite.dir.to_str().unwrap(),
+                "&&",
+                "PLAYWRIGHT_BROWSERS_PATH=cache",
+                "./node_modules/.bin/playwright",
+                "install",
+                "chromium",
+            ]
+        );
         touch(root, "web/cache/chromium-1255/installed", "");
         assert!(scan().warnings.is_empty());
 
