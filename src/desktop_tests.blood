@@ -16,10 +16,41 @@ test "old runs use startup defaults; recorded empty argv and option boundaries s
         assert empty.is_empty()
         model_event(mut m, 2.0, r#"{"type":"testBegin","testId":"t","file":"checkout.ts","line":42,"project":"desktop"}"#)?
         model_event(mut m, 3.0, r#"{"type":"pageOpened","testId":"t","pageId":"p"}"#)?
-        m.user = .Some(["--workers=2", "--project", "mobile", "cart.ts", "--project=desktop", "--trace", "on", "-g", "@shop", "--", "shipping.ts"])
-        let (_, single, selected) = rerun_target(m, project, "p")?
-        assert single == ["--workers=2", "--trace", "on", "--project=desktop", r"(^|/)checkout\.ts$:42"]
+        m.user = .Some(["--workers=2", "--project", "mobile", "cart.ts", "--project=desktop", "--trace", "on",
+            "-g", "@shop", "--update-snapshots", "none", "--repeat-each=3", "--", "shipping.ts"])
+        let (_, single, selected) = rerun_target(m, project, "t")?
+        assert single == ["--workers=2", "--trace", "on", "--update-snapshots", "none", "--project=desktop",
+            "--repeat-each=1", r"(^|/)checkout\.ts$:42"]
         assert selected == "t"
+    }
+}
+
+test "a repeated test follows the same location and title when Playwright changes the id" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let d = Desktop { live: [Model { id: "old" }, Model { id: "new" }] }
+        d.receive(store, [
+            Message.event("old", 1.0, r#"{"type":"testBegin","testId":"repeat1","title":"buy","file":"cart.ts","line":7,"project":"desktop","titlePath":["cart","buy"]}"#)?
+            Message.event("old", 2.0, r#"{"type":"pageOpened","pageId":"first","testId":"repeat1"}"#)?
+        ])
+        d.open("first")?
+        d.pane.focus.table.expanded = .Some(15)
+        d.pane.follow_run = "new"
+        d.receive(store, [
+            Message.event("new", 3.0, r#"{"type":"runStarted","selectedTest":"repeat1"}"#)?
+            Message.event("new", 4.0, r#"{"type":"testBegin","testId":"setup","title":"buy","file":"cart.ts","line":7,"project":"setup","titlePath":["cart","buy"]}"#)?
+            Message.event("new", 5.0, r#"{"type":"pageOpened","pageId":"other","testId":"setup"}"#)?
+            Message.event("new", 6.0, r#"{"type":"pageOpened","pageId":"second","testId":"once"}"#)?
+        ])
+        assert d.selected == 0 && d.pane.follow_run == "new"
+        d.receive(store, [
+            Message.event("new", 7.0, r#"{"type":"testBegin","testId":"once","title":"buy","file":"cart.ts","line":7,"project":"desktop","titlePath":["cart","buy"]}"#)?
+        ])
+        assert d.selected == 1 && d.pane.focus.page == "second" && d.pane.follow_run.is_empty()
+        assert d.pane.focus.table.expanded.is_none()
     }
 }
 
@@ -30,10 +61,12 @@ test "single-test reruns replace project selectors and follow the requested test
         let dir = std.sys.Fs.resolve(tmp.path())?
         fixture(dir, "playwright.config.ts")?
         fixture(dir, "node_modules/.bin/playwright")?
-        fixture(dir, ".testudo/config.json", "{rules:[{args:['--project=other','--workers','2','--grep-invert','buy','cart.ts','--','checkout.ts']}]}")?
+        fixture(dir, ".testudo/config.json", "{rules:[{args:['--project=other','--workers','2','--grep-invert','buy','cart.ts','--update-snapshots','none','--','checkout.ts']}]}")?
         let s = discover(dir)[0]
         let launch = Launch.prepare(s, ["--project=desktop", "chosen.ts:42"], "/adapter", true)?
-        assert launch.args == ["--workers", "2", "--project=desktop", "chosen.ts:42"]
+        assert launch.args == ["chosen.ts:42", "--workers", "2", "--update-snapshots", "none", "--project=desktop"]
+        let bare = Launch.prepare(s, ["--shuffle", "chosen.ts:42"], "/adapter", true)?
+        assert bare.args == ["chosen.ts:42", "--workers", "2", "--update-snapshots", "none", "--shuffle"]
         let store = Store.open(dir)?
         defer store.close()
         let d = Desktop { live: [Model { id: "old" }, Model { id: "new" }] }
@@ -218,6 +251,79 @@ test "pointer clicks select a suite, edit its argv, enqueue and switch panes thr
         paint(mut scene, mut d)
         scene.input_with(mut d, .Key { key: .Escape }, test_draw, test_action)
         assert d.actions.len() == 1 && d.actions[0] is .Back
+    }
+}
+
+test "terminal logs offer a location-based rerun for each Vitest or Playwright test" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.sys.Fs.resolve(".")?
+        for kind in ["vitest", "playwright"] {
+            let d = Desktop { now: 3000.0, live: [Model { id: "r", dir: dir.clone(), runner: kind.clone(), label: "suite" }] }
+            d.project.suites.push(Suite { kind: kind.clone(), dir: dir.clone(), root: dir.clone(), label: "suite", id: "p" })
+            model_event(mut d.live[0], 1.0, r#"{"type":"testBegin","testId":"t","title":"cart","file":"cart.ts","line":7}"#)?
+            model_event(mut d.live[0], 2.0, r#"{"type":"testEnd","testId":"t","status":"passed"}"#)?
+            if kind == "vitest" { d.open_log("", "cart.ts") } else { d.open_log("t", "") }
+            let scene = ui.Scene.open<Action>(1024, 760.0, 560.0)
+            paint(mut scene, mut d)
+            let list = ui.key("main").child("body").child("logs").child("transcript-${d.pane.log_file}-${d.pane.log_test}")
+            hit(mut scene, mut d, list.child("t").child("heading").child("retry"))?
+            let .RerunTest(id) = d.actions.pop()? else { assert false; return }
+            let (_, args, selected) = rerun_target(d.model(), d.project, id)?
+            assert selected == "t" && args[args.len() - 1].ends_with(":7")
+        }
+    }
+}
+
+test "long test logs load all recorded output on demand, including before retries and beyond the playhead" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        let batch: Vec<Message> = []
+        let data = ""
+        for i in 0..2010 { data.push("output $i\n") }
+        let lines: Vec<str> = [
+            r#"{"type":"runStarted","runner":"vitest","label":"shop","cwd":"/shop"}"#
+            r#"{"type":"testBegin","testId":"t","file":"cart.ts","title":"cart","line":7}"#
+            r#"{"type":"testOutput","testId":"t","stream":"stderr","text":"first attempt"}"#
+            r#"{"type":"testEnd","testId":"t","status":"failed"}"#
+            r#"{"type":"testBegin","testId":"t","file":"cart.ts","title":"cart","line":7}"#
+            "{\"type\":\"testOutput\",\"testId\":\"t\",\"stream\":\"stdout\",\"text\":${obj_string(data)}}"
+            r#"{"type":"testEnd","testId":"t","status":"passed"}"#
+            r#"{"type":"processExited","code":0}"#
+        ]
+        for i in 0..lines.len() { batch.push(Message.event("r", 100.0 + i.to_f64(), lines[i])?) }
+        let recorder = Recorder { policy: Retention {} }
+        recorder.save(store, batch)?
+        let d = Desktop {}
+        d.load(store, "r", 0.002)?
+        assert d.model().tests[0].lines.len() == 1
+        d.history.player.player.playing = true
+        d.handle(.OpenTest { run: "r", id: "t" }, store, mut runs, mut helpers)?
+        assert !d.playing() && d.model().tests[0].lines.len() == 2000 && d.model().tests[0].output_count == 2011
+        let scene = ui.Scene.open<Action>(1024, 760.0, 560.0)
+        scene.prefer(.Instant)
+        paint(mut scene, mut d)
+        let card = ui.key("main").child("body").child("logs").child("transcript--t").child("t")
+        hit(mut scene, mut d, card.child("preview").child("full"))?
+        d.handle(d.actions.pop()?, store, mut runs, mut helpers)?
+        assert d.pane.transcript.lines.len() == 2011
+        assert d.pane.transcript.lines[0].value == "first attempt" && d.pane.transcript.lines[0].source == "stderr"
+        assert d.pane.transcript.lines[1].value == "output 0" && d.pane.transcript.lines[2010].value == "output 2009"
+        paint(mut scene, mut d)
+        assert scene.node_count() < 700
+        hit(mut scene, mut d, card.child("pages").child("later"))?
+        d.handle(d.actions.pop()?, store, mut runs, mut helpers)?
+        assert d.pane.transcript.page == 1
+        d.back()
+        assert d.pane.transcript.lines.is_empty() && d.model().tests[0].lines.len() == 1
+        let _ = store.delete(["r"])?
+        assert (try Transcript.load(store, "r", d.history.player.full.tests[0])).is_err()
     }
 }
 
@@ -415,7 +521,7 @@ test "expanded details stay in view on the correct filtered page and narrow insp
         let d = Desktop { now: 2000.0, live: [Model { id: "run" }] }
         for i in 0..300 {
             let source = if i % 2 == 0 { "stdout" } else { "stderr" }
-            d.live[0].lines.push(Line { at: i.to_f64(), source, value: "line $i" })
+            d.live[0].lines.push(Line { seq: i, at: i.to_f64(), source, value: "line $i" })
         }
         model_event(mut d.live[0], 1.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
         d.open("p")?

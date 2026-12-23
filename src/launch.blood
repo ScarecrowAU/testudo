@@ -61,6 +61,12 @@ pub fn Launch.prepare(s: Suite, user: Vec<str>, adapters: str, single: bool = fa
     let cfg = s.config_now()?
     if single { cfg.args = without_selectors(s.kind, cfg.args)? }
     let args = merge_args(s.kind, cfg.args, user)?
+    if single {
+        // rerun_args ends with the file:line. Put it before both sets of
+        // flags so a bare optional switch cannot consume the location.
+        let .Some(location) = args.try_pop() else { fail Error { message: "Missing test location" } }
+        args.insert(0, move location) catch { NotFound { .. } => fail Error { message: "Cannot set test location" } }
+    }
     let notes: Vec<str> = []
     let vars = host_vars()
     let names: Vec<str> = []

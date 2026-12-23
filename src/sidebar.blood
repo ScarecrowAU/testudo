@@ -92,7 +92,7 @@ priv fn summary_counts(mut v: ui.View<Action>, m: Model, i: u64, replay: bool) {
     if c.running > 0 { badge(mut v, "running", "${c.running} live", BLUE) }
     if c.skipped > 0 { badge(mut v, "skipped", "${c.skipped} skip", GOLD) }
     let n = std.num.max(m.total, m.tests.len())
-    if n > 0 { label(mut v, "$n tests", MUTED, 11.5) }
+    if n > 0 { label(mut v, test_count(n), MUTED, 11.5) }
     v.end(move g)
 }
 

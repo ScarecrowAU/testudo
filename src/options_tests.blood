@@ -21,6 +21,18 @@ test "single-test selection drops old name filters without eating other flags or
         == ["--workspace", "a.ts", "--retry=1"]
 }
 
+test "single-test selection preserves snapshot modes, optional switches and Vitest option values" {
+    assert without_selectors("playwright", ["old.ts", "--update-snapshots", "none", "--debug", "cli",
+        "--shuffle", "73", "--only-changed", "main", "--repeat-each", "3", "--headed", "other.ts"])?
+        == ["--update-snapshots", "none", "--debug", "cli", "--shuffle", "73", "--headed"]
+    assert without_selectors("playwright", ["-u", "none", "--debug", "--grep", "old", "--shuffle"])?
+        == ["-u", "none", "--debug", "--shuffle"]
+    assert without_selectors("vitest", ["--update", "none", "--changed", "HEAD", "--browser", "chromium",
+        "--silent", "false", "--coverage.reports-directory", "reports", "--tags-filter", "old", "file.ts"])?
+        == ["--update", "none", "--browser", "chromium", "--silent", "false", "--coverage.reports-directory", "reports"]
+    assert without_selectors("vitest", ["--no-color", "file.ts", "-u", "--retry", "1"])? == ["--no-color", "-u", "--retry", "1"]
+}
+
 test "argument editor preserves unicode, shell escapes, empty words and incomplete input" {
     let args: Vec<str> = ["--workers=4", "a b", "can't", r"$ref", "", "🧪", "--grep=^a b$", "\\", "line\nbreak"]
     assert words(format_args(args))? == args

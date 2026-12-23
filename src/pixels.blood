@@ -53,10 +53,12 @@ priv fn within(changed: u64, total: u64, limit: f64) -> bool {
 }
 
 priv fn png(bytes: [u8]) -> image.Image fails { Error } {
-    image.png_decode(bytes, image.Caps { max_pixels: MAX_PIXELS }, .Libpng) catch {
+    let img = image.png_decode(bytes, image.Caps { max_pixels: MAX_PIXELS }, .Libpng) catch {
         image.Error.PixelLimit { .. } => fail Error { message: "PNG exceeds 32 megapixels" }
         _ => fail Error { message: "invalid PNG" }
     }
+    if bytes[24] == 16 { round_png16(bytes, mut img)? }
+    img
 }
 
 priv fn png_bytes(img: image.Image) -> Vec<u8> fails { Error } {

@@ -62,3 +62,41 @@ test "mask categories are exclusive, symmetric and stable through PNG round trip
     assert png(png_bytes(b)?)?.pixels == b.pixels
     assert (try png("not an image")).is_err()
 }
+
+test "16-bit design PNGs round to the nearest RGBA8 sample and compare transparency before rounding" {
+    // Gray samples 128, 129, 32768, 65280, 65535; tRNS selects only 129.
+    let gray = std.enc.base64_decode_vec(
+        "iVBORw0KGgoAAAANSUhEUgAAAAUAAAABEAAAAABjBedsAAAAAnRSTlMAgewsfo4AAAATSURBVHjaY2BoYGhsYPjP8P8/ABILBH9MJ7LpAAAAAElFTkSuQmCC",
+        .Standard)?
+    let render = image.Image { w: 5, h: 1, pixels: [0,0,0,255, 1,1,1,0, 128,128,128,255, 254,254,254,255, 255,255,255,255] }
+    assert compare_pixels(png(gray)?, render, Policy {})?.passed
+    render.pixels[4] = 0
+    assert !compare_pixels(png(gray)?, render, Policy {})?.passed
+
+    // Two different RGB keys map to (254,0,1). Only the first is transparent.
+    let rgb = png(std.enc.base64_decode_vec(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACEAIAAABChi0OAAAABnRSTlP/AAAAAIEQ3R/rAAAAG0lEQVR42mP8zwAEjSCCgbGBgeH//zoWBgwAAHbaBIPPgBtpAAAAAElFTkSuQmCC",
+        .Standard)?)?
+    for y in 0..2 {
+        assert pixel(rgb, 0, y) == 0x000100fe && pixel(rgb, 1, y) == 0xff0100fe
+        assert pixel(rgb, 2, y) == 0xfffe017f
+    }
+}
+
+test "16-bit PNGs round alpha in filtered grayscale and interlaced RGBA rows" {
+    // Gray-alpha ramp with Average, Paeth, Up and Sub filters.
+    let ramp = png(std.enc.base64_decode_vec(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAAFEAQAAAB66EJqAAAAQElEQVR42mNmYOBwFGgSWSx5WPYJs2Gb6XKlFqUWRSBkMWozahMAQsEmwSYmwzbDNpAAiGY8JnEuUqBJoAkkAwBsHRQDcpn+HAAAAABJRU5ErkJggg==",
+        .Standard)?)?
+    assert pixel(ramp, 0, 0) == 0x08000000
+    assert pixel(ramp, 1, 2) == 0x7b737373
+    assert pixel(ramp, 2, 4) == 0xeee6e6e6
+    // Adam7 with empty passes and a split IDAT stream.
+    let rgba = png(std.enc.base64_decode_vec(
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAADEAYAAAFxv1lqAAAABElEQVR42j2KozP9EgAAAABJREFUNa8GHgAAACtJREFUyQ0AIACD8Jjb1DiFK7hk/Vh5AmAjlVU4bCauMRHNQh6m83lLStYLNDIb0EHXcJsAAAAASUVORK5CYII=",
+        .Standard)?)?
+    for y in 0..3 {
+        assert pixel(rgba, 0, y) == 0x0280fe01 && pixel(rgba, 1, y) == 0xfefe00ff
+        assert pixel(rgba, 2, y) == 0x01010101
+    }
+}

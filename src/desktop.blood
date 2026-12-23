@@ -29,8 +29,9 @@ pub enum Action {
     Sidebar
     Stop(str)
     Rerun(str)
-    RerunTest
+    RerunTest(str)
     OpenTest { run: str, id: str }
+    Transcript { id: str, page: u64 }
     Visual { run: str, id: str }
     Export { run: str, page: str }
     Exports
@@ -137,7 +138,9 @@ pub struct Desktop {
 
 pub fn Desktop.model(d: Desktop) -> view Model from { d } {
     if d.replay {
-        if !d.pane.focus.page.is_empty() { return d.history.player.full }
+        if !d.pane.focus.page.is_empty() || !d.pane.log_file.is_empty() || !d.pane.log_test.is_empty() {
+            return d.history.player.full
+        }
         return d.history.player.current
     }
     if d.selected < d.live.len() { return d.live[d.selected] }
@@ -207,6 +210,7 @@ pub fn Desktop.open(mut d: Desktop, page: str) fails { Error } {
     d.pane.selected_page = page.clone()
     d.pane.log_file = ""
     d.pane.log_test = ""
+    d.pane.transcript = Transcript {}
 }
 
 pub fn Desktop.back(mut d: Desktop) {
@@ -260,18 +264,30 @@ pub fn Desktop.next_run(mut d: Desktop, mut runs: Runs) needs { std.sys.Host, SQ
     }
 }
 
-priv fn rerun_target(m: Model, project: ProjectView, page: str) -> (Suite, Vec<str>, str)
+priv fn rerun_target(m: Model, project: ProjectView, test_id: str) -> (Suite, Vec<str>, str)
     needs { std.sys.Host, SQLite } fails { Error } {
     let s = run_suite(m, project.suites)?
     let args = m.user.clone() ?? project.defaults.clone()
-    if page.is_empty() { return (s, args, m.selected_test.clone()) }
-    let .Some(i) = m.page_no(page) else { fail Error { message: "No page selected." } }
-    let .Some(j) = m.test_no(m.pages[i].test_id) else { fail Error { message: "This page has no associated test." } }
+    if test_id.is_empty() { return (s, args, m.selected_test.clone()) }
+    let .Some(j) = m.test_no(test_id) else { fail Error { message: "This test is no longer available." } }
     let filter = rerun_args(m.runner, m.dir, m.tests[j])
     if filter.is_empty() { fail Error { message: "The runner did not report a usable test location." } }
     let single = without_selectors(m.runner, args)?
     for arg in move filter { single.push(move arg) }
     (s, single, m.tests[j].id.clone())
+}
+
+priv fn rerun_match(previous: Model, next: Model, id: str) -> bool {
+    if id.is_empty() || next.selected_test.is_empty() { return false }
+    if id == next.selected_test { return true }
+    // Playwright includes the repetition index in its test ID. A single
+    // rerun of repetition two has a new ID, but still reports the same case.
+    let .Some(i) = previous.test_no(next.selected_test) else { return false }
+    let .Some(j) = next.test_no(id) else { return false }
+    let a = previous.tests[i]
+    let b = next.tests[j]
+    !a.file.is_empty() && a.line != 0 && a.file == b.file && a.line == b.line &&
+        a.project == b.project && a.title == b.title && a.path == b.path
 }
 
 pub fn Desktop.follow(mut d: Desktop, store: Store, i: u64, page: str) needs { std.sys.Fs, SQLite } fails { Error } {
@@ -280,6 +296,7 @@ pub fn Desktop.follow(mut d: Desktop, store: Store, i: u64, page: str) needs { s
     d.select(i)
     d.open(page)?
     d.pane.focus.table = old.table.clone()
+    d.pane.focus.table.expanded = .None
     d.pane.focus.player.speed = old.player.speed
     if !old.compare.lanes.is_empty() {
         d.pane.focus.compare = comparison_for(store, d.live[i], page, old.compare.lanes.len(), old.compare.by_step)?
@@ -296,11 +313,16 @@ pub fn Desktop.receive(mut d: Desktop, store: Store, batch: Vec<Message>) needs 
             if !d.storage_error.is_empty() && !event.jpeg.is_empty() {
                 d.previews.remember(event.run, text(event.obj, "pageId"), event.jpeg)
             }
-            if d.pane.follow_run == event.run && text(event.obj, "type") == "pageOpened" &&
-                text(event.obj, "testId") == d.live[i].selected_test {
-                d.follow(store, i, text(event.obj, "pageId")) catch { Error { message } => d.message = message }
+            let kind = text(event.obj, "type")
+            if d.pane.follow_run == event.run && (kind == "pageOpened" || kind == "testBegin") {
+                let id = text(event.obj, "testId")
+                if rerun_match(d.model(), d.live[i], id) {
+                    // The preload and reporter use separate sockets.
+                    let page = page_for_test(d.live[i], id)
+                    if !page.is_empty() { d.follow(store, i, page) catch { Error { message } => d.message = message } }
+                }
             }
-            if text(event.obj, "type") == "processExited" {
+            if kind == "processExited" {
                 if d.pane.follow_run == event.run { d.pane.follow_run = ""; d.message = "The re-run opened no page for this test." }
                 if d.other.follow_run == event.run { d.other.follow_run = "" }
             }
@@ -483,10 +505,11 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
             let (s, args, selected) = rerun_target(d.run(id), d.project, "")?
             d.launch(mut runs, s, args, selected)?
         }
-        .RerunTest => {
+        .RerunTest(id) => {
             if !d.pane.follow_run.is_empty() { return }
-            let (s, args, selected) = rerun_target(d.model(), d.project, d.pane.focus.page)?
-            d.launch(mut runs, s, args, selected, true)?
+            let (s, args, selected) = rerun_target(d.model(), d.project, id)?
+            let follow = !d.pane.focus.page.is_empty()
+            d.launch(mut runs, s, args, selected, follow)?
         }
         .OpenTest { run, id } => {
             if !d.replay && d.model().id != run {
@@ -499,7 +522,14 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
             }
             let page = page_for_test(d.model(), id)
             if !page.is_empty() { d.open(page)? }
-            else { d.pane.clear(); d.pane.log_test = id }
+            else { d.open_log(id, "") }
+        }
+        .Transcript { id, page } => {
+            if id.is_empty() { d.pane.transcript = Transcript {} }
+            else if d.pane.transcript.id == id { d.pane.transcript.page = page }
+            else if d.model().test_no(id) is .Some(i) {
+                d.pane.transcript = Transcript.load(store, d.model().id, d.model().tests[i])?
+            }
         }
         .Visual { run, id } => {
             if d.reviewing { return }
@@ -523,8 +553,11 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
             if i >= d.tiles.len() { return }
             let tile = d.tiles[i].clone()
             if !tile.page.is_empty() { d.open(tile.page)? }
-            else if !tile.file.is_empty() { d.pane.log_file = tile.file.clone() }
-            else if !tile.tests.is_empty() { d.pane.log_test = d.model().tests[tile.tests[0]].id.clone() }
+            else if !tile.file.is_empty() { d.open_log("", tile.file) }
+            else if !tile.tests.is_empty() {
+                let id = d.model().tests[tile.tests[0]].id.clone()
+                d.open_log(id, "")
+            }
         }
         .GridPage(i) => d.pane.grid_page = i
         .Refresh => d.history.refresh(store)?
@@ -542,6 +575,13 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
         }
         .Preferences(cmd) => d.preferences(cmd, store, runs, mut helpers)?
     }
+}
+
+pub fn Desktop.open_log(mut d: Desktop, id: str, file: str) {
+    d.pane.clear()
+    if d.replay { d.history.player.player.playing = false }
+    d.pane.log_test = id.clone()
+    d.pane.log_file = file.clone()
 }
 
 priv fn page_for_test(m: Model, id: str) -> str {

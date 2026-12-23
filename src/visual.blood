@@ -19,6 +19,14 @@ priv struct Snapshot {
     messages: Vec<str> = []
 }
 
+priv fn decode_snapshot(raw: str) -> Snapshot fails { Error } {
+    let snap: Snapshot = std.json.decode(raw) catch { _ => fail Error { message: "Invalid visual snapshot" } }
+    if snap.version != 1 || !field(snap.capture, "previous").is_bool() {
+        fail Error { message: "Missing or unsupported visual comparison policy" }
+    }
+    snap
+}
+
 @derive(std.Json)
 priv struct Verdict {
     identity: str
@@ -64,7 +72,9 @@ priv fn select_prior(data: str, identity: str, run: str) -> (str, str) needs { S
     if rows.is_empty() { return ("", "") }
     let p = rows[0].clone()
     let dir = visual_folder(data, p.run, p.artifact)
-    (p.run.clone(), if is_dir(dir) { join(dir, "actual.png") } else { "$dir.baseline.png" })
+    // A failed cleanup can leave the review directory behind after the move.
+    let retained = "$dir.baseline.png"
+    (p.run.clone(), if exists(retained) { retained } else { join(dir, "actual.png") })
 }
 
 // Freeze even a negative lookup. Retries must use the same baseline if

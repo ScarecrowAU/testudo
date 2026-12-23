@@ -40,6 +40,40 @@ test "a step from before the first frame lands on that frame" {
     assert p.at == 5.0
 }
 
+test "retry pages and comparisons use the result and steps of the recorded attempt" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let recorder = Recorder { policy: Retention {} }
+        let batch = sample_recording("old", 100.0, "failed")?
+        batch.insert(3, Message.event("old", 102.5, r#"{"type":"stepBegin","testId":"t","stepId":"s","title":"Click"}"#)?)?
+        batch.insert(8, Message.event("old", 106.1, batch[2].raw)?)?
+        batch.insert(9, Message.event("old", 106.2, r#"{"type":"stepBegin","testId":"t","stepId":"r","title":"Check"}"#)?)?
+        batch.insert(10, Message.event("old", 106.4, r#"{"type":"testEnd","testId":"t","status":"passed"}"#)?)?
+        recorder.save(store, batch)?
+        let replay = Replay.load(store, "old", 1.0)?
+        let m = replay.full
+        assert m.tests[0].status == "passed" && m.tests[0].steps[0].title == "Check"
+        assert m.page_status(m.pages[0]) == "failed" && grid_tiles(m, 110.0, true).len() == 1
+        assert traces(m, .Some(0), Table { tab: "Steps" }).rows[0].message == "Click"
+        let focus = Focus.open(m.pages[0], 104.0, false)
+        focus.compare.available = store.prior("a.ts", ["account", "login"], "next")?
+        focus.compare.show(store, 0, 1)?
+        focus.advance(m, 110.0, 0.0)
+        let lane = focus.compare.lanes[0]
+        assert lane.info.status == "failed" && lane.steps.len() == 1 && lane.steps[0].title == "Click"
+        assert !lane.fallback && lane.at == 104.0
+        replay.player.seek(103.5)
+        replay.sync()
+        assert replay.current.tests[0].status == "running" && replay.current.tests[0].earlier.is_empty()
+        replay.player.seek(108.0)
+        replay.sync()
+        assert replay.current.page_status(replay.current.pages[0]) == "failed"
+    }
+}
+
 test "step alignment uses title and occurrence, clamps before next step, falls back to time" {
     let a: Vec<Step> = [Step { id: "1", at: 5.0, title: "Click" }, Step { id: "2", at: 15.0, title: "Click" }]
     let b: Vec<Step> = [Step { id: "3", at: 20.0, title: "Click" }, Step { id: "4", at: 25.0, title: "Click" }]

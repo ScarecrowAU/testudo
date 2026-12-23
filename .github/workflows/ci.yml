@@ -37,6 +37,7 @@ jobs:
               - "src/**"
               - "adapters/**"
               - "examples/acme-shop/**"
+              - "examples/storybook-demo/**"
               - "package.blood"
               - "package.lock"
               - "packaging/**"
@@ -164,6 +165,18 @@ jobs:
           "$bin/testudo-cli" show "$run" | grep -E 'frames=[1-9]'
           "$bin/testudo" . --replay "$run" --at 3 --screenshot "$RUNNER_TEMP/history.png"
           test -s "$RUNNER_TEMP/history.png"
+
+      - name: Compare Storybook renders and inspect the review in Chromium
+        if: runner.os == 'Linux' && github.ref_type != 'tag'
+        working-directory: examples/storybook-demo
+        env:
+          TESTUDO_CLI: ${{ runner.temp }}/stage/usr/local/bin/testudo-cli
+          TESTUDO_CONFIG_DIR: ${{ runner.temp }}/config
+          TESTUDO_NO_SHELL_ENV: "1"
+        run: |
+          npm ci
+          node_modules/.bin/playwright install --only-shell chromium
+          npm test
 
       # Portable layout: the binaries find adapters/ next to themselves.
       # Named by target triple, which is how the updater finds its archive.

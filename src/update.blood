@@ -124,8 +124,13 @@ priv fn install_member(name: str) -> bool {
 pub struct Bundle { files: Map<str, Vec<u8>> = Map.new() }
 
 pub fn Bundle.validate(b: Bundle) fails { Error } {
-    for name in ["testudo", "testudo-cli", "adapters/preload.mjs", "adapters/transport.mjs"] {
-        if !b.files.contains(name) { fail Error { message: "The update is missing $name" } }
+    for name in [
+        "testudo", "testudo-cli", "adapters/package.json", "adapters/preload.mjs", "adapters/transport.mjs",
+        "adapters/playwright-reporter.mjs", "adapters/playwright-tags.mjs", "adapters/vitest-reporter.mjs",
+        "adapters/storybook.mjs", "adapters/storybook-setup.mjs"
+    ] {
+        let .Some(bytes) = b.files.get_view(name) else { fail Error { message: "The update is missing $name" } }
+        if bytes.is_empty() { fail Error { message: "The update has an empty $name" } }
     }
     for name in b.files.keys_view() {
         if !install_member(name) { fail Error { message: "Unexpected update file: $name" } }
@@ -205,11 +210,23 @@ priv fn collect_build(root: str) -> Bundle needs { std.sys.Fs } fails { Error } 
 priv fn build_source(sha: str) -> Bundle needs { std.sys.Host } fails { Error } {
     let _ = commit_update(sha, "")?
     let cache = env("XDG_CACHE_HOME", join(env("HOME"), ".cache"))
-    let dir = join(cache, "testudo/src")
+    let root = join(cache, "testudo")
+    mkdir(root)?
+    // All installations share this checkout. Hold its lock from the first
+    // Git operation until both programs and their adapters are in memory.
+    std.sys.Fs.with_lock(join(root, "build.lock"), .ExclusiveNonBlocking, || -> Bundle {
+        build_checkout(join(root, "src"), sha)?
+    }) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Error { message: "Another Testudo source update is in progress." }
+        std.sys.IoError { path, kind, .. } => fail Error { message: "Locking $path: ${kind.message()}" }
+        Error { message } => fail Error { message }
+    }
+}
+
+priv fn build_checkout(dir: str, sha: str) -> Bundle needs { std.sys.Host } fails { Error } {
     let url = "https://github.com/$REPO.git"
     if !is_dir(join(dir, ".git")) {
         warn("Cloning Testudo")
-        mkdir(join(cache, "testudo"))?
         let _ = tool_output("git", ["clone", "--filter=blob:none", "--no-checkout", url.clone(), dir.clone()], 300)?
     }
     warn("Fetching main")

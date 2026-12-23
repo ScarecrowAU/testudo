@@ -44,7 +44,7 @@ priv fn review_entry(store: Store, run: str, item: Artifact, attempt: u64) -> Re
     let raw = read_text(join(dir, "snapshot.json")) catch {
         Error { .. } => fail Error { message: "Visual comparison unavailable: recording expired or missing" }
     }
-    let snap: Snapshot = std.json.decode(raw) catch { _ => fail Error { message: "Invalid visual snapshot" } }
+    let snap = decode_snapshot(raw)?
     let prefix = "visual-${sanitize(item.id)}/"
     let actual = png(read_bytes(join(dir, "actual.png"))?)?
     let sources: Vec<Source> = []

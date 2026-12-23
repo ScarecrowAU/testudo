@@ -9,7 +9,7 @@ test "inspector filters retain event identity and the original timestamp after s
     model_event(mut m, 20.0, r#"{"type":"console","pageId":"p","level":"warning","text":"Deprecation"}"#)?
     let t = Table { tab: "Network", sort: "URL" }
     let sorted = traces(m, .Some(0), t)
-    assert sorted.rows[0].index == 1 && sorted.rows[0].at == 18.0
+    assert sorted.rows[0].index == 3 && sorted.rows[0].at == 18.0
     assert sorted.counts.get("Errors")? == 1 && sorted.counts.get("Fetch")? == 1 && sorted.counts.get("JS")? == 1
     t.filter = "Errors"
     t.search = "SHOP"
@@ -24,9 +24,9 @@ test "inspector filters retain event identity and the original timestamp after s
 
 test "stderr folding leaves stdout and isolated failures intact" {
     let m = Model {}
-    for i in 0..4 { m.lines.push(Line { at: i.to_f64(), source: "stderr", value: "noise" }) }
-    m.lines.push(Line { at: 8.0, source: "stdout", value: "noise" })
-    m.lines.push(Line { at: 9.0, source: "stderr", value: "Error: timed out" })
+    for i in 0..4 { m.lines.push(Line { seq: i, at: i.to_f64(), source: "stderr", value: "noise" }) }
+    m.lines.push(Line { seq: 4, at: 8.0, source: "stdout", value: "noise" })
+    m.lines.push(Line { seq: 5, at: 9.0, source: "stderr", value: "Error: timed out" })
     let t = Table {}
     let filtered = traces(m, .None, t)
     assert filtered.folded == 3 && filtered.rows.len() == 3 && filtered.rows[0].index == 0
@@ -39,6 +39,25 @@ test "stderr folding leaves stdout and isolated failures intact" {
     assert !t.follow
     edit_table(mut t, .Follow)
     assert t.follow && !t.desc && t.sort == "Time"
+}
+
+test "eviction cannot move an expanded row to a different event at the same time" {
+    let m = Model {}
+    model_event(mut m, 1.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
+    let log = Message.event("1", 2.0, r#"{"type":"stdio","stream":"stdout","line":"output"}"#)?
+    let console = Message.event("1", 2.0, r#"{"type":"console","pageId":"p","level":"log","text":"log"}"#)?
+    let request = Message.event("1", 2.0, r#"{"type":"network","pageId":"p","phase":"request","url":"url","requestId":"r"}"#)?
+    for _i in 0..5000 { m.apply(log); m.apply(log); m.apply(console); m.apply(request) }
+    for tab in ["Output", "Console", "Network"] {
+        let t = Table { tab: tab.clone() }
+        let before = traces(m, .Some(0), t)
+        if tab == "Output" { m.apply(log) }
+        else if tab == "Console" { m.apply(console) }
+        else { m.apply(request) }
+        let after = traces(m, .Some(0), t)
+        assert before.rows.len() == after.rows.len()
+        assert before.rows[1].index == after.rows[0].index && before.rows[0].index != after.rows[0].index
+    }
 }
 
 test "comparison layout uses the page aspect ratio and terminal previews keep failures visible" {

@@ -39,7 +39,7 @@ The projects in `examples/` are for pointing Testudo at:
 - `playwright-demo`: three bare Playwright tests, one of them failing on purpose.
 - `vitest-browser-demo`: Vitest browser mode, the setup Storybook's addon-vitest uses.
 - `storybook-demo`: run `make debug` at the repository root,
-  then `npm install`, `npx playwright install chromium` and `npm test` in the
+  then `npm ci`, `npx playwright install chromium` and `npm test` in the
   example. The test creates an isolated project and recording store, checks
   visual verdicts and retries, and drives the review page in Chromium. Set
   `VISUAL_SCREENSHOTS` to a directory to save screenshots of the three modes.
@@ -61,7 +61,7 @@ make lint   # Blood type, ownership and lint checks
 make build  # both release entry points
 ```
 
-CI tests the locked dependencies, builds and stages an install on Ubuntu and macOS, and exercises real Playwright and Vitest suites on Linux. To test the embedded release key locally, set `TESTUDO_SIGNED_ARCHIVE` to a published archive with its `.minisig` file alongside it and run `make test` with `minisign` on `PATH`.
+CI tests the locked dependencies and stages an install on Ubuntu and macOS. On Linux it runs the Playwright and Vitest suites, replays a recording, and verifies Storybook comparisons and the review controls in Chromium. To test the embedded release key locally, set `TESTUDO_SIGNED_ARCHIVE` to a published archive with its `.minisig` file alongside it and run `make test` with `minisign` on `PATH`.
 
 For changes to recording, adapters or the UI, also run a real suite through Testudo, from an example project or your own, and check the result in the live view and in History. Include a screenshot or short recording for UI changes.
 

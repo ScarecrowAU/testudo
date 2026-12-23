@@ -11,7 +11,7 @@ pub struct Rule {
     pattern: str = ""
     runners: Vec<str> = []
     vars: Map<str, str> = Map.new()
-    env_file: str = ""
+    env_file: Option<str> = .None
     args: Vec<str> = []
     replace: bool = false
     storybook: std.json.Value = .Null
@@ -99,7 +99,7 @@ priv fn parse_rule(v: std.json.Value) -> Rule fails { Error } {
         }
         if name == "env_file" && !item.is_null() {
             let .Some(file) = item.as_str() else { fail Error { message: "expected env_file path" } }
-            r.env_file = file
+            r.env_file = .Some(move file)
         }
         if name == "path" && !item.is_null() {
             let p = text(v, "path").trim()
@@ -224,8 +224,9 @@ pub fn Project.resolve(p: Project, kind: str, dir: str) -> RunConfig needs { std
         for rule in p.rules {
             if local == rule.pattern.is_empty() || (!rule.runners.is_empty() && !rule.runners.contains(kind)) { continue }
             if local && (!under(p.root, dir) || !walk.glob_at(rule.pattern, 0, rel, 0, .Sensitive)) { continue }
-            if !rule.env_file.is_empty() {
-                let source = read_text(join(p.root, rule.env_file)) catch {
+            if rule.env_file is .Some(file) {
+                if file.is_empty() { fail Error { message: "env_file is empty; omit it to skip loading a file" } }
+                let source = read_text(join(p.root, file)) catch {
                     Error { message } => fail Error { message: "env_file $message" }
                 }
                 dotenv(mut cfg.vars, source)

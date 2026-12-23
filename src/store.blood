@@ -245,12 +245,18 @@ pub fn Store.delete(s: Store, ids: Vec<str>) -> Pruned needs { SQLite, std.sys.F
     let report = Pruned {}
     for id in ids {
         if !safe_id(id) { fail Error { message: "Invalid recording id" } }
+        // Keep a failed cleanup discoverable. A later prune can retry an
+        // interrupted remove_tree, including one that already removed files.
+        s.db.exec("BEGIN IMMEDIATE")?
+        errdefer { let _ = try s.db.exec("ROLLBACK") }
         let changed = s.db.rows("DELETE FROM runs WHERE id=? AND status!='running' RETURNING id", [id.clone()])?
-        if changed.is_empty() { continue }
-        let dir = run_folder(s.data, id)
-        report.bytes += directory_size(dir)
-        remove_dir(dir)?
-        report.runs += 1
+        if !changed.is_empty() {
+            let dir = run_folder(s.data, id)
+            report.bytes += directory_size(dir)
+            remove_dir(dir)?
+            report.runs += 1
+        }
+        s.db.exec("COMMIT")?
     }
     report
 }

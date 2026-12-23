@@ -70,6 +70,35 @@ test "failed-only retention saves only the passing baseline and no-record report
     }
 }
 
+test "failed-only retention preserves the last capture on a missing or malformed snapshot and retries cleanup" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let img = png_bytes(solid(1, 1, 0xff112233))?
+        let a = evaluate(s.data, "10-1", "", true, capture_for("one")?, img, img)?
+        save_capture(s, "10-1", 10.0, a)?
+        let dir = visual_folder(s.data, "10-1", a.artifact)
+        let path = join(dir, "snapshot.json")
+        let good = read_text(path)?
+        remove_file(path)?
+        for bad in ["", "{", "{}", r#"{"identity":"i","capture":{}}"#, r#"{"identity":"i","capture":{"previous":0}}"#] {
+            if !bad.is_empty() { write_text(path, bad)? }
+            assert (try drop_passing(s, "10-1")).is_err()
+            assert read_bytes(join(dir, "actual.png"))? == img && !exists("$dir.baseline.png")
+        }
+        write_text(path, good)?
+        provide { RefuseCleanup(dir) } {
+            assert (try drop_passing(s, "10-1")).is_err()
+        }
+        assert is_dir(dir) && read_bytes("$dir.baseline.png")? == img
+        assert evaluate(s.data, "20-1", "", false, capture_for("two")?, img, img)?.passed
+        drop_passing(s, "10-1")?
+        assert !exists(dir) && read_bytes("$dir.baseline.png")? == img
+    }
+}
+
 test "legacy history has no visuals; policy validation rejects invalid options" {
     provide { SQLite } {
         let db = Database.open(":memory:")?

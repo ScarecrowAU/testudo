@@ -3,18 +3,26 @@
 namespace testudo
 
 pub struct Line {
+    seq: u64
     at: f64
     source: str
     value: str
 }
 
 pub struct Step {
+    seq: u64 = 0
     id: str
     at: f64
     title: str
     kind: str = ""
     end: f64 = 0.0
     error: str = ""
+}
+
+priv struct Attempt {
+    status: str
+    note: str
+    steps: Vec<Step>
 }
 
 pub struct Case {
@@ -24,6 +32,7 @@ pub struct Case {
     file: str = ""
     line: u64 = 0
     project: str = ""
+    browser_mode: bool = false
     status: str = "pending"
     start: f64 = 0.0
     end: f64 = 0.0
@@ -31,11 +40,14 @@ pub struct Case {
     error: str = ""
     note: str = ""
     steps: Vec<Step> = []
+    earlier: Vec<Attempt> = []
     visuals: Vec<Artifact> = []
     lines: Vec<Line> = []
+    output_count: u64 = 0
 }
 
 pub struct Request {
+    seq: u64
     id: str
     start: f64
     end: f64 = 0.0
@@ -49,6 +61,7 @@ pub struct Request {
 pub struct Page {
     id: str
     test_id: str = ""
+    attempt: u64 = 0
     browser: str = ""
     opened: f64
     closed: f64 = 0.0
@@ -80,6 +93,7 @@ pub struct Model {
     lines: Vec<Line> = []
     priv test_index: Map<str, u64> = Map.new()
     priv page_index: Map<str, u64> = Map.new()
+    priv next_seq: u64 = 0
 }
 
 priv fn failed(status: str) -> bool { status == "failed" || status == "timedOut" || status == "timedout" }
@@ -103,9 +117,21 @@ pub fn Page.url_at(p: Page, at: f64) -> str {
 
 pub fn Model.page_status(m: Model, p: Page) -> str {
     if p.closed == 0.0 { return "running" }
-    if m.test_no(p.test_id) is .Some(i) { return m.tests[i].status.clone() }
+    if m.test_no(p.test_id) is .Some(i) { return m.tests[i].status_for(p) }
     if m.end > 0.0 { return m.status.clone() }
     "closed"
+}
+
+pub fn Case.status_for(t: Case, p: Page) -> str {
+    if p.attempt < t.earlier.len() { t.earlier[p.attempt].status.clone() } else { t.status.clone() }
+}
+
+pub fn Case.note_for(t: Case, p: Page) -> str {
+    if p.attempt < t.earlier.len() { t.earlier[p.attempt].note.clone() } else { t.note.clone() }
+}
+
+pub fn Case.steps_for(t: Case, p: Page) -> view Vec<Step> from { t } {
+    if p.attempt < t.earlier.len() { t.earlier[p.attempt].steps } else { t.steps }
 }
 
 pub fn Case.current(t: Case) -> str {
@@ -118,18 +144,18 @@ pub fn Case.current(t: Case) -> str {
     ""
 }
 
-priv fn apply_page(mut p: Page, event: Message, kind: str) {
+priv fn apply_page(mut p: Page, event: Message, kind: str, seq: u64) {
     let at = event.at
     if !event.jpeg.is_empty() { p.last = at; p.count += 1; return }
     match kind {
         "pageClosed" => { if p.closed == 0.0 { p.closed = at } }
-        "navigated" => p.navigations.push(Line { at, source: "url", value: text(event.obj, "url") })
-        "console" => push_limited(mut p.console, Line { at, source: text(event.obj, "level"), value: text(event.obj, "text") })
+        "navigated" => p.navigations.push(Line { seq, at, source: "url", value: text(event.obj, "url") })
+        "console" => push_limited(mut p.console, Line { seq, at, source: text(event.obj, "level"), value: text(event.obj, "text") })
         "network" => {
             let id = text(event.obj, "requestId")
             if text(event.obj, "phase") == "request" {
                 push_limited(mut p.network, Request {
-                    id, start: at, url: text(event.obj, "url"), method: text(event.obj, "method"), kind: text(event.obj, "resourceType")
+                    seq, id, start: at, url: text(event.obj, "url"), method: text(event.obj, "method"), kind: text(event.obj, "resourceType")
                 })
             } else {
                 let i = p.network.len()
@@ -147,23 +173,28 @@ priv fn apply_page(mut p: Page, event: Message, kind: str) {
     }
 }
 
-priv fn apply_case(mut t: Case, event: Message, kind: str) {
+priv fn apply_case(mut t: Case, event: Message, kind: str, seq: u64) {
     let at = event.at
     match kind {
         "testBegin" => {
-            // Preserve output emitted during collection. On retry replace
-            // the previous attempt's log and steps but keep visual attempts.
-            if t.status != "pending" { t.lines.clear() }
+            // Keep one copy of each attempt's steps for all of its pages.
+            // The sidebar and run counts continue to show the latest result.
+            if t.status != "pending" {
+                t.earlier.push(Attempt {
+                    status: t.status.clone(), note: t.note.clone(), steps: std.mem.replace(mut t.steps, [])
+                })
+                t.lines.clear()
+            }
+            t.browser_mode = flag(event.obj, "browserMode", t.browser_mode)
             t.status = "running"
             t.start = at
             t.end = 0.0
             t.error = ""
             t.note = ""
             t.duration = 0.0
-            t.steps.clear()
         }
         "stepBegin" => push_limited(mut t.steps, Step {
-            at, id: text(event.obj, "stepId"), title: text(event.obj, "title"), kind: text(event.obj, "category")
+            seq, at, id: text(event.obj, "stepId"), title: text(event.obj, "title"), kind: text(event.obj, "category")
         })
         "stepEnd" => {
             let id = text(event.obj, "stepId")
@@ -186,7 +217,8 @@ priv fn apply_case(mut t: Case, event: Message, kind: str) {
         "testOutput" => {
             let source = text(event.obj, "stream")
             for value in text(event.obj, "text").lines() {
-                push_limited(mut t.lines, Line { at, source: source.clone(), value: strip_ansi(value) }, 2000)
+                t.output_count += 1
+                push_limited(mut t.lines, Line { seq, at, source: source.clone(), value: strip_ansi(value) }, 2000)
             }
         }
         "visualComparison" => t.visuals.push(Artifact { id: text(event.obj, "artifact"), summary: text(event.obj, "summary") })
@@ -212,17 +244,26 @@ pub fn Model.finish(mut m: Model, at: f64) {
 
 pub fn Model.apply(mut m: Model, event: Message) {
     let at = event.at
+    // Frames live outside the event log. Use the same stable sequence in
+    // live and replay views, even after a capped list evicts old entries.
+    let seq = m.next_seq
+    if event.jpeg.is_empty() { m.next_seq += 1 }
     if m.id.is_empty() { m.id = event.run.clone(); m.start = at }
     let kind = text(event.obj, "type")
     let page = text(event.obj, "pageId")
     if !page.is_empty() {
         if kind == "pageOpened" && !m.page_index.contains(page) {
+            let test_id = text(event.obj, "testId")
+            // Before the preload reported retry, the order of testBegin
+            // events was the only way to identify the page's attempt.
+            let current = if m.test_no(test_id) is .Some(j) { m.tests[j].earlier.len() } else { 0u64 }
+            let attempt = uint(event.obj, "retry", current)
             m.page_index.insert(page.clone(), m.pages.len())
             m.pages.push(Page {
-                id: page, test_id: text(event.obj, "testId"), opened: at
+                id: page, test_id, attempt, opened: at
                 browser: text(event.obj, "browser"), url: text(event.obj, "url")
             })
-        } else if m.page_no(page) is .Some(i) { apply_page(mut m.pages[i], event, kind) }
+        } else if m.page_no(page) is .Some(i) { apply_page(mut m.pages[i], event, kind, seq) }
         return
     }
     let id = text(event.obj, "testId")
@@ -232,9 +273,10 @@ pub fn Model.apply(mut m: Model, event: Message) {
             m.tests.push(Case {
                 id: id.clone(), title: text(event.obj, "title"), path: string_list(field(event.obj, "titlePath")) ?? []
                 file: text(event.obj, "file"), line: uint(event.obj, "line"), project: text(event.obj, "project")
+                browser_mode: flag(event.obj, "browserMode")
             })
         }
-        if m.test_no(id) is .Some(i) { apply_case(mut m.tests[i], event, kind) }
+        if m.test_no(id) is .Some(i) { apply_case(mut m.tests[i], event, kind, seq) }
         return
     }
     match kind {
@@ -257,11 +299,11 @@ pub fn Model.apply(mut m: Model, event: Message) {
         "stdio" => {
             let value = text(event.obj, "line")
             let source = if value.starts_with("[testudo]") { "testudo" } else { text(event.obj, "stream") }
-            push_limited(mut m.lines, Line { at, source, value }, 10000)
+            push_limited(mut m.lines, Line { seq, at, source, value }, 10000)
         }
         "adapterLog" => {
             let value = "[${text(event.obj, "level")}] ${text(event.obj, "message")}"
-            push_limited(mut m.lines, Line { at, source: "adapter", value }, 10000)
+            push_limited(mut m.lines, Line { seq, at, source: "adapter", value }, 10000)
         }
         _ => ()
     }
@@ -343,24 +385,23 @@ priv fn grid_tiles(m: Model, at: f64, hide_completed: bool) -> Vec<Tile> {
         let title = if m.test_no(page.test_id) is .Some(i) { m.tests[i].title.clone() } else { page.id.clone() }
         tiles.push(Tile { title, status, page: page.id.clone() })
     }
-    // Browser-mode Vitest uses a shared page. Node-mode tests use one
-    // terminal per file, including tests that have yet to begin.
+    // A Vitest workspace can run Node and browser projects together. Only
+    // browser tests can be represented by a shared, unassociated page.
     let vitest = m.runner == "vitest"
     let groups: Map<str, Vec<u64>> = Map.new()
-    if !(vitest && paged.contains("")) {
-        for i in 0..m.tests.len() {
-            if paged.contains(m.tests[i].id) { continue }
-            if vitest && !m.tests[i].file.is_empty() {
-                let indices = groups.remove(m.tests[i].file) ?? []
-                indices.push(i)
-                groups.insert(m.tests[i].file.clone(), move indices)
-                continue
-            }
-            let status = m.tests[i].status.clone()
-            if status == "pending" || (status == "running" && at < m.tests[i].start + 1000.0) { continue }
-            if hide_completed && order_group(status) == 3 { continue }
-            tiles.push(Tile { title: m.tests[i].title.clone(), status, tests: [i] })
+    let shared = vitest && paged.contains("")
+    for i in 0..m.tests.len() {
+        if paged.contains(m.tests[i].id) || (shared && m.tests[i].browser_mode) { continue }
+        if vitest && !m.tests[i].file.is_empty() {
+            let indices = groups.remove(m.tests[i].file) ?? []
+            indices.push(i)
+            groups.insert(m.tests[i].file.clone(), move indices)
+            continue
         }
+        let status = m.tests[i].status.clone()
+        if status == "pending" || (status == "running" && at < m.tests[i].start + 1000.0) { continue }
+        if hide_completed && order_group(status) == 3 { continue }
+        tiles.push(Tile { title: m.tests[i].title.clone(), status, tests: [i] })
     }
     for file in groups.keys_view() {
         let .Some(indices) = groups.lookup(file) else { continue }

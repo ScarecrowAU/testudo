@@ -21,11 +21,30 @@ test "bleeding edge pins the fetched commit and detects an unchanged checkout" {
     assert next.url.ends_with("/compare/aabbcc...$sha")
 }
 
-priv fn test_bundle() -> Vec<u8> fails { tar.Error } {
+test "a busy source checkout is rejected before cloning, fetching or building" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        mkdir(tmp.join("testudo")?)?
+        let patch = std.sys.EnvPatch.new().set("XDG_CACHE_HOME", tmp.path())?.set("PATH", tmp.path())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let blocked = std.sys.Fs.with_lock(tmp.join("testudo/build.lock")?, .Exclusive, || -> bool {
+                let .Err(e) = try build_source("38c0b9fa24d3ec04d5bc44092a7558d0c841596f") else { return false }
+                e.message.contains("in progress")
+            })?
+            assert blocked && !exists(tmp.join("testudo/src")?)
+        }
+    }
+}
+
+priv fn test_bundle(omit: str = "") -> Vec<u8> fails { tar.Error } {
     let archive: Vec<u8> = []
     let w = tar.Writer.new()
-    for name in ["testudo", "testudo-cli", "adapters/preload.mjs", "adapters/transport.mjs", "adapters/package.json",
+    for name in ["testudo", "testudo-cli", "adapters/preload.mjs", "adapters/transport.mjs",
+        "adapters/playwright-reporter.mjs", "adapters/playwright-tags.mjs", "adapters/vitest-reporter.mjs",
+        "adapters/storybook.mjs", "adapters/storybook-setup.mjs", "adapters/package.json",
         "README.md", "adapters/nested/file.mjs", "adapters/ignored.txt"] {
+        if name == omit { continue }
         w.write_entry(tar.Header.file("testudo-v1/$name", name.len()), name, mut archive)?
     }
     w.finish(mut archive)?
@@ -35,7 +54,13 @@ priv fn test_bundle() -> Vec<u8> fails { tar.Error } {
 test "release archives allow only the two programs and top-level runtime assets under the requested version" {
     let bytes = test_bundle()?
     let b = unpack(bytes, "testudo-v1")?
-    assert b.files.len() == 5 && b.files.contains("adapters/transport.mjs")
+    assert b.files.len() == 10 && b.files.contains("adapters/transport.mjs")
+    for name in b.files.keys_view() {
+        let .Err(e) = try unpack(test_bundle(name)?, "testudo-v1") else { assert false; return }
+        assert e.message.contains("missing $name")
+    }
+    b.files.insert("adapters/storybook.mjs", [])
+    assert (try b.validate()).is_err()
     assert !install_member("../testudo") && !install_member("adapters/../other.mjs")
     assert !install_member("adapters/dir/a.mjs") && !install_member("adapters/other.html")
     assert (try unpack(bytes, "testudo-v2")).is_err()

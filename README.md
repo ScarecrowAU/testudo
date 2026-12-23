@@ -118,7 +118,9 @@ Suites run one at a time. **Run all** queues them, and so does ▶ while a run i
 
 In the live view, the sidebar lists each run with its counts and the tests running right now; click a run to show its results in the grid. Tests that open no browser page get a tile with their output and error instead. API tests and setup projects get a tile per test, and plain Vitest gets a tile per test file. Click such a tile to read its whole log. **Hide completed** leaves completed tests out of the grid, except failures. Untick it to bring them back.
 
-Click a test in the sidebar to open its page or log and see its last 20 results, oldest first. A finished run's **Re-run** button runs its suite again with the original arguments. The focus view's **Re-run test** button keeps the runner options and replaces file, project and name filters with the selected test’s location and project. When the new run's page opens, it replaces the current one and keeps any comparison.
+Click a test in the sidebar to open its page or log and see its last 20 results, oldest first. For long logs, **Read full log** loads the recorded output, including earlier attempts, in pages of 200 lines. If recording is disabled, only the latest 2,000 lines of the current attempt are available.
+
+A finished run’s **Re-run** button runs its suite again with the original arguments. Use **Re-run test** on a browser page or in a test log to run just that test. Testudo keeps the runner options, replaces file, project and name filters with the selected location and project, and runs repeated Playwright tests once. From a browser page, Testudo follows the new page and keeps any comparison. Each retry’s recording shows the steps and result of that attempt.
 
 In the focus view, the mouse wheel scrubs, Shift+wheel or the ← and → keys step one frame, Space plays or pauses, and Esc returns to the grid. When you stop a run with its Stop button, by closing the window or with Ctrl+C, the runner gets time to shut down cleanly before Testudo kills anything.
 

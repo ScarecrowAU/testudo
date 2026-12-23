@@ -6,6 +6,34 @@ priv fn later(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
 priv fn earlier(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 priv fn bounded(x: f64, lo: f64, hi: f64) -> f64 { later(lo, earlier(x, hi)) }
 
+// Only one expanded transcript is resident. The live model keeps a bounded
+// preview, while the event log also has older lines and earlier attempts.
+priv const LOG_PAGE: u64 = 200
+
+pub struct Transcript {
+    id: str = ""
+    page: u64 = 0
+    lines: Vec<Line> = []
+}
+
+pub fn Transcript.load(s: Store, run: str, t: Case) -> Transcript needs { SQLite } fails { Error } {
+    if t.lines.len() == t.output_count { return Transcript { id: t.id.clone(), lines: t.lines.clone() } }
+    let log = Transcript { id: t.id.clone() }
+    let rows = s.db.rows("""
+        SELECT seq,at,json FROM events WHERE run_id=?1 AND json_extract(json,'$.type')='testOutput'
+          AND json_extract(json,'$.testId')=?2 ORDER BY seq
+        """, [run.clone(), t.id.clone()])?
+    for row in rows {
+        let obj = json(row[2])?
+        let source = text(obj, "stream")
+        for value in text(obj, "text").lines() {
+            log.lines.push(Line { seq: row_count(row, 0), at: row_time(row, 1), source: source.clone(), value: strip_ansi(value) })
+        }
+    }
+    if log.lines.len() < t.output_count { fail Error { message: "The complete log is no longer available in this recording." } }
+    log
+}
+
 @derive(Copy)
 pub struct Player {
     start: f64 = 0.0
@@ -153,14 +181,20 @@ pub fn Comparison.show(mut c: Comparison, store: Store, offset: u64, count: u64)
     for i in first..first + n {
         let info = c.available[i].clone()
         let steps: Vec<Step> = []
+        // The most recent recorded page may belong to a failed attempt
+        // (a later attempt can finish without opening a browser).
+        let previous = Model {}
         let rows = store.db.rows("""
-            SELECT at,json_extract(json,'$.type'),json_extract(json,'$.title')
+            SELECT at,json
             FROM events WHERE run_id=?1 AND json_extract(json,'$.testId')=?2
-              AND json_extract(json,'$.type') IN ('stepBegin','testBegin') ORDER BY seq
+              AND json_extract(json,'$.type') IN ('stepBegin','testBegin','testEnd','pageOpened') ORDER BY seq
             """, [info.run.clone(), info.test_id.clone()])?
-        for row in rows {
-            if row[1] == "testBegin" { steps.clear() }
-            else { steps.push(Step { id: "", at: row_time(row, 0), title: row[2].clone() }) }
+        for row in rows { previous.apply(Message.event(info.run, row_time(row, 0), row[1])?) }
+        if previous.test_no(info.test_id) is .Some(j) && previous.page_no(info.page) is .Some(k) {
+            let t = previous.tests[j]
+            let p = previous.pages[k]
+            steps = t.steps_for(p).to_owned()
+            if p.attempt < t.earlier.len() { info.status = t.status_for(p) }
         }
         lanes.push(Lane { info, steps })
     }
@@ -191,6 +225,7 @@ priv fn rerun_args(kind: str, dir: str, t: Case) -> Vec<str> {
     // ignore location filters after `--`, so use a single positional operand.
     if kind == "playwright" {
         let prefix = if file.starts_with("/") { "^" } else { "(^|/)" }
+        args.push("--repeat-each=1")
         args.push("$prefix${regex_literal(file)}$:${t.line}")
     } else {
         let prefix = if file.starts_with("-") { "./" } else { "" }

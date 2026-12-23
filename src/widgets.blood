@@ -187,6 +187,8 @@ priv fn status_badge(mut v: ui.View<Action>, status: str) {
     badge(mut v, "status", status_label(status), status_color(status))
 }
 
+priv fn test_count(n: u64) -> str { if n == 1 { "1 test" } else { "$n tests" } }
+
 priv fn duration(ms: f64) -> str {
     if ms < 1000.0 { return "${decimal(ms, 0)}ms" }
     "${decimal(ms / 1000.0, 2)}s"

@@ -140,8 +140,9 @@ counted pixel per thousand.
 
 ### Classify each changed pixel once
 
-1. Compare decoded sRGB RGBA8 samples exactly. If the images are identical,
-   pass immediately. Every differing coordinate contributes to the raw count.
+1. Compare decoded sRGB RGBA8 samples exactly. For 16-bit PNGs, resolve
+   transparency at full precision and round each sample to the nearest 8-bit
+   value. Every differing coordinate contributes to the raw count.
 2. When enabled, check for likely anti-aliasing using the
    [Pixelmatch intensity-slope detector](https://github.com/mapbox/pixelmatch/blob/main/index.js).
    Inspect the eight neighbours in both directions, looking for an intermediate

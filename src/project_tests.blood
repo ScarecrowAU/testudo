@@ -29,6 +29,16 @@ test "JSON5 defaults and local overrides apply in order" {
     }
 }
 
+test "empty env_file fails only for matching suites; omitted and null paths are optional" {
+    provide { SQLite, std.sys.MemFs } {
+        let p = Project.parse("/repo", "{rules:[{}, {env_file:null}, {runner:'vitest',path:'app',env_file:''}]}")?
+        assert p.resolve("playwright", "/repo/app")?.vars.is_empty()
+        assert p.resolve("vitest", "/repo/api")?.vars.is_empty()
+        let .Err(e) = try p.resolve("vitest", "/repo/app") else { assert false; return }
+        assert e.message.contains("env_file")
+    }
+}
+
 test "path rules match brace alternatives, classes and whole directories relative to the scan root" {
     provide { SQLite, std.sys.MemFs } {
         let p = Project.parse("/repo", """

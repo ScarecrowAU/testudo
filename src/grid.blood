@@ -117,7 +117,10 @@ priv fn grid_cell(mut v: ui.View<Action>, d: Desktop, m: Model, tile: Tile, i: u
                 if !d.replay && page.closed == 0.0 { badge(mut v, "live", "● LIVE", RED) }
             }
         }
-        if m.test_no(page.test_id) is .Some(t) && !m.tests[t].note.is_empty() { path = m.tests[t].note.clone() }
+        if m.test_no(page.test_id) is .Some(t) {
+            let note = m.tests[t].note_for(page)
+            if !note.is_empty() { path = note }
+        }
     } else {
         let top = row(mut v, "kind", 8.0)
         status_badge(mut v, tile.status)
@@ -128,7 +131,7 @@ priv fn grid_cell(mut v: ui.View<Action>, d: Desktop, m: Model, tile: Tile, i: u
         }
         let ms = 0.0
         for j in tile.tests { ms += m.tests[j].duration }
-        path = if !tile.file.is_empty() { "${tile.tests.len()} tests  ·  ${duration(ms)}" }
+        path = if !tile.file.is_empty() { "${test_count(tile.tests.len())}  ·  ${duration(ms)}" }
             else if !tile.tests.is_empty() && !m.tests[tile.tests[0]].note.is_empty() { m.tests[tile.tests[0]].note.clone() }
             else { duration(ms) }
     }
@@ -174,6 +177,38 @@ priv fn terminal(mut v: ui.View<Action>, m: Model, tile: Tile, width: f32, limit
     for i in 0..lines.len() { flex(mut v, "$i", lines[i].value, width, lines[i].color, 11.0, ui.FACE_MONO) }
 }
 
+priv fn log_lines(mut v: ui.View<Action>, lines: Vec<Line>, first: u64, end: u64) {
+    for i in first..end {
+        mono(mut v, lines[i].value, if lines[i].source == "stderr" { GOLD } else { BODY }, 12.0)
+    }
+}
+
+priv fn log_output(mut v: ui.View<Action>, d: Desktop, t: Case) {
+    let log = d.pane.transcript
+    if !log.id.is_empty() && log.id == t.id {
+        let first = std.num.min(log.page * LOG_PAGE, log.lines.len())
+        let end = std.num.min(first + LOG_PAGE, log.lines.len())
+        let controls = row(mut v, "pages")
+        if first > 0 { small(mut v, "earlier", "‹", .Transcript { id: t.id.clone(), page: log.page - 1 }, .Normal) }
+        mono(mut v, "${first + 1}–$end of ${log.lines.len()}")
+        if end < log.lines.len() { small(mut v, "later", "›", .Transcript { id: t.id.clone(), page: log.page + 1 }, .Normal) }
+        small(mut v, "latest", "Back to latest", .Transcript { id: "", page: 0 })
+        v.end(move controls)
+        log_lines(mut v, log.lines, first, end)
+        return
+    }
+    let available = d.storage_error.is_empty()
+    let n = if available { std.num.min(t.lines.len(), LOG_PAGE) } else { t.lines.len() }
+    if t.output_count > n {
+        let controls = row(mut v, "preview")
+        mono(mut v, "Latest $n of ${t.output_count} lines")
+        if available { small(mut v, "full", "Read full log", .Transcript { id: t.id.clone(), page: 0 }, .Normal) }
+        else { label(mut v, "Recording disabled", GOLD, 11.0) }
+        v.end(move controls)
+    }
+    log_lines(mut v, t.lines, t.lines.len() - n, t.lines.len())
+}
+
 priv fn log_view(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32) {
     let group = v.open_col("logs", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(16.0) })
     let head = row(mut v, "header", 12.0)
@@ -189,17 +224,19 @@ priv fn log_view(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32) {
         let card = panel(mut v, t.id)
         let header = row(mut v, "heading", 10.0)
         status_badge(mut v, t.status)
-        flex(mut v, "name", t.title, w - 290.0, INK, 13.5, ui.FACE_MEDIUM)
+        let rerun = t.line > 0 && !t.file.is_empty() && (m.runner == "playwright" || m.runner == "vitest")
+        flex(mut v, "name", t.title, w - (if rerun { 395.0 } else { 290.0 }), INK, 13.5, ui.FACE_MEDIUM)
         if t.end > 0.0 { mono(mut v, duration(t.duration)) }
         if d.storage_error.is_empty() && !t.visuals.is_empty() { small(mut v, "review", "Visual", .Visual { run: m.id.clone(), id: t.id.clone() }, .Active) }
+        if rerun { small(mut v, "retry", "Re-run test", .RerunTest(t.id.clone()), .Normal) }
         v.end(move header)
         if !t.file.is_empty() { mono(mut v, "${t.file}:${t.line}") }
         if !t.note.is_empty() { label(mut v, t.note, GOLD) }
-        for line in t.lines { mono(mut v, line.value, if line.source == "stderr" { GOLD } else { BODY }, 12.0) }
+        log_output(mut v, d, t)
         if !t.error.is_empty() {
             mono(mut v, t.error, RED, 12.0)
             small(mut v, "copy", "Copy error", .Copy(t.error.clone()), .Normal)
-        } else if t.lines.is_empty() && t.note.is_empty() { label(mut v, "No console output", DIM, 12.0) }
+        } else if t.output_count == 0 && t.note.is_empty() { label(mut v, "No console output", DIM, 12.0) }
         v.end(move card)
     }
     v.end(move list)

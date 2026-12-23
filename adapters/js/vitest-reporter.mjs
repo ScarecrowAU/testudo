@@ -39,6 +39,7 @@ export default class TestudoVitestReporter {
         file: testCase.module.moduleId,
         line: testCase.location?.line,
         project: testCase.project?.name || undefined,
+        browserMode: testCase.project?.config?.browser?.enabled,
       });
     }
   }
@@ -54,6 +55,7 @@ export default class TestudoVitestReporter {
       file: testCase.module.moduleId,
       line: testCase.location?.line,
       project: testCase.project?.name || undefined,
+      browserMode: testCase.project?.config?.browser?.enabled,
     });
   }
 

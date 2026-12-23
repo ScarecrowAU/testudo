@@ -50,6 +50,38 @@ priv fn takes_value(kind: str, name: str) -> bool {
     }
 }
 
+// Optional operands stop at the next flag. In particular, dropping "none"
+// from an update option would turn snapshot writes on during a rerun.
+priv fn optional_operand(kind: str, name: str, next: str) -> bool {
+    if !name.starts_with("-") || next.starts_with("-") { return false }
+    if kind == "playwright" {
+        return match name {
+            "--update-snapshots" | "-u" | "--debug" | "--only-changed" | "--shuffle" => true
+            _ => false
+        }
+    }
+    if kind != "vitest" || name.starts_with("--no-") { return false }
+    if next == "true" || next == "false" { return true }
+    // Vitest accepts both camelCase and dashed names. Its CLI also has
+    // nested options that do not have a structured field in the editor.
+    let key = std.text.ascii_lower_str(name.replace("-", ""))
+    match key {
+        "update" | "u" | "api" | "api.port" | "api.host" | "silent" | "changed" | "inspect" | "inspectbrk" |
+        "mergereports" | "listtags" | "tagsfilter" | "outputfile" | "configloader" | "teardowntimeout" |
+        "slowtestthreshold" | "maxconcurrency" | "attachmentsdir" | "execargv" | "vmmemorylimit" |
+        "browser" | "browser.name" | "browser.api" | "browser.api.host" | "browser.api.port" | "browser.trace" |
+        "browser.connecttimeout" | "browser.detailspanelposition" | "browser.locators" |
+        "sequence" | "sequence.hooks" | "sequence.setupfiles" | "retry.count" | "retry.delay" | "retry.condition" |
+        "coverage.provider" | "coverage.include" | "coverage.exclude" | "coverage.reportsdirectory" |
+        "coverage.reporter" | "coverage.ignoreclassmethods" | "coverage.processingconcurrency" |
+        "coverage.customprovidermodule" | "coverage.changed" | "coverage.htmldir" | "diff" |
+        "expect.poll.interval" | "expect.poll.timeout" | "typecheck.checker" | "typecheck.tsconfig" |
+        "typecheck.spawntimeout" => true
+        _ => key.starts_with("coverage.thresholds.") || key.starts_with("coverage.watermarks.") ||
+            key.starts_with("diff.") || key.starts_with("outputfile.")
+    }
+}
+
 priv fn split_at_dash(args: Vec<str>) -> u64 {
     for i in 0..args.len() { if args[i] == "--" { return i } }
     args.len()
@@ -80,6 +112,9 @@ priv fn options(kind: str, args: Vec<str>) -> Vec<Argument> {
             } else {
                 a.incomplete = true
             }
+        } else if a.end < stop && optional_operand(kind, a.name, args[a.end]) {
+            a.value = args[a.end].clone()
+            a.end += 1
         }
         i = a.end
         result.push(move a)
@@ -121,7 +156,7 @@ priv fn without_selectors(kind: str, args: Vec<str>) -> Vec<str> fails { Error }
         match opt.name {
             "--grep" | "-G" | "--grep-invert" | "-t" | "--testNamePattern" | "--test-name-pattern" => continue
             "--project" | "--shard" | "--last-failed" | "--test-list" | "--test-list-invert" |
-            "--only-changed" | "--changed" | "--related" | "--repeat-each" => continue
+            "--only-changed" | "--changed" | "--related" | "--repeat-each" | "--tagsFilter" | "--tags-filter" => continue
             _ => extend_args(mut result, args, opt.start, opt.end)
         }
     }

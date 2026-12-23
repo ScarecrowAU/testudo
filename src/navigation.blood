@@ -237,7 +237,7 @@ pub fn Focus.advance(mut f: Focus, m: Model, now: f64, dt: f64) {
     if f.player.at > end { f.player.at = end }
     let _ = f.player.advance(dt)
     if m.test_no(p.test_id) is .Some(j) {
-        f.compare.sync(m.tests[j].steps, p.opened, f.player.at)
+        f.compare.sync(m.tests[j].steps_for(p), p.opened, f.player.at)
     }
 }
 
@@ -261,6 +261,7 @@ pub struct Pane {
     collapsed: Set<str> = Set.new()
     log_file: str = ""
     log_test: str = ""
+    transcript: Transcript = Transcript {}
     grid_page: u64 = 0
     selected_page: str = ""
     follow_run: str = ""
@@ -270,6 +271,7 @@ pub fn Pane.clear(mut p: Pane) {
     p.focus = Focus {}
     p.log_file = ""
     p.log_test = ""
+    p.transcript = Transcript {}
     p.follow_run = ""
 }
 

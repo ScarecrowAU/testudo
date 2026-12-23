@@ -85,7 +85,7 @@ priv fn action_label(action: Action) -> str {
         .Worktree(_) => "select_worktree"
         .Configure(_) | .Tags => "configure_suite"
         .Start | .Queue(_) | .All | .Now(_) => "enqueue"
-        .Rerun(_) | .RerunTest => "rerun"
+        .Rerun(_) | .RerunTest(_) => "rerun"
         .Stop(_) => "stop"
         .Tile(_) | .OpenTest { .. } => "focus"
         .Replay(_) => "open_replay"

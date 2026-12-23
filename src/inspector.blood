@@ -74,8 +74,7 @@ priv fn trace_lines(mut data: Traces, lines: Vec<Line>, t: Table, query: str) {
             }
         }
     }
-    for i in 0..lines.len() {
-        let line = lines[i]
+    for line in lines {
         let key = match line.source {
             "error" => "Errors"
             "warning" | "warn" => "Warnings"
@@ -94,7 +93,7 @@ priv fn trace_lines(mut data: Traces, lines: Vec<Line>, t: Table, query: str) {
                 repeats.insert(line.value.clone(), 0)
             }
         }
-        data.rows.push(Trace { index: i, at: line.at, source: line.source.clone(), message: line.value.clone(), repeats: count })
+        data.rows.push(Trace { index: line.seq, at: line.at, source: line.source.clone(), message: line.value.clone(), repeats: count })
     }
 }
 
@@ -108,8 +107,7 @@ priv fn traces(m: Model, page: Option<u64>, t: Table) -> Traces {
         if t.tab == "Console" {
             trace_lines(mut data, p.console, t, query)
         } else if t.tab == "Network" {
-            for i in 0..p.network.len() {
-                let r = p.network[i]
+            for r in p.network {
                 let key = resource(r.kind)
                 let bad = !r.error.is_empty() || r.status >= 400
                 count_filter(mut data, "All")
@@ -118,21 +116,19 @@ priv fn traces(m: Model, page: Option<u64>, t: Table) -> Traces {
                 if t.filter != "All" && t.filter != key && !(t.filter == "Errors" && bad) { continue }
                 if !search_match(query, r.url) && !search_match(query, r.method) && !search_match(query, "${r.status}") { continue }
                 data.rows.push(Trace {
-                    index: i, at: r.start, end: r.end, source: r.method.clone(), message: r.url.clone(), code: r.status
+                    index: r.seq, at: r.start, end: r.end, source: r.method.clone(), message: r.url.clone(), code: r.status
                     error: r.error.clone(), info: r.kind.clone()
                 })
             }
         } else if m.test_no(p.test_id) is .Some(j) {
-            let steps = m.tests[j].steps
-            for i in 0..steps.len() {
-                let step = steps[i]
+            for step in m.tests[j].steps_for(p).view_of() {
                 if !search_match(query, step.title) { continue }
                 let kind = match step.kind {
                     "pw:api" => "action"
                     "test.step" => "step"
                     _ => step.kind.clone()
                 }
-                data.rows.push(Trace { index: i, at: step.at, end: step.end, source: kind, message: step.title.clone(), error: step.error.clone() })
+                data.rows.push(Trace { index: step.seq, at: step.at, end: step.end, source: kind, message: step.title.clone(), error: step.error.clone() })
             }
         }
     }
@@ -255,7 +251,7 @@ priv fn inspect_tabs(mut v: ui.View<Action>, d: Desktop, t: Table, m: Model, pag
             let p = m.pages[i]
             if tab == "Network" { count = " ${p.network.len()}" }
             if tab == "Console" { count = " ${p.console.len()}" }
-            if tab == "Steps" && m.test_no(p.test_id) is .Some(j) { count = " ${m.tests[j].steps.len()}" }
+            if tab == "Steps" && m.test_no(p.test_id) is .Some(j) { count = " ${m.tests[j].steps_for(p).len()}" }
         }
         small(mut v, tab, "$tab$count", .Table(.Tab(tab.clone())), if t.tab == tab { .Active } else { .Quiet })
     }

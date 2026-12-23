@@ -148,6 +148,34 @@ test "delete by age skips running jobs and missing frame folders; stale owners r
     }
 }
 
+priv layer RefuseCleanup(dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path == dir { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
+test "failed filesystem cleanup keeps the run and dependent rows available for retry" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention {} }
+        r.save(s, sample_recording("old", 10.0, "failed")?)?
+        let dir = run_folder(s.data, "old")
+        provide { RefuseCleanup(dir) } {
+            assert (try s.prune(Retention { runs: 0 })).is_err()
+        }
+        assert s.finished()? == ["old"] && s.run("old")?.failed == 1
+        assert s.pages("old")?.len() == 1 && s.events("old")?.len() == 8
+        assert exists(frame_path(s.data, "old", "p"))
+        assert s.prune(Retention { runs: 0 })?.runs == 1
+        assert s.finished()?.is_empty() && s.events("old")?.is_empty() && !exists(dir)
+    }
+}
+
 test "late results update counts, failed-only retention uses test outcome" {
     provide { std.sys.Host, SQLite } {
         let tmp = std.r#test.TempDir.new()?
