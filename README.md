@@ -4,7 +4,7 @@
 
 <p align="center"><em>Watch your tests, not your terminal.</em></p>
 
-Testudo is a native GUI test runner. It runs your test suites, shows live views of the headless browsers they drive, and reports their results. Every run is recorded so you can scrub through it, compare it with earlier runs and spot flaky tests. Nothing is installed into or written to your project.
+Testudo is a native GUI test runner. It runs your test suites, shows live views of the headless browsers they drive, and reports their results. Every run is recorded so you can scrub through it, compare it with earlier runs and spot flaky tests. It uses your project's existing runners and requires no changes to your tests.
 
 ![Testudo running a Playwright suite: three tests running in live browser pages, finished pages beside them, the running tests in the sidebar, a Vitest suite queued behind it and runner output below](docs/screenshots/live.png)
 
@@ -27,6 +27,8 @@ Point Testudo at any directory, including a monorepo root, and it finds `playwri
 
 In a git repository with linked worktrees, the directory box shows the main worktree and a selector beside it picks which worktree to scan and run; opening Testudo inside a linked worktree preselects it. Scans skip any folder below the root that has its own `.git`, such as linked worktrees in `.claude/worktrees/*`, nested clones and submodules. One worktree never lists another's suites.
 
+If Testudo warns about missing Chromium, open the Playwright suite and click **Copy command**. Run it in a terminal, then click **Scan**. The command uses the suite's own Playwright version, which can require a different Chromium revision from the one `pnpx` installs. `testudo-cli suites <dir>` prints the same command.
+
 Runs on Linux and macOS.
 
 ## Screenshots
@@ -38,6 +40,10 @@ Runs on Linux and macOS.
 **Compare with up to 5 earlier runs** of the same test, played side by side and aligned by step:
 
 ![Comparison: this run and three earlier runs of the same test in a grid, aligned by step](docs/screenshots/compare.png)
+
+**[Compare Storybook renders](#storybook-visual-comparisons)** against a design PNG or a previous run. Here the highlighted checkout label changed within the configured tolerance:
+
+![Storybook comparison: the reference says Checkout and the current story says Continue to checkout, with changed pixels highlighted](docs/screenshots/storybook.png)
 
 **Unit tests without a browser** get a tile per test file, with each test's result and what it printed; click one to read its whole log:
 
@@ -106,6 +112,33 @@ A finished run's ↻ button runs its suite again. The focus view's ↻ button re
 
 In the focus view, the mouse wheel scrubs, Shift+wheel or the ← and → keys step one frame, Space plays or pauses, and Esc returns to the grid. When you stop a run with its Stop button, by closing the window or with Ctrl+C, the runner gets time to shut down cleanly before Testudo kills anything.
 
+### Storybook visual comparisons
+
+With Storybook 10.6, addon-vitest, Vitest 4.1 and the Playwright Chromium
+provider, opt in from a story:
+
+```ts
+export const Primary = {
+  parameters: {
+    testudo: {
+      reference: 'designs/primary.png',
+      compareToPrevious: true,
+      comparison: { design: { ignoreAntialiasing: true, maxDiffPercent: 0.1 } },
+    },
+  },
+};
+```
+
+Use either source or both. The reference is a local 1× sRGB PNG relative to the
+project config root (otherwise the suite directory). The first recorded pass
+seeds history. Future runs check the latest compatible passing story, even
+with `--no-record`. Exact matching is the default. A failed check fails the test.
+
+Click **Visual** on a test row in Live or History to open a local browser
+review, or run `testudo-cli visuals <run-id>` to print the review file paths.
+Keep the files with their recordings. [Configuration, tolerances and viewer controls](docs/storybook-comparisons.md)
+include project-level mappings for suites where you cannot edit the stories.
+
 ## Configuration
 
 Settings, the ⚙ button at the top right, hold the recording resolution and frame rate, where recordings are kept, deleting old recordings, and updates. Testudo saves them to `~/.config/testudo/settings.json`, and `testudo-cli` uses them too.
@@ -116,7 +149,7 @@ Settings, the ⚙ button at the top right, hold the recording resolution and fra
 | `TESTUDO_CONFIG_DIR` | `~/.config/testudo` | Where settings live. |
 | `TESTUDO_KEEP_RUNS` | 200 | Delete whole runs beyond the newest N. |
 | `TESTUDO_MAX_FRAMES_MB` | 5120 | Cap on recorded frames. The oldest runs lose their frames first and keep their results. |
-| `TESTUDO_KEEP_FRAMES` | `all` | `failed` keeps frames only for failing tests. |
+| `TESTUDO_KEEP_FRAMES` | `all` | `failed` drops passing recordings and review pairs. Stories with `compareToPrevious` keep their final passing PNG as a baseline until frame or run pruning. |
 
 ### Project config
 

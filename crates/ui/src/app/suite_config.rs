@@ -279,6 +279,29 @@ impl TestudoApp {
         for issue in suite.problems.iter().chain(&suite.warnings) {
             form = form.child(div().text_sm().text_color(cx.theme().yellow).child(issue.clone()));
         }
+        if let Some(command) = suite.browser_install.clone() {
+            form = form
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().text_sm().child(command.clone()))
+                        .child(
+                            button("copy-browser-install")
+                                .small()
+                                .icon(IconName::Copy)
+                                .label("Copy command")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(command.clone()))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Run this in a terminal, then click Scan to check again."),
+                );
+        }
         if suite.runnable() {
             let words = complete_args(&draft.args.read(cx).value(), suite.kind).ok();
             let stop = stop_option(suite.kind);

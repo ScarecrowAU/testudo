@@ -15,7 +15,9 @@
 
 pub mod export;
 pub mod frames;
+mod pixels;
 pub mod recorder;
+pub mod visual;
 
 use std::path::{Path, PathBuf};
 
@@ -28,7 +30,7 @@ pub use recorder::Recorder;
 #[cfg(test)]
 mod tests;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
@@ -65,6 +67,15 @@ CREATE TABLE IF NOT EXISTS tests (
     PRIMARY KEY (run_id, test_id)
 );
 CREATE INDEX IF NOT EXISTS tests_identity ON tests(file, title);
+
+CREATE TABLE IF NOT EXISTS visuals (
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    test_id TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    artifact TEXT NOT NULL,
+    PRIMARY KEY(run_id, artifact)
+);
+CREATE INDEX IF NOT EXISTS visuals_identity ON visuals(identity);
 
 CREATE TABLE IF NOT EXISTS pages (
     run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,

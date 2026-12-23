@@ -1019,6 +1019,42 @@ mod tests {
     }
 
     #[test]
+    fn visual_results_are_attached_to_their_test_in_attempt_order() {
+        let mut m = Model::new();
+        for id in ["first", "second"] {
+            m.apply(
+                "run",
+                1.,
+                Event::TestBegin {
+                    test_id: id.into(),
+                    title: "Primary".into(),
+                    title_path: vec![],
+                    file: None,
+                    line: None,
+                    project: None,
+                    worker_index: None,
+                },
+            );
+        }
+        for (id, artifact) in [("second", "a"), ("first", "b"), ("second", "c")] {
+            m.apply(
+                "run",
+                2.,
+                Event::VisualComparison {
+                    test_id: id.into(),
+                    identity: "key".into(),
+                    artifact: artifact.into(),
+                    summary: artifact.into(),
+                },
+            );
+        }
+        let tests = &m.runs[0].tests;
+        assert_eq!(tests[0].visuals[0].0, "b");
+        assert_eq!(tests[1].visuals[0].0, "a");
+        assert_eq!(tests[1].visuals[1].0, "c");
+    }
+
+    #[test]
     fn panes_order_by_state_then_name() {
         let mut m = Model::new();
         let begin = |id: &str, title: &str| Event::TestBegin {

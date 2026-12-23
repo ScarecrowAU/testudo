@@ -87,6 +87,7 @@ pub struct Startup {
     pub orchestrator: Option<Orchestrator>,
     pub rt: Option<tokio::runtime::Handle>,
     pub store: Option<Rc<Store>>,
+    pub recording: bool,
     pub ui_rx: Option<UnboundedReceiver<UiMsg>>,
     pub settings: Settings,
 }
@@ -109,6 +110,7 @@ pub struct TestudoApp {
     /// User settings (settings menu), saved on change.
     settings: Settings,
     store: Option<Rc<Store>>,
+    recording: bool,
     updates: update::Updates,
     mode: Mode,
 
@@ -250,6 +252,7 @@ impl TestudoApp {
             orchestrator: s.orchestrator.take().expect("orchestrator"),
             settings: s.settings.clone(),
             store: s.store.take(),
+            recording: s.recording,
             updates: update::Updates::new(),
             mode: Mode::Live,
             live: PagesView::new(),
@@ -719,7 +722,11 @@ impl TestudoApp {
 
     /// Start `suite` now with `args` and show it. Returns the run's id.
     fn launch(&mut self, suite: &Suite, args: Vec<String>, cx: &mut Context<Self>) -> Option<RunId> {
-        let started = RunSpec::for_suite(suite, args).and_then(|spec| self.orchestrator.start(spec));
+        let started = RunSpec::for_suite(suite, args).and_then(|mut spec| {
+            spec.visual_data = self.store.as_ref().map(|s| s.dir().to_owned());
+            spec.record_visuals = self.recording && spec.visual_data.is_some();
+            self.orchestrator.start(spec)
+        });
         cx.notify();
         match started {
             Ok(handle) => {
@@ -2173,6 +2180,36 @@ impl TestudoApp {
                 let title_path = t.title_path.clone();
                 let failing = t.error.is_some();
                 let test_id = t.id.clone();
+                let visual = store.as_ref().filter(|_| !t.visuals.is_empty()).map(|store| {
+                    let dir = store.dir().to_owned();
+                    let run_id = run.id.clone();
+                    let attempts = t.visuals.clone();
+                    let summary = t.visuals.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+                    button(("visual", ri * 100_000 + ti))
+                        .xsmall()
+                        .label("Visual")
+                        .tooltip(format!("Open visual comparison\n{summary}"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            let (dir, id, artifacts) = (dir.clone(), run_id.clone(), attempts.clone());
+                            let task = cx.background_executor().spawn(async move {
+                                let path = testudo_store::visual::report(&dir, &id, &artifacts)?;
+                                let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                                let status = std::process::Command::new(opener).arg(&path).status()?;
+                                anyhow::ensure!(status.success(), "Could not open {}", path.display());
+                                Ok::<_, anyhow::Error>(())
+                            });
+                            cx.spawn(async move |this, cx| {
+                                if let Err(e) = task.await {
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.error = Some(format!("{e:#}"));
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .detach();
+                        }))
+                });
                 line()
                     .id(("test", ri * 100_000 + ti))
                     .gap_2()
@@ -2191,6 +2228,7 @@ impl TestudoApp {
                             .child(icon),
                     )
                     .child(div().flex_1().min_w_0().truncate().text_sm().child(t.title.clone()))
+                    .children(visual)
                     .child(
                         div()
                             .w(px(40.))

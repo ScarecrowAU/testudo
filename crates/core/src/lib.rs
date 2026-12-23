@@ -10,6 +10,7 @@ pub mod project_config;
 pub mod runner;
 pub mod settings;
 pub mod shell_env;
+pub mod storybook;
 pub mod worktree;
 
 pub use hub::{Hub, HubMessage, RunId, now_ms};

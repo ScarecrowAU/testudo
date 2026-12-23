@@ -6810,6 +6810,8 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "shlex",
+ "tempfile",
  "testudo-protocol",
  "tokio",
  "tracing",
@@ -6836,9 +6838,11 @@ name = "testudo-store"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "image",
  "libc",
  "rusqlite",
+ "serde",
  "serde_json",
  "testudo-core",
  "testudo-protocol",

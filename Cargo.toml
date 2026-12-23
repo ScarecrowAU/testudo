@@ -38,7 +38,8 @@ opentelemetry_sdk = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "logs", "http-proto", "reqwest-blocking-client"] }
 opentelemetry-appender-tracing = "0.33.1"
 tracing-opentelemetry = "0.34.0"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+base64 = "0.22"
 # Self-update (crates/update).
 flate2 = "1"
 minisign-verify = "0.3"

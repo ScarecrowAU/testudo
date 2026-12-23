@@ -59,6 +59,7 @@ pub struct RunConfig {
     pub env: Vec<(String, String)>,
     /// Project defaults merged with run arguments by `RunSpec::for_suite`.
     pub args: Vec<String>,
+    pub visual_config: Option<String>,
 }
 
 #[derive(Debug)]
@@ -76,6 +77,7 @@ struct Rule {
     env_file: Option<PathBuf>,
     args: Vec<String>,
     replace_global_args: bool,
+    storybook: Option<crate::storybook::Storybook>,
 }
 
 // The JSON Schema (`schemas/testudo-config.schema.json`) is generated from
@@ -105,6 +107,9 @@ struct RawFile {
 #[cfg_attr(test, schemars(rename = "Rule"))]
 #[serde(deny_unknown_fields)]
 struct RawRule {
+    /// Storybook visual checks for Vitest browser projects.
+    #[serde(default)]
+    storybook: Option<crate::storybook::Storybook>,
     /// Glob matched against the suite's directory, relative to the folder
     /// holding `.testudo`: `*` stays within one folder, `**` crosses folders.
     /// Without it the rule is global.
@@ -218,7 +223,11 @@ impl ProjectConfig {
             self.rules.iter().filter(|r| applies(r)).partition(|r| r.path.is_none());
 
         let mut env = BTreeMap::new();
+        let mut visual = crate::storybook::Storybook::default();
         for rule in global.iter().chain(&local) {
+            if let Some(options) = &rule.storybook {
+                visual.merge(options);
+            }
             if let Some(file) = &rule.env_file {
                 let path = self.root.join(file);
                 let text = std::fs::read_to_string(&path)
@@ -234,6 +243,12 @@ impl ProjectConfig {
             .flat_map(|r| r.args.iter().cloned())
             .collect();
         Ok(RunConfig {
+            visual_config: (kind == SuiteKind::Vitest).then(|| {
+                serde_json::json!({
+                    "root": self.root, "rules": visual
+                })
+                .to_string()
+            }),
             env: env.into_iter().collect(),
             args,
         })
@@ -242,6 +257,9 @@ impl ProjectConfig {
 
 impl Rule {
     fn compile(raw: RawRule) -> Result<Self> {
+        if let Some(options) = &raw.storybook {
+            options.comparison.validate()?;
+        }
         let path = match raw
             .path
             .as_deref()
@@ -272,6 +290,7 @@ impl Rule {
             env_file: raw.env_file.map(PathBuf::from),
             args: raw.args,
             replace_global_args: raw.replace_global_args,
+            storybook: raw.storybook,
         })
     }
 }
@@ -352,6 +371,35 @@ mod tests {
 
     fn env<'a>(r: &'a RunConfig, key: &str) -> Option<&'a str> {
         r.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn storybook_rules_merge_by_id_and_policy_field() {
+        let c = cfg(r#"{ rules: [
+            {path:"ui", storybook:{references:{button:"local.png"}, compareToPrevious:{button:false},
+                comparison:{design:{maxDiffPercent:0}}}},
+            {runner:"vitest", storybook:{references:{button:"global.png",icon:"icon.png"},
+                compareToPrevious:{button:true},comparison:{design:{ignoreAntialiasing:true,maxDiffPercent:1}}}}
+        ]}"#);
+        let resolved = at(&c, SuiteKind::Vitest, "ui").visual_config.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&resolved).unwrap();
+        let rules = &value["rules"];
+        assert_eq!(rules["references"]["button"], "local.png");
+        assert_eq!(rules["references"]["icon"], "icon.png");
+        assert_eq!(rules["compareToPrevious"]["button"], false);
+        assert_eq!(rules["comparison"]["design"]["ignoreAntialiasing"], true);
+        assert_eq!(rules["comparison"]["design"]["maxDiffPercent"], 0.0);
+        assert!(at(&c, SuiteKind::Playwright, "ui").visual_config.is_none());
+        for invalid in [
+            "colourThreshold:1.1",
+            "maxDiffPercent:-1",
+            "ignoreAntialiasing:1",
+            "maxDiffPercent:101",
+            "maxDiffPercent:null",
+        ] {
+            let text = format!("{{ rules:[{{storybook:{{comparison:{{design:{{{invalid}}}}}}}}}] }}");
+            assert!(ProjectConfig::parse(&text, Path::new(ROOT)).is_err());
+        }
     }
 
     #[test]

@@ -20,6 +20,9 @@ use testudo_core::{Hub, IngestServer, Orchestrator, adapters_dir};
 use testudo_store::{Recorder, Retention, Store, default_data_dir};
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--visual-worker") {
+        return testudo_store::visual::worker();
+    }
     // Desktop launchers don't run the user's shell rc files, so runners would
     // miss nvm/Homebrew/pnpm on PATH. Must happen before any threads start.
     // SAFETY: single-threaded at this point.
@@ -64,6 +67,7 @@ fn main() -> Result<()> {
     let recorder = Recorder::spawn(&data_dir, &hub, Retention::from_env())
         .inspect_err(|e| tracing::error!("recording disabled: {e:#}"))
         .ok();
+    startup.recording = recorder.is_some();
     startup.store = Store::open(&data_dir)
         .inspect_err(|e| tracing::error!("history unavailable: {e:#}"))
         .ok()
