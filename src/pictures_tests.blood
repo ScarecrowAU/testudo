@@ -1,0 +1,14 @@
+namespace testudo
+
+test "grid tiles and playback replace the previous JPEG in the shared pixel buffer" {
+    let pixels: Vec<u8> = []
+    let white = image.jpeg_encode(solid(32, 16, 0xffffffff), 95)?
+    let black = image.jpeg_encode(solid(16, 16, 0xff000000), 95)?
+    let (w, h) = decode_frame(white, 8, mut pixels)?
+    assert w == 32 && h == 16 && pixels[0] > 250
+    let (tw, th) = decode_frame(black, 4, mut pixels)?
+    assert tw == 8 && th == 8 && pixels.len() == 8 * 8 * 4
+    assert pixels[0] < 5 && pixels[3] == 255
+    let _ = decode_frame(white, 4, mut pixels)?
+    assert pixels.len() == 16 * 8 * 4 && pixels[0] > 250
+}

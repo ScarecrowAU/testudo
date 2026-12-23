@@ -1,0 +1,271 @@
+// Suite edits use a single argv draft. The checklist and scalar fields
+// derive their current values from it on each draw, including pasted input.
+namespace testudo
+
+priv fn panel(mut v: ui.View<Action>, key: str) -> ui.Group {
+    v.open_col(key, ui.Box { gap: 10.0, pad: ui.Insets.all(16.0), style: surface(mut v, SIDE, 10.0, EDGE) })
+}
+
+priv fn folder_view(mut v: ui.View<Action>, d: Desktop, p: Picker, w: f32) {
+    let group = v.open_col("folders", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(22.0), align: .Center })
+    let box = v.open_col("picker", ui.Box { h: .Fill, max_w: 840.0, gap: 12.0 })
+    heading(mut v, if p.storage { "Recordings folder" } else { "Open project" }, 20.0)
+    let header = row(mut v, "header")
+    button(mut v, "home", "Home", .Browse { path: d.home.clone(), storage: p.storage })
+    if (try std.path.parent(p.path)) is .Ok(parent) {
+        button(mut v, "parent", "↑ Up", .Browse { path: parent.clone(), storage: p.storage })
+    }
+    flex(mut v, "path", short_path(p.path, d.home), px(w - 355.0, 60.0, 480.0), BODY, 12.0, ui.FACE_MONO)
+    button(mut v, "ok", "Choose folder", .Choose, .Primary)
+    v.end(move header)
+    let dirs = v.open_scroll("dirs-${p.path}", ui.Box { h: .Fill, gap: 3.0, pad: ui.Insets.all(8.0), style: surface(mut v, SIDE, 8.0) })
+    if p.dirs.is_empty() { label(mut v, "No subfolders", MUTED) }
+    for name in p.dirs {
+        let item = v.open_row(name, ui.Box {
+            align: .Center, gap: 9.0, pad: ui.Insets.xy(12.0, 8.0), style: surface(mut v, SIDE, 6.0, 0, true)
+        })
+        v.on_click(.Browse { path: join(p.path, name), storage: p.storage })
+        label(mut v, "›", BLUE)
+        label(mut v, name, BODY)
+        v.end(move item)
+    }
+    v.end(move dirs)
+    v.end(move box)
+    v.end(move group)
+}
+
+priv fn tree_view(mut v: ui.View<Action>, d: Desktop, w: f32) {
+    let trees = d.project.trees
+    let box = v.open_scroll("worktrees", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(24.0), align: .Center })
+    heading(mut v, "Choose a worktree", 20.0)
+    if !trees.sub.is_empty() { label(mut v, "Scanning ${trees.sub} in each checkout.", MUTED) }
+    for i in 0..trees.items.len() {
+        let selected = i == trees.current
+        let item = v.open_col_ix(i, ui.Box {
+            gap: 4.0, max_w: 780.0, pad: ui.Insets.all(12.0), style: surface(mut v, if selected { ACTIVE } else { SIDE }, 8.0, EDGE, true)
+        })
+        v.on_click(.Worktree(i))
+        let header = row(mut v, "header", 10.0)
+        heading(mut v, trees.items[i].label)
+        if i == 0 { badge(mut v, "main", "Main worktree", MUTED) }
+        if selected { badge(mut v, "selected", "Selected", GREEN) }
+        v.end(move header)
+        flex(mut v, "location", short_path(trees.items[i].path, d.home), px(w - 84.0, 40.0, 744.0), MUTED, 12.0, ui.FACE_MONO)
+        v.end(move item)
+    }
+    v.end(move box)
+}
+
+priv fn tag_view(mut v: ui.View<Action>, draft: Draft, args: Vec<str>) {
+    let group = panel(mut v, "tags")
+    let header = row(mut v, "header")
+    heading(mut v, "Playwright tags")
+    v.space()
+    if !draft.loading { small(mut v, "reload", if draft.problem.is_empty() { "Refresh" } else { "Retry" }, .Tags, .Normal) }
+    v.end(move header)
+    if draft.loading { label(mut v, "Listing tests…", MUTED) }
+    else if !draft.problem.is_empty() { label(mut v, draft.problem, GOLD) }
+    else if draft.tags.is_empty() { label(mut v, "No tags found in this suite.", MUTED) }
+    else if selected_tags(draft.tags, args) is .Some(selected) {
+        let search = row(mut v, "filter", 12.0)
+        edit(mut v, "tag-search", "Search tags", draft.search)
+        label(mut v, "${selected.len()} of ${draft.tags.len()} selected", MUTED, 12.0)
+        small(mut v, "clear", "Clear all", .Tag(""), .Normal)
+        v.end(move search)
+        let needle = std.text.ascii_lower_str(draft.search.trim())
+        let found = false
+        for i in 0..draft.tags.len() {
+            let tag = draft.tags[i]
+            if !std.text.ascii_lower_str(tag).contains(needle) { continue }
+            check_button(mut v, "tag$i", tag, selected.contains(tag), .Tag(tag.clone()))
+            found = true
+        }
+        if !found { label(mut v, "No matching tags.", MUTED) }
+        label(mut v, "Runs tests with any selected tag. Clear all to run the full suite.", MUTED, 12.0)
+    } else {
+        label(mut v, "Custom grep active. Remove the grep from Extra arguments to select tags.", GOLD)
+    }
+    v.end(move group)
+}
+
+priv fn config_view(mut v: ui.View<Action>, project: ProjectView, i: u64, w: f32) {
+    let suite = project.suites[i]
+    let draft = project.drafts[i]
+    let group = v.open_col("config-${suite.id}", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(18.0), align: .Center })
+    let wrap = v.open_col("suite", ui.Box { h: .Fill, gap: 14.0, max_w: 880.0 })
+    let header = row(mut v, "header", 10.0)
+    flex(mut v, "title", suite.label, px(w - 250.0, 50.0, 650.0), INK, 19.0, ui.FACE_SEMIBOLD)
+    button(mut v, "cancel", "Cancel", .Back)
+    let problem = ""
+    let args = draft.args(suite.kind) catch { Error { message } => { problem = message; words(draft.raw) ?? [] } }
+    if project.position(suite.id) is .Some(n) { badge(mut v, "queued", "Queued #${n + 1}", BLUE) }
+    else if suite.problem.is_empty() && problem.is_empty() { button(mut v, "start", "Start", .Start, .Primary) }
+    v.end(move header)
+    let list = v.open_scroll("editor", ui.Box { h: .Fill, gap: 12.0 })
+    mono(mut v, if suite.config.is_empty() { suite.dir.clone() } else { suite.config.clone() })
+    if !suite.problem.is_empty() { label(mut v, suite.problem, RED) }
+    if !suite.warning.is_empty() || !suite.install.is_empty() {
+        let warning = panel(mut v, "warning")
+        label(mut v, suite.warning, GOLD)
+        if !suite.install.is_empty() {
+            mono(mut v, suite.install, BODY, 12.0)
+            button(mut v, "copy", "Copy command", .Copy(suite.install.clone()))
+        }
+        v.end(move warning)
+    }
+    if suite.kind == "playwright" || suite.kind == "vitest" {
+        let fields = runner_fields(suite.kind)
+        let names = ["Workers", "Retries", "Test timeout (ms)", if suite.kind == "playwright" { "Repeat each" } else { "Hook timeout (ms)" }]
+        let opts = options(suite.kind, args)
+        let form = panel(mut v, "options")
+        heading(mut v, "Run options")
+        let columns: u64 = if w < 700.0 { 2 } else { 4 }
+        for j in 0..4 / columns {
+            let r = row(mut v, "fields$j", 12.0)
+            for k in j * columns..(j + 1) * columns {
+                let col = v.open_col_ix(k, ui.Box { gap: 6.0 })
+                label(mut v, names[k], BODY, 12.0, ui.FACE_MEDIUM)
+                edit(mut v, fields[k], "Default", option_value(opts, fields[k]))
+                v.end(move col)
+            }
+            v.end(move r)
+        }
+        let stop = option_value(opts, fields[4]) == "1"
+        check_button(mut v, "stop", "Stop after the first failure", stop, .Edit {
+            name: fields[4].clone(), value: if stop { "" } else { "1" }
+        })
+        rule(mut v, "line")
+        label(mut v, "Extra arguments", BODY, 12.5, ui.FACE_MEDIUM)
+        edit(mut v, "args", "Quote values containing spaces", draft.raw, .Fill, true)
+        if !problem.is_empty() { label(mut v, problem, RED) }
+        else { label(mut v, "Leave a field empty to use the project or runner default. Workers also accepts a percentage.", MUTED, 12.0) }
+        v.end(move form)
+        if suite.kind == "playwright" { tag_view(mut v, draft, args) }
+    }
+    v.end(move list)
+    v.end(move wrap)
+    v.end(move group)
+}
+
+priv fn update_buttons(mut v: ui.View<Action>, updates: Updates) {
+    if updates.ready { button(mut v, "restart", "Restart", .Preferences(.Restart), .Primary) }
+    else if updates.available.is_some() && !updates.installing {
+        small(mut v, "notes", "View changes", .Preferences(.Notes), .Link)
+        if updates.reason.is_empty() && !updates.checking {
+            button(mut v, "install", "Install update", .Preferences(.Install), .Primary)
+        }
+    }
+}
+
+priv fn update_view(mut v: ui.View<Action>, d: Desktop) {
+    let p = d.prefs
+    let group = panel(mut v, "updates")
+    let header = row(mut v, "header", 10.0)
+    heading(mut v, "Updates")
+    mono(mut v, build_label())
+    v.space()
+    if !p.updates.installing && !p.updates.ready {
+        for channel in ["stable", "bleeding-edge"] {
+            choice(mut v, channel, if channel == "stable" { "Stable" } else { "Bleeding edge" },
+                channel == p.draft.update_channel, .Preferences(.Channel(channel.clone())))
+        }
+    }
+    v.end(move header)
+    check_button(mut v, "auto", "Check for updates on startup and daily", p.draft.check_updates, .Preferences(.Auto))
+    if p.draft.update_channel == "bleeding-edge" {
+        label(mut v, "Builds the latest commit on main locally. Requires Git and the Blood build dependencies.", MUTED, 12.0)
+    } else {
+        label(mut v, "Installs signed releases. Verification requires minisign.", MUTED, 12.0)
+    }
+    if p.draft.update_channel != d.settings.update_channel { label(mut v, "Save to switch channels.", GOLD) }
+    else {
+        let actions = row(mut v, "actions", 10.0)
+        if !p.updates.checking && !p.updates.installing && !p.updates.ready {
+            button(mut v, "check", "Check now", .Preferences(.Check))
+        }
+        update_buttons(mut v, p.updates)
+        v.end(move actions)
+        if !p.updates.status.is_empty() { label(mut v, p.updates.status, BLUE, 12.0) }
+    }
+    if !p.updates.reason.is_empty() { label(mut v, p.updates.reason, MUTED, 12.0) }
+    v.end(move group)
+}
+
+priv fn storage_view(mut v: ui.View<Action>, d: Desktop) {
+    let p = d.prefs
+    let group = panel(mut v, "storage")
+    let header = row(mut v, "header", 12.0)
+    heading(mut v, "Storage")
+    v.space()
+    mono(mut v, "${p.runs} finished runs  ·  ${decimal(p.bytes.to_f64() / 1048576.0)} MB")
+    v.end(move header)
+    label(mut v, "Current folder: ${short_path(d.data, d.home)}", BODY, 12.5)
+    let folder = row(mut v, "folder")
+    edit(mut v, "storage", "Default recordings folder", p.path)
+    small(mut v, "choose", "Browse…", .Browse { path: p.path.clone(), storage: true }, .Normal)
+    small(mut v, "reset", "Reset", .Preferences(.ResetDir))
+    v.end(move folder)
+    if p.override_dir { label(mut v, "TESTUDO_DATA_DIR overrides the folder setting.", GOLD, 12.0) }
+    label(mut v, "Folder changes take effect on restart. Existing recordings stay where they are.", MUTED, 12.0)
+    rule(mut v, "line")
+    let age_group = row(mut v, "age")
+    label(mut v, "Older than", BODY, 12.0)
+    for n in [1u64, 3, 7, 14, 30, 60] {
+        choice(mut v, "$n", "${n}d", n == p.days, .Preferences(.Days(n)))
+    }
+    v.end(move age_group)
+    let deletion = row(mut v, "delete")
+    button(mut v, "older", "Delete older recordings…", .Preferences(.Confirm(false)), .Danger)
+    button(mut v, "all", "Delete all…", .Preferences(.Confirm(true)), .Danger)
+    v.end(move deletion)
+    v.end(move group)
+}
+
+priv fn settings_view(mut v: ui.View<Action>, d: Desktop, w: f32) {
+    let p = d.prefs
+    let group = v.open_col("settings", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(20.0) })
+    let wrap = v.open_col("content", ui.Box { h: .Fill, max_w: 810.0, gap: 16.0 })
+    let header = row(mut v, "head", 10.0)
+    heading(mut v, "Settings", 20.0)
+    v.space()
+    if p.deleting.is_empty() {
+        button(mut v, "cancel", "Cancel", .Back)
+        button(mut v, "save", "Save", .Preferences(.Save), .Primary)
+    }
+    v.end(move header)
+    if !p.deleting.is_empty() {
+        let confirm = panel(mut v, "confirm")
+        heading(mut v, "Delete ${p.deleting.len()} finished runs?")
+        label(mut v, "This permanently deletes their history and recordings. Runs in progress are kept.", BODY)
+        mono(mut v, d.data)
+        let actions = row(mut v, "actions")
+        button(mut v, "cancel", "Cancel", .Preferences(.Cancel))
+        button(mut v, "delete", "Delete recordings", .Preferences(.Delete), .Danger)
+        v.end(move actions)
+        v.end(move confirm)
+    } else {
+        let list = v.open_scroll("list", ui.Box { h: .Fill, gap: 12.0 })
+        let recording = panel(mut v, "recording")
+        heading(mut v, "Recording")
+        let width = row(mut v, "width")
+        label(mut v, "Maximum width", BODY, 12.0)
+        if w > 600.0 { v.space() }
+        for n in [640u64, 800, 1024, 1280, 1920] {
+            choice(mut v, "$n", "$n px", n == p.draft.frame_max_px, .Preferences(.Width(n)))
+        }
+        v.end(move width)
+        let rate = row(mut v, "rate")
+        label(mut v, "Frame rate", BODY, 12.0)
+        if w > 600.0 { v.space() }
+        for n in [5u64, 10, 15, 30, 60] {
+            choice(mut v, "$n", "$n fps", n == p.draft.frame_rate, .Preferences(.Rate(n)))
+        }
+        v.end(move rate)
+        v.end(move recording)
+        storage_view(mut v, d)
+        update_view(mut v, d)
+        v.end(move list)
+    }
+    v.end(move wrap)
+    v.end(move group)
+}

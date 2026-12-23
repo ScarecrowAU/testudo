@@ -1,0 +1,182 @@
+// TSTDFRM2 is little-endian: receive time (f64), payload size (u32),
+// JPEG. The high bit tags an eight-byte offset to an earlier JPEG.
+namespace testudo
+
+priv const MAX_MESSAGE: u64 = 64 * 1024 * 1024
+priv const REFERENCE: u32 = 0x80000000
+
+priv fn sanitize(id: str) -> str {
+    let s = std.bytes.Bytes.new()
+    for c in id.chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') { s.push_byte(c.to_u8()) }
+        else { s.push_byte('_') }
+    }
+    s.to_str() ?? ""
+}
+
+priv fn run_folder(data: str, run: str) -> str { join(data, "runs/${sanitize(run)}") }
+priv fn frames_folder(data: str, run: str) -> str { join(run_folder(data, run), "frames") }
+priv fn frame_path(data: str, run: str, page: str) -> str { join(frames_folder(data, run), "${sanitize(page)}.tfr") }
+
+@derive(Copy, Eq)
+pub struct Frame { at: f64, offset: u64, len: u64 }
+
+pub struct Recording {
+    path: str
+    frames: Vec<Frame> = []
+    priv end: u64 = 0
+    priv seen: Map<u64, u64> = Map.new()
+    priv payloads: Map<u64, u64> = Map.new()
+}
+
+// Open only for the current operation. Pages can accumulate into the
+// thousands during a long run without holding that many file descriptors.
+pub fn Recording.append(mut r: Recording, at: f64, jpeg: [u8]) needs { std.sys.Fs } fails { Error } {
+    if jpeg.is_empty() || jpeg.len() > MAX_MESSAGE { fail Error { message: "invalid frame size" } }
+    if r.end == 0 { mkdir(std.path.parent(r.path) ?? ".")? }
+    write_frame(mut r, at, jpeg) catch { e => fail io_error(e) }
+}
+
+priv fn write_frame(mut r: Recording, at: f64, jpeg: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let how = if r.end == 0 { std.sys.OpenHow.ReadWriteCreateNew } else { std.sys.OpenHow.ReadWriteNoFollow }
+    let fd = std.sys.Fs.open(r.path, how)?
+    let written = try append_payload(mut r, fd, at, jpeg)
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
+priv fn append_payload(mut r: Recording, fd: std.os.Fd, at: f64, jpeg: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    if r.end == 0 { buf.push_str("TSTDFRM2") }
+    buf.push_u64_le(at.to_bits())
+    let key = std.hash.wyhash(jpeg, jpeg.len())
+    let offset = r.end + buf.len() + 4
+    let repeat = false
+    if r.seen.lookup(key) is .Some(prior) && (r.payloads.get(prior) ?? 0) == jpeg.len() {
+        // Verify byte equality before emitting a reference, even on a hash collision.
+        let bytes = std.sys.Fs.read_exact_at(fd, prior, jpeg.len())?
+        if bytes.view_of() == jpeg {
+            offset = prior
+            repeat = true
+        }
+    }
+    if repeat {
+        buf.push_u32_le(REFERENCE | 8)
+        buf.push_u64_le(offset)
+    } else {
+        buf.push_u32_le(jpeg.len().to_u32())
+        buf.push_bytes(jpeg)
+    }
+    let written: u64 = 0
+    while written < buf.len() {
+        let n = std.sys.Fs.write_at(fd, r.end + written, buf.view_of()[written..buf.len()])?
+        if n == 0 { fail std.sys.io(.UnexpectedEof, r.path) }
+        written += n
+    }
+    if !repeat {
+        r.seen.insert(key, offset)
+        r.payloads.insert(offset, jpeg.len())
+    }
+    r.end += written
+    r.frames.push(Frame { at, offset, len: jpeg.len() })
+}
+
+pub fn Recording.open(path: str) -> Recording needs { std.sys.Fs } fails { Error } {
+    let r = Recording { path: path.clone() }
+    r.refresh()?
+    r
+}
+
+// Read headers, not the whole recording. A short final record is retried
+// on the next refresh, so a reader can also follow a writer in progress.
+pub fn Recording.refresh(mut r: Recording) needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(r.path, .ReadNonBlockNoFollow) catch { e => fail io_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) catch { e => fail io_error(e) }
+    if !(info.kind is .File) || info.len < 8 || info.len < r.end { fail Error { message: "Invalid recording: ${r.path}" } }
+    if r.end == 0 {
+        let magic = std.sys.Fs.read_exact_at(fd, 0, 8) catch { e => fail io_error(e) }
+        let version = std.text.from_utf8(magic) ?? ""
+        if version != "TSTDFRM1" && version != "TSTDFRM2" {
+            fail Error { message: "${r.path} is not a Testudo frame file" }
+        }
+        r.end = 8
+    }
+    while r.end + 12 <= info.len {
+        let head = std.sys.Fs.read_exact_at(fd, r.end, 12) catch { e => fail io_error(e) }
+        let at = std.f64.from_bits(std.bytes.load_u64_le(head, 0))
+        let size = std.bytes.load_u32_le(head, 8)
+        let len = (size & 0x7fffffff).to_u64()
+        let body = r.end + 12
+        if body + len > info.len { break }
+        if !(at >= 0.0 && at < 1.0e16) || len == 0 || len > MAX_MESSAGE {
+            fail Error { message: "Invalid frame header at ${r.end}" }
+        }
+        if (size & REFERENCE) != 0 {
+            if len != 8 { fail Error { message: "Invalid frame reference length" } }
+            let ref_bytes = std.sys.Fs.read_exact_at(fd, body, 8) catch { e => fail io_error(e) }
+            let offset = std.bytes.load_u64_le(ref_bytes, 0)
+            let .Some(n) = r.payloads.lookup(offset) else { fail Error { message: "Unknown frame offset $offset" } }
+            r.frames.push(Frame { at, offset, len: n })
+        } else {
+            r.payloads.insert(body, len)
+            r.frames.push(Frame { at, offset: body, len })
+        }
+        r.end = body + len
+    }
+}
+
+pub fn Recording.index_at(r: Recording, at: f64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = r.frames.len()
+    while lo < hi {
+        let m = lo + (hi - lo) / 2
+        if r.frames[m].at <= at { lo = m + 1 } else { hi = m }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+pub fn Recording.read(r: Recording, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if i >= r.frames.len() { fail Error { message: "No such frame: $i" } }
+    let fd = std.sys.Fs.open(r.path, .ReadNonBlockNoFollow) catch { e => fail io_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, r.frames[i].offset, r.frames[i].len) catch { e => fail io_error(e) }
+}
+
+priv fn export_frames(path: str, dest: str, fps: u64 = 25) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let r = Recording.open(path)?
+    if r.frames.is_empty() { fail Error { message: "No frames recorded for this page" } }
+    if fps == 0 || fps > 240 { fail Error { message: "Expected a frame rate from 1 to 240" } }
+    let .Some(header) = image.probe(r.read(0)?, image.Caps { max_pixels: 32000000 }) else {
+        fail Error { message: "Cannot read first frame size" }
+    }
+    let w = header.w + header.w % 2
+    let h = header.h + header.h % 2
+    let filter = "scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
+    let dir = std.path.parent(dest) ?? "."
+    if dir != "" { mkdir(dir)? }
+    let target = if dest.starts_with("-") { "./$dest" } else { dest.clone() }
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe", "-c:v", "mjpeg", "-framerate", "$fps",
+        "-i", "-", "-vf", filter, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart", target]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true
+    }) catch { std.sys.IoError { kind, .. } => fail Error { message: "Could not start ffmpeg: ${kind.message()}" } }
+    let written = try stream_frames(r, fps, mut child)
+    let result = child.close() catch { e => fail io_error(e) }
+    if result.status != .Code(0) { fail Error { message: "ffmpeg failed: ${result.stderr.trim()}" } }
+    if written is .Err(e) { fail e }
+}
+
+priv fn stream_frames(r: Recording, fps: u64, mut child: std.sys.IoChild) needs { std.sys.Fs } fails { Error } {
+    let t = r.frames[0].at
+    let end = r.frames[r.frames.len() - 1].at + 500.0
+    let jpeg: Vec<u8> = []
+    let last = std.u64.MAX
+    while t <= end {
+        let i = r.index_at(t) ?? 0
+        if i != last { jpeg = r.read(i)?; last = i }
+        child.write_all(jpeg) catch { e => fail io_error(e) }
+        t += 1000.0 / fps.to_f64()
+    }
+}

@@ -1,0 +1,244 @@
+// One receive-time clock drives frames, the timeline and inspector rows.
+namespace testudo
+
+priv fn timecode(elapsed: f64) -> str {
+    let ms = bounded(elapsed, 0.0, 1.0e15).to_u64()
+    let min = ms / 60000
+    let sec = ms / 1000 % 60
+    let frac = ms % 1000
+    let m = if min < 10 { "0$min" } else { "$min" }
+    let s = if sec < 10 { "0$sec" } else { "$sec" }
+    let f = if frac < 10 { "00$frac" } else if frac < 100 { "0$frac" } else { "$frac" }
+    "$m:$s.$f"
+}
+
+priv fn speed_label(speed: f64) -> str {
+    if speed == 0.25 || speed == 0.75 { return "${decimal(speed, 2)}×" }
+    if speed == 1.0 || speed == 2.0 { return "${decimal(speed, 0)}×" }
+    "${decimal(speed)}×"
+}
+
+priv fn transport(mut v: ui.View<Action>, p: Player, focus: Focus, live: bool, w: f32) {
+    let page = !focus.page.is_empty()
+    v.key(.Space, ui.Mods {}, .Player(.Toggle))
+    v.key(.Home, ui.Mods {}, .Player(.Seek(p.start)))
+    v.key(.End, ui.Mods {}, .Player(.Seek(p.end)))
+    if page {
+        v.key(.Left, ui.Mods {}, .Player(.Step(-1)))
+        v.key(.Right, ui.Mods {}, .Player(.Step(1)))
+    } else {
+        v.key(.Left, ui.Mods {}, .Player(.Scrub(-1000.0)))
+        v.key(.Right, ui.Mods {}, .Player(.Scrub(1000.0)))
+    }
+    if w > 365.0 { small(mut v, "rewind", "|‹", .Player(.Seek(p.start)), .Normal); v.describe(0, "Go to start") }
+    if page && w > 290.0 { small(mut v, "prev-frame", "‹", .Player(.Step(-1)), .Normal); v.describe(0, "Previous frame") }
+    let playing = p.playing || p.follow
+    play_button(mut v, "play", if playing { "Pause" } else { "Play" }, playing, true, .Player(.Toggle))
+    if page && w > 290.0 { small(mut v, "next-frame", "›", .Player(.Step(1)), .Normal); v.describe(0, "Next frame") }
+    let position = timecode(p.at - p.start)
+    if w > 300.0 { mono(mut v, "$position / ${timecode(p.end - p.start)}", INK, 11.5) }
+    else { mono(mut v, position, INK) }
+    small(mut v, "speed", speed_label(p.speed), .Player(.Speed), .Normal)
+    if page && w > (if live { 565.0 } else { 458.0 }) { mono(mut v, "Frame ${focus.index}/${focus.count}", MUTED, 10.5) }
+    if live {
+        v.space()
+        small(mut v, "follow", if p.follow { "● LIVE" } else { "Go live" }, .Player(.Follow), if p.follow { .Danger } else { .Active })
+    }
+}
+
+priv fn timeline_x(p: Player, at: f64, width: f32) -> f32 {
+    let fraction = bounded((at - p.start) / later(p.end - p.start, 1.0), 0.0, 1.0)
+    1.0 + fraction.to_f32() * (width - 2.0)
+}
+
+priv fn playhead(mut c: ui.canvas.Ctx, p: Player, w: f32, h: f32) {
+    let x = timeline_x(p, p.at, w)
+    stroke(mut c, 1.0, h - 3.0, w - 1.0, h - 3.0, EDGE, 2.0)
+    if x > 1.0 { stroke(mut c, 1.0, h - 3.0, x, h - 3.0, BLUE, 2.0) }
+    stroke(mut c, x, 1.0, x, h - 1.0, INK, 1.5)
+    stroke(mut c, x - 3.0, 2.0, x + 3.0, 2.0, INK, 3.5)
+}
+
+priv fn scrub(mut v: ui.View<Action>) {
+    v.on_drag { event =>
+        if event.kind is .Cancel { return .None }
+        .Some(Action.Player(.Ratio(event.ratio_x())))
+    }
+}
+
+priv fn run_timeline(mut v: ui.View<Action>, r: Replay, width: f32) {
+    let box = v.open_col("run-time", ui.Box { h: fixed(57.0), pad: ui.Insets.xy(12.0, 4.0) })
+    let w = px(width - 24.0, 1.0, 16384.0)
+    v.canvas_styled("timeline", ui.Size { w, h: 49.0 }, surface(mut v, CARD, 5.0)) { mut c, _ =>
+        let step = 37.0f32 / std.num.max(r.lanes, 1).to_f32()
+        for span in r.spans {
+            let y = 5.0 + step * (span.lane.to_f32() + 0.5)
+            let x = timeline_x(r.player, span.start, w)
+            let end = timeline_x(r.player, span.end, w)
+            stroke(mut c, x, y, px(end - 1.0, x + 1.0, w), y, status_color(span.status), px(step - 1.5, 0.6, 11.0))
+        }
+        playhead(mut c, r.player, w, 49.0)
+    }
+    scrub(mut v)
+    v.end(move box)
+}
+
+priv fn page_timeline(mut v: ui.View<Action>, m: Model, page: Page, p: Player, w: f32) {
+    v.canvas_styled("timeline", ui.Size { w, h: 42.0 }, surface(mut v, CARD, 5.0)) { mut c, _ =>
+        if m.test_no(page.test_id) is .Some(j) {
+            for step in m.tests[j].steps {
+                let finish = if step.end > 0.0 { step.end } else { p.end }
+                if finish < p.start || step.at > p.end { continue }
+                let x = timeline_x(p, step.at, w)
+                let x2 = timeline_x(p, finish, w)
+                let tone = if !step.error.is_empty() { RED } else if step.at <= p.at && p.at <= finish { BLUE } else { 0x366491 }
+                stroke(mut c, x, 11.0, px(x2 - 1.0, x + 1.0, w), 11.0, tone, 8.0)
+            }
+        }
+        for request in page.network {
+            let x = timeline_x(p, request.start, w)
+            let color = if request.status >= 400 || !request.error.is_empty() { RED } else { MUTED }
+            stroke(mut c, x, 20.0, x, 28.0, color, 1.0)
+        }
+        for nav in page.navigations {
+            let x = timeline_x(p, nav.at, w)
+            stroke(mut c, x, 4.0, x, 33.0, GREEN, 1.5)
+        }
+        for line in page.console {
+            if line.source != "error" { continue }
+            let x = timeline_x(p, line.at, w)
+            stroke(mut c, x - 2.0, 32.0, x + 2.0, 32.0, RED, 4.0)
+        }
+        playhead(mut c, p, w, 42.0)
+    }
+    scrub(mut v)
+}
+
+priv fn compare_options(mut v: ui.View<Action>, c: Comparison, w: f32) {
+    let n = c.lanes.len()
+    let header = row(mut v, "earlier", 5.0)
+    if w > 490.0 { label(mut v, "Earlier runs", MUTED, 11.5) }
+    if c.offset + n < c.available.len() { small(mut v, "older", "‹", .Player(.Lanes { offset: c.offset + 1, count: n }), .Normal) }
+    mono(mut v, c.position(), BODY, 11.0)
+    if c.offset > 0 { small(mut v, "newer", "›", .Player(.Lanes { offset: c.offset - 1, count: n }), .Normal) }
+    if n > 1 { small(mut v, "less", "−", .Player(.Lanes { offset: c.offset, count: n - 1 }), .Normal) }
+    if w > 410.0 { label(mut v, "$n shown", BODY, 11.5) }
+    if n < 5 && n < c.available.len() { small(mut v, "more", "+", .Player(.Lanes { offset: c.offset, count: n + 1 }), .Normal) }
+    v.space()
+    if w > 565.0 { label(mut v, "Align by", MUTED, 11.5) }
+    choice(mut v, "step", "Step", c.by_step, .Player(.Align(true)))
+    choice(mut v, "time", "Time", !c.by_step, .Player(.Align(false)))
+    v.end(move header)
+}
+
+priv fn comparison_grid(mut v: ui.View<Action>, d: Desktop, m: Model, p: Page, w: f32, h: f32) {
+    let c = d.pane.focus.compare
+    let n = c.lanes.len() + 1
+    let ratio: f32 = if !d.pictures.is_empty() && d.pictures[0].h > 0 {
+        d.pictures[0].w.to_f32() / d.pictures[0].h.to_f32()
+    } else { 1.78 }
+    let cols = best_columns(n, w, h, ratio, 27.0)
+    let rows = (n + cols - 1) / cols
+    let cell_w = (w + 8.0) / cols.to_f32() - 8.0
+    let cell_h = (h + 8.0) / rows.to_f32() - 8.0
+    let box = v.open_col("comparison", ui.Box { h: .Fill, gap: 8.0 })
+    for r in 0..rows {
+        let line = v.open_row_ix(r, ui.Box { h: .Fill, gap: 8.0 })
+        for i in r * cols..std.num.min(n, (r + 1) * cols) {
+            let item = v.open_col_ix(i, ui.Box { w: fixed(cell_w), h: .Fill, gap: 4.0 })
+            let head = row(mut v, "caption", 4.0)
+            if i == 0 {
+                label(mut v, "This run", INK, 12.0, ui.FACE_SEMIBOLD)
+                v.space()
+                status_badge(mut v, m.page_status(p))
+            } else {
+                let lane = c.lanes[i - 1]
+                let info = lane.info
+                let number = c.available.len() - c.offset - i + 1
+                let stamp = if lane.fallback { "Steps differ, by time" } else { clock_time(info.start, d.zone) }
+                flex(mut v, "stamp", "#$number  $stamp", cell_w - 76.0, if lane.fallback { GOLD } else { BODY }, 11.0)
+                status_badge(mut v, info.status)
+            }
+            v.end(move head)
+            if i == 0 { picture(mut v, d, m.id, p.id, cell_w, cell_h - 26.0) }
+            else {
+                let info = c.lanes[i - 1].info
+                picture(mut v, d, info.run, info.page, cell_w, cell_h - 26.0)
+            }
+            v.end(move item)
+        }
+        v.end(move line)
+    }
+    v.end(move box)
+}
+
+priv fn player_column(mut v: ui.View<Action>, d: Desktop, m: Model, p: Page, w: f32, h: f32) {
+    let f = d.pane.focus
+    let compare = !f.compare.lanes.is_empty()
+    let group = v.open_col("player", ui.Box { h: .Fill, gap: 7.0, pad: ui.Insets.all(12.0) })
+    let top = row(mut v, "head", 10.0)
+    button(mut v, "back", "← All pages", .Back)
+    let case_no = m.test_no(p.test_id)
+    let name = if case_no is .Some(j) { m.tests[j].title.clone() } else { p.id.clone() }
+    flex(mut v, "title", name, w - (if d.replay { 270.0 } else { 122.0 }), INK, 16.0, ui.FACE_SEMIBOLD)
+    if d.replay { export_controls(mut v, d, m.id, p.id) }
+    v.end(move top)
+    let meta = row(mut v, "metadata")
+    status_badge(mut v, m.page_status(p))
+    if w > 465.0 { mono(mut v, p.browser, MUTED, 11.0) }
+    if case_no is .Some(j) {
+        let t = m.tests[j]
+        let source = if t.note.is_empty() { "${std.path.file_name(t.file) ?? t.file.clone()}:${t.line}" } else { t.note.clone() }
+        flex(mut v, "source", source, w - (if w > 465.0 { 336.0 } else { 265.0 }), if t.note.is_empty() { MUTED } else { GOLD }, 11.0)
+        if !d.pane.follow_run.is_empty() { label(mut v, "Re-running…", BLUE, 11.5) }
+        else if t.line > 0 && !t.file.is_empty() { small(mut v, "retry", "Re-run test", .RerunTest, .Normal) }
+        small(mut v, "compare", if compare { "End comparison" } else { "Compare" }, .Player(.Compare), if compare { .Active } else { .Normal })
+    }
+    v.end(move meta)
+    let url = p.url_at(f.player.at)
+    let location = v.open_row("location", ui.Box {
+        h: fixed(31.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 2.0), style: surface(mut v, CARD, 6.0, EDGE)
+    })
+    flex(mut v, "url", url, w - 75.0, BODY, 11.5, ui.FACE_MONO)
+    small(mut v, "copy", "Copy", .Copy(url))
+    v.end(move location)
+    if compare { compare_options(mut v, f.compare, w) }
+    let frame_h = px(h - (if compare { 251.0 } else { 218.0 }), 36.0, 8192.0)
+    if compare { comparison_grid(mut v, d, m, p, w, frame_h) }
+    else { picture(mut v, d, m.id, p.id, w, frame_h) }
+    v.on_input { move event =>
+        if event.kind is .Wheel { dx, dy, precise } {
+            let distance = if dx.abs() > dy.abs() { dx } else { dy }
+            if event.mods.shift { return .Send(Action.Player(.Step(if distance > 0.0 { 1 } else { -1 }))) }
+            let delta = if precise { distance.to_f64() * 4.0 } else if distance > 0.0 { 120.0 } else { -120.0 }
+            return .Send(Action.Player(.Scrub(delta)))
+        }
+        .Pass
+    }
+    page_timeline(mut v, m, p, f.player, w)
+    let controls = row(mut v, "controls")
+    transport(mut v, f.player, f, !d.replay && p.closed == 0.0, w)
+    v.end(move controls)
+    v.end(move group)
+}
+
+priv fn focus_view(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32, h: f32) {
+    let .Some(i) = m.page_no(d.pane.focus.page) else { blank(mut v, "Page unavailable", "Press Escape to return to the grid."); return }
+    if w < 810.0 {
+        let stack = v.open_col("stacked", ui.Box.fill())
+        let inspector_h = px(h * 0.35, 168.0, 326.0)
+        player_column(mut v, d, m, m.pages[i], w - 24.0, h - inspector_h - 1.0)
+        rule(mut v, "edge")
+        inspector(mut v, d, m, w, inspector_h, true)
+        v.end(move stack)
+    } else {
+        let split = v.open_row("split", ui.Box.fill())
+        let inspector_w = px(w * 0.38, 376.0, 560.0)
+        player_column(mut v, d, m, m.pages[i], w - inspector_w - 25.0, h)
+        rule(mut v, "edge", true)
+        let right = v.open_col("right", ui.Box { w: fixed(inspector_w), h: .Fill })
+        inspector(mut v, d, m, inspector_w, h, true)
+        v.end(move right)
+        v.end(move split)
+    }
+}

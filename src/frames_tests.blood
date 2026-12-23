@@ -1,0 +1,67 @@
+namespace testudo
+
+test "recording deduplicates nonadjacent frames and supports time lookup during capture" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let path = frame_path(tmp.path(), "1-2", "9-1")
+        let r = Recording { path: path.clone() }
+        r.append(10.0, "first-frame")?
+        let index = Recording.open(path)?
+        r.append(20.0, "second frame")?
+        r.append(30.0, "first-frame")?
+        r.append(40.0, "second frame")?
+        index.refresh()?
+        assert index.frames == r.frames
+        assert index.frames[2].offset == 20
+        assert std.sys.Fs.stat(path)?.len == 8 + 12 * 4 + 11 + 12 + 8 * 2
+        assert index.index_at(9.0).is_none()
+        assert index.index_at(20.0) == .Some(1)
+        assert index.index_at(29.9) == .Some(1)
+        assert index.index_at(99.0) == .Some(3)
+        assert index.read(3)? == std.bytes.of_str("second frame")
+        assert index.read(2)? == std.bytes.of_str("first-frame")
+        assert (try index.read(4)).is_err()
+    }
+}
+
+test "v1 playback, torn final records and invalid v2 references" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let path = tmp.join("legacy.tfr")?
+        let b = std.bytes.Bytes.new()
+        b.push_str("TSTDFRM1")
+        b.push_u64_le(1.5f64.to_bits())
+        b.push_u32_le(3)
+        b.push_str("abc")
+        b.push_u64_le(2.0f64.to_bits())
+        b.push_u32_le(100)
+        b.push_str("torn")
+        write_bytes(path, b)?
+        let r = Recording.open(path)?
+        assert r.frames.len() == 1 && r.frames[0].at == 1.5
+        assert r.read(0)? == std.bytes.of_str("abc")
+        b.clear()
+        b.push_str("TSTDFRM2")
+        b.push_u64_le(1.0f64.to_bits())
+        b.push_u32_le(REFERENCE | 8)
+        b.push_u64_le(20)
+        write_bytes(path, b)?
+        assert (try Recording.open(path)).is_err()
+        write_text(path, "nonsense")?
+        assert (try Recording.open(path)).is_err()
+    }
+}
+
+test "paths preserve legacy sanitization and export rejects missing recordings" {
+    provide { std.sys.Host } {
+        assert frame_path("/data", "x/y", "../ñ") == "/data/runs/x_y/frames/____.tfr"
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let path = tmp.join("no-frames.tfr")?
+        write_text(path, "TSTDFRM2")?
+        let dest = tmp.join("out.mp4")?
+        assert (try export_frames(path, dest)).is_err()
+    }
+}

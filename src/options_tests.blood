@@ -1,0 +1,56 @@
+namespace testudo
+
+test "merge runner arguments without consuming another source or positional filters" {
+    assert merge_args("vitest", ["--retry", "2", "--test-timeout=300", "--project", "--bail", "--", "first"],
+        ["--retry=0", "--testTimeout", "500", "--bail=1", "--", "second"])? ==
+        ["--project", "--bail", "--retry=0", "--testTimeout", "500", "--bail=1", "--", "first", "second"]
+    assert merge_args("playwright", ["--grep", "-g", "--", "--other"], ["--workers=3"])? ==
+        ["--grep", "-g", "--workers=3", "--", "--other"]
+    assert (try merge_args("playwright", ["--grep-invert"], ["-gfoo"])).is_err()
+    assert (try merge_args("vitest", ["--retry", "--"], ["1"])).is_err()
+    assert (try merge_args("playwright", ["-gfoo"], ["--grep=bar"])).is_err()
+    assert merge_args("command", [], ["--grep", "--", "-g"])? == ["--grep", "--", "-g"]
+}
+
+test "argument editor preserves unicode, shell escapes, empty words and incomplete input" {
+    let args: Vec<str> = ["--workers=4", "a b", "can't", r"$ref", "", "🧪", "--grep=^a b$", "\\", "line\nbreak"]
+    assert words(format_args(args))? == args
+    assert words("a\\ b 'q'\"x\" --grep='(a|b)' # comment")? == ["a b", "qx", "--grep=(a|b)"]
+    assert (try words("broken'")).is_err()
+    assert (try words("broken\\")).is_err()
+}
+
+test "editing one option preserves operands, trailing grep and positional tail" {
+    let args = words("--project --workers -j2 --workers=6 -g @Foo -- -j4")?
+    assert option_value(options("playwright", args), "--workers") == "6"
+    assert edit_arg("playwright", args, "--workers", " 50% ") == ["--project", "--workers", "--workers=50%", "-g", "@Foo", "--", "-j4"]
+    assert edit_arg("playwright", ["-gfoo"], "--timeout", "0") == ["--timeout=0", "-gfoo"]
+    assert edit_arg("playwright", ["-x"], "--max-failures", "").is_empty()
+    validate_draft("vitest", ["--max-workers=25%", "--retry", "0", "--testTimeout=0"])?
+    for arg in ["--workers=0", "-j101%", "--repeat-each=0", "--timeout=-3", "--retries=0.4"] {
+        assert (try validate_draft("playwright", [arg.clone()])).is_err()
+    }
+}
+
+test "only literal known tags round trip to a case sensitive grep" {
+    let tags: Vec<str> = ["@Smoke", "@slow", "@a.b|x+y", "@smoke"]
+    let selected: Set<str> = Set.new()
+    let _ = selected.insert("@Smoke")
+    let _ = selected.insert("@a.b|x+y")
+    let value = tag_filter(tags, selected)
+    assert value == r"/(?:^|\s)(?:@Smoke|@a\.b\|x\+y)(?=\s|$)/"
+    let args = edit_arg("playwright", ["--", "--grep=x"], "--grep", value)
+    let .Some(checks) = selected_tags(tags, words(format_args(args))?) else { assert false; return }
+    assert checks.len() == 2 && checks.contains("@Smoke") && !checks.contains("@smoke")
+    assert selected_tags(tags, ["--grep=@Smoke"]).is_none()
+    assert selected_tags(tags, ["--grep=x", "--grep=$value"]).is_none()
+    assert selected_tags(tags, ["--grep-invert"]).is_none()
+}
+
+test "Playwright tag listing pins list mode and reporter before positional arguments" {
+    assert tag_list_args(["test", "-c", "my.ts", "--", "a"], "reporter")? ==
+        ["test", "--list", "-c", "my.ts", "--reporter=reporter", "--", "a"]
+    for arg in ["--ui", "--ui-port=4", "-gfoo", "--grep-invert"] {
+        assert (try tag_list_args(["test", arg.clone()], "a")).is_err()
+    }
+}

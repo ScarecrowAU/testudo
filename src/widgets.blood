@@ -1,0 +1,263 @@
+// Shared native UI controls. Sizes are logical points, colours are sRGB.
+namespace testudo
+
+priv const BACK: u32 = 0x0d1014
+priv const SIDE: u32 = 0x13171d
+priv const CARD: u32 = 0x191e25
+priv const RAISED: u32 = 0x232a33
+priv const EDGE: u32 = 0x303741
+priv const HOVER: u32 = 0x2a3441
+priv const ACTIVE: u32 = 0x1d3046
+priv const INK: u32 = 0xf1f5f9
+priv const BODY: u32 = 0xced5df
+priv const MUTED: u32 = 0x98a5b6
+priv const DIM: u32 = 0x738091
+priv const GREEN: u32 = 0x5ee59a
+priv const BLUE: u32 = 0x7dbbff
+priv const RED: u32 = 0xff838a
+priv const GOLD: u32 = 0xf0bc66
+
+priv fn rgb(color: u32) -> ui.Color { ui.Color.from_rgb(color, 1.0) }
+priv fn fixed(n: f32) -> ui.Sizing { ui.Sizing.fixed(n) }
+priv fn px(n: f32, lo: f32, hi: f32) -> f32 { if n < lo { lo } else if n > hi { hi } else { n } }
+
+priv fn surface(mut v: ui.View<Action>, bg: u32, radius: f32 = 0.0, edge: u32 = 0, hover: bool = false) -> ui.StyleId {
+    let style = ui.Style { bg: .Some(rgb(bg)), radius, clip_children: true }
+    if edge != 0 { style.border_w = 1.0; style.border = .Some(rgb(edge)) }
+    if hover {
+        style.hover_bg = .Some(rgb(HOVER))
+        style.pressed_bg = .Some(rgb(ACTIVE))
+        if edge != 0 { style.hover_border = .Some(rgb(DIM)) }
+    }
+    v.style(style)
+}
+
+priv fn ink(mut v: ui.View<Action>, color: u32, size: f32 = 13.0, face: u8 = ui.FACE_REGULAR) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font.sized(size, face) })
+}
+
+priv fn label(mut v: ui.View<Action>, value: str, color: u32 = BODY, size: f32 = 13.0, face: u8 = ui.FACE_REGULAR) {
+    v.label_styled(value, ink(mut v, color, size, face))
+}
+
+priv fn mono(mut v: ui.View<Action>, value: str, color: u32 = MUTED, size: f32 = 11.5) {
+    label(mut v, value, color, size, ui.FACE_MONO)
+}
+
+priv fn heading(mut v: ui.View<Action>, title: str, size: f32 = 15.0) {
+    label(mut v, title, INK, size, ui.FACE_SEMIBOLD)
+}
+
+priv fn clipped(value: str, cap: u64) -> str {
+    if value.len() <= cap { return value.clone() }
+    if cap < 2 { return "…" }
+    let at = value.floor_char_boundary(cap - 1)
+    "${value[0..at]}…"
+}
+
+// Keep a single line intact at narrow widths. Ask the same host that shapes
+// the text, so proportional type, wide glyphs and emoji get their actual size.
+priv fn fit(mut v: ui.View<Action>, value: str, width: f32, font: ui.Font) -> str {
+    if width <= 1.0 { return "" }
+    let line = clipped(value, 2048).replace("\n", " ").replace("\r", "")
+    if v.measure_text(line, font) <= width { return line }
+    let left: u64 = 0
+    let right = line.len()
+    while left < right {
+        let mid = (left + right + 1) / 2
+        let end = line.floor_char_boundary(mid)
+        if v.measure_text("${line[0..end]}…", font) <= width { left = mid }
+        else { right = mid - 1 }
+    }
+    "${line[0..line.floor_char_boundary(left)]}…"
+}
+
+priv fn flex(mut v: ui.View<Action>, key: str, value: str, width: f32, color: u32 = BODY,
+    size: f32 = 13.0, face: u8 = ui.FACE_REGULAR) {
+    let str = fit(mut v, value, width, ui.Font.sized(size, face))
+    v.text_box(key, str, .Fill, fixed(size + 6.0), ink(mut v, color, size, face))
+}
+
+priv fn row(mut v: ui.View<Action>, key: str, gap: f32 = 6.0) -> ui.Group {
+    v.open_row(key, ui.Box { gap, align: .Center })
+}
+
+priv fn rule(mut v: ui.View<Action>, key: str, vertical: bool = false) {
+    let w: ui.Sizing = if vertical { fixed(1.0) } else { .Fill }
+    let h: ui.Sizing = if vertical { .Fill } else { fixed(1.0) }
+    v.rect(key, ui.Box { w, h, style: surface(mut v, EDGE) })
+}
+
+@derive(Copy)
+priv enum ButtonStyle { Normal, Quiet, Active, Primary, Danger, Link, Selected }
+
+priv fn button(mut v: ui.View<Action>, key: str, title: str, move action: Action, kind: ButtonStyle = .Normal,
+    size: f32 = 12.0, h: f32 = 27.0, x: f32 = 9.0) {
+    let bg = match kind {
+        .Primary => rgb(GREEN)
+        .Active => rgb(ACTIVE)
+        .Normal => rgb(RAISED)
+        .Selected => rgb(EDGE)
+        .Danger => rgb(0x40222b)
+        _ => ui.Color.clear()
+    }
+    let fg = match kind {
+        .Primary => BACK
+        .Active | .Link => BLUE
+        .Danger => RED
+        .Quiet => MUTED
+        _ => INK
+    }
+    let hover = match kind { .Primary => 0x85f5b6, .Danger => 0x5a2934, _ => HOVER }
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(x, (h - size - 3.0) * 0.5), radius: 6.0, bg: .Some(bg), hover_bg: .Some(rgb(hover))
+        pressed_bg: .Some(rgb(if kind is .Primary { 0x45b87d } else { EDGE }))
+        color: .Some(rgb(fg)), font: ui.Font.aligned(size, ui.FACE_MEDIUM, .Center)
+    })
+    v.button_box(key, title, .Hug, fixed(h), style, move action)
+}
+
+priv fn small(mut v: ui.View<Action>, key: str, title: str, move action: Action, kind: ButtonStyle = .Quiet) {
+    button(mut v, key, title, move action, kind, 11.5, 23.0, 6.0)
+}
+
+priv fn choice(mut v: ui.View<Action>, key: str, title: str, selected: bool, move action: Action) {
+    button(mut v, key, title, move action, if selected { .Active } else { .Quiet }, 12.0, 26.0, 8.0)
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+priv fn check_button(mut v: ui.View<Action>, key: str, title: str, checked: bool, move action: Action) {
+    let group = v.open_row(key, ui.Box { w: .Hug, h: fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) })
+    v.on_click(move action)
+    v.describe_switch(checked)
+    let box = v.open_col("box", ui.Box {
+        w: fixed(15.0), h: fixed(15.0), align: .Center, justify: .Center
+        style: surface(mut v, if checked { GREEN } else { BACK }, 4.0, if checked { GREEN } else { DIM })
+    })
+    if checked { tick(mut v, BACK) }
+    v.end(move box)
+    label(mut v, title, if checked { INK } else { BODY }, 12.0)
+    v.end(move group)
+}
+
+priv fn edit(mut v: ui.View<Action>, name: str, title: str, value: str, width: ui.Sizing = .Fill, monospace: bool = false) {
+    let font = ui.Font.sized(12.5, if monospace { ui.FACE_MONO } else { ui.FACE_REGULAR })
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(BACK)), border: .Some(rgb(EDGE)), border_w: 1.0, radius: 6.0, color: .Some(rgb(INK))
+        pressed_border: .Some(rgb(BLUE)), hover_border: .Some(rgb(DIM)), pad: ui.Insets.xy(9.0, 6.5), font
+    })
+    v.field(name, title, value, ui.FieldSpec { w: width, h: fixed(30.0), style }) { move next =>
+        Action.Edit { name: name.clone(), value: move next }
+    }
+}
+
+priv fn status_color(status: str) -> u32 {
+    match status {
+        "passed" => GREEN
+        "failed" | "timedOut" | "timedout" | "error" | "stderr" => RED
+        "running" | "testudo" | "adapter" | "info" => BLUE
+        "skipped" | "warning" | "warn" | "interrupted" => GOLD
+        _ => MUTED
+    }
+}
+
+priv fn status_label(status: str) -> str {
+    match status {
+        "failed" => "Failed"
+        "timedOut" | "timedout" => "Timed out"
+        "passed" => "Passed"
+        "running" => "Running"
+        "pending" => "Queued"
+        "interrupted" | "killed" => "Stopped"
+        "skipped" => "Skipped"
+        _ => "Closed"
+    }
+}
+
+priv fn badge(mut v: ui.View<Action>, key: str, title: str, color: u32) {
+    let badge = v.open_row(key, ui.Box {
+        w: .Hug, h: fixed(20.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0)
+        style: v.style(ui.Style { bg: .Some(rgb(color).with_alpha(0.12)), radius: 5.0 })
+    })
+    label(mut v, title, color, 11.0, ui.FACE_MEDIUM)
+    v.end(move badge)
+}
+
+priv fn status_badge(mut v: ui.View<Action>, status: str) {
+    badge(mut v, "status", status_label(status), status_color(status))
+}
+
+priv fn duration(ms: f64) -> str {
+    if ms < 1000.0 { return "${decimal(ms, 0)}ms" }
+    "${decimal(ms / 1000.0, 2)}s"
+}
+
+priv fn clock_time(ms: f64, offset: i64) -> str {
+    if !(ms > 0.0 && ms < 9.0e12) { return "—" }
+    let t = std.time.Timestamp { ns: (ms * 1000000.0).to_i64() }
+    std.time.format_civil(std.time.at_offset(t, offset), "%m-%d %T")
+}
+
+priv fn age(ms: f64) -> str {
+    if ms < 60000.0 { return "just now" }
+    if ms < 3600000.0 { return "${(ms / 60000.0).to_u64()}m ago" }
+    if ms < 86400000.0 { return "${(ms / 3600000.0).to_u64()}h ago" }
+    "${(ms / 86400000.0).to_u64()}d ago"
+}
+
+priv fn blank(mut v: ui.View<Action>, title: str, desc: str) {
+    let wrap = v.open_col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.all(12.0) })
+    heading(mut v, title, 17.0)
+    if !desc.is_empty() { label(mut v, desc, MUTED, 13.0) }
+    v.end(move wrap)
+}
+
+priv fn stroke(mut c: ui.canvas.Ctx, x: f32, y: f32, x2: f32, y2: f32, color: u32, width: f32) {
+    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x2, y2), ui.canvas.StrokeStyle { ink: rgb(color), width })
+}
+
+priv fn tick(mut v: ui.View<Action>, color: u32) {
+    v.canvas("tick", ui.Size { w: 12.0, h: 12.0 }) { mut c, _ =>
+        stroke(mut c, 1.0, 6.0, 4.8, 9.5, color, 1.7)
+        stroke(mut c, 3.8, 9.5, 11.0, 2.4, color, 1.7)
+    }
+}
+
+// The default Linux sans face may lack the media-control symbols.
+priv fn play_button(mut v: ui.View<Action>, key: str, description: str, playing: bool, primary: bool, move action: Action) {
+    let bg = if primary { GREEN } else { RAISED }
+    let fg = if primary { BACK } else { INK }
+    let group = v.open_row(key, ui.Box {
+        w: fixed(26.0), h: fixed(25.0), align: .Center, justify: .Center
+        style: v.style(ui.Style {
+            bg: .Some(rgb(bg)), hover_bg: .Some(rgb(if primary { 0x85f5b6 } else { EDGE }))
+            pressed_bg: .Some(rgb(if primary { 0x45b87d } else { HOVER })), radius: 6.0
+        })
+    })
+    v.on_click(move action)
+    v.describe(0, description)
+    v.canvas("symbol", ui.Size { w: 12.0, h: 12.0 }) { mut c, _ =>
+        if playing {
+            stroke(mut c, 3.5, 1.0, 3.5, 11.0, fg, 2.5)
+            stroke(mut c, 8.5, 1.0, 8.5, 11.0, fg, 2.5)
+        } else {
+            for i in 0..9 {
+                let x = i.to_f32() + 2.5
+                let y = 1.0 + i.to_f32() * 0.5
+                stroke(mut c, x, y, x, 12.0 - y, fg, 1.3)
+            }
+        }
+    }
+    v.end(move group)
+}
+
+priv fn pages(mut v: ui.View<Action>, current: u64, total: u64, grid: bool) {
+    if total <= 1 { return }
+    if current > 0 {
+        small(mut v, "prev", "‹", if grid { .GridPage(current - 1) } else { .Table(.Page(current - 1)) }, .Normal)
+    }
+    mono(mut v, "${current + 1}/$total", MUTED, 11.0)
+    if current + 1 < total {
+        small(mut v, "next", "›", if grid { .GridPage(current + 1) } else { .Table(.Page(current + 1)) }, .Normal)
+    }
+}

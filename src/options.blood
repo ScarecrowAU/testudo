@@ -1,0 +1,311 @@
+// The argv vector is authoritative. Edit only the spans a structured field
+// owns, leaving values which look like flags and the positional tail intact.
+namespace testudo
+
+priv const GREP_START: str = r"/(?:^|\s)(?:"
+priv const GREP_END: str = r")(?=\s|$)/"
+
+pub struct Argument {
+    name: str
+    value: str
+    start: u64
+    end: u64
+    incomplete: bool = false
+}
+
+priv fn canonical(name: str) -> str from {} {
+    match name {
+        "--max-workers" => "--maxWorkers"
+        "--test-timeout" => "--testTimeout"
+        "--hook-timeout" => "--hookTimeout"
+        "-j" => "--workers"
+        "-g" => "--grep"
+        _ => name.clone()
+    }
+}
+
+priv fn vitest_scalar(name: str) -> bool {
+    match name {
+        "--maxWorkers" | "--retry" | "--testTimeout" | "--hookTimeout" | "--bail" => true
+        _ => false
+    }
+}
+
+priv fn takes_value(kind: str, name: str) -> bool {
+    if kind == "vitest" {
+        return vitest_scalar(name) || match name {
+            "-c" | "--config" | "-t" | "--testNamePattern" | "--test-name-pattern" | "--project" | "--reporter" |
+            "--root" | "-r" | "--dir" | "--mode" | "--environment" | "--pool" | "--shard" | "--outputFile" |
+            "--exclude" | "--configLoader" | "--teardownTimeout" | "--slowTestThreshold" | "--sequence.seed" => true
+            _ => false
+        }
+    }
+    kind == "playwright" && match name {
+        "--add-reporter" | "--browser" | "-c" | "--config" | "--grep" | "-G" | "--grep-invert" |
+        "--global-timeout" | "--workers" | "--last-failed-file" | "--max-failures" | "--output" |
+        "--project" | "--repeat-each" | "--reporter" | "--retries" | "--run-agents" | "--shard" |
+        "--test-list" | "--test-list-invert" | "--timeout" | "--trace" | "--tsconfig" | "--ui-host" |
+        "--ui-port" | "--update-source-method" => true
+        _ => false
+    }
+}
+
+priv fn split_at_dash(args: Vec<str>) -> u64 {
+    for i in 0..args.len() { if args[i] == "--" { return i } }
+    args.len()
+}
+
+priv fn options(kind: str, args: Vec<str>) -> Vec<Argument> {
+    let result: Vec<Argument> = []
+    let stop = split_at_dash(args)
+    let i: u64 = 0
+    while i < stop {
+        let word = args[i].clone()
+        let eq = word.find("=") ?? word.len()
+        let a = Argument { name: canonical(word[0..eq].clone()), value: "", start: i, end: i + 1 }
+        if kind == "playwright" && word == "-x" {
+            a.name = "--max-failures"
+            a.value = "1"
+        } else if kind == "playwright" && word.len() > 2 &&
+            (word.starts_with("-j") || word.starts_with("-g") || word.starts_with("-G")) {
+            a.name = canonical(word[0..2].clone())
+            let start: u64 = if word.byte(2) == '=' { 3 } else { 2 }
+            a.value = word[start..word.len()].clone()
+        } else if eq < word.len() {
+            a.value = word[eq + 1..word.len()].clone()
+        } else if takes_value(kind, a.name) {
+            if a.end < stop {
+                a.value = args[a.end].clone()
+                a.end += 1
+            } else {
+                a.incomplete = true
+            }
+        }
+        i = a.end
+        result.push(move a)
+    }
+    result
+}
+
+priv fn has_option(opts: Vec<Argument>, name: str) -> bool {
+    for option in opts { if option.name == name { return true } }
+    false
+}
+
+priv fn option_value(opts: Vec<Argument>, name: str) -> str {
+    for i in 0..opts.len() {
+        let index = opts.len() - i - 1
+        if opts[index].name == name { return opts[index].value.clone() }
+    }
+    ""
+}
+
+priv fn validate_options(opts: Vec<Argument>, prefix: str = "") fails { Error } {
+    for o in opts {
+        if o.incomplete { fail Error { message: "$prefix${o.name} requires a value." } }
+    }
+}
+
+priv fn extend_args(mut dest: Vec<str>, src: Vec<str>, start: u64, end: u64) {
+    for i in start..end { dest.push(src[i].clone()) }
+}
+
+// Single-test launches replace selectors from both argv sources. A flag's
+// operand belongs to its span even if it looks like a filename or another flag.
+priv fn without_selectors(kind: str, args: Vec<str>) -> Vec<str> fails { Error } {
+    let opts = options(kind, args)
+    validate_options(opts)?
+    let result: Vec<str> = []
+    for opt in opts {
+        if !opt.name.starts_with("-") { continue }
+        match opt.name {
+            "--project" | "--shard" | "--last-failed" | "--test-list" | "--test-list-invert" |
+            "--only-changed" | "--changed" | "--related" | "--repeat-each" => continue
+            _ => extend_args(mut result, args, opt.start, opt.end)
+        }
+    }
+    result
+}
+
+priv fn merge_args(kind: str, project: Vec<str>, user: Vec<str>) -> Vec<str> fails { Error } {
+    let project_opts = options(kind, project)
+    let user_opts = options(kind, user)
+    validate_options(project_opts, ".testudo/config.json: ")?
+    validate_options(user_opts)?
+    if kind == "playwright" && has_option(project_opts, "--grep") && has_option(user_opts, "--grep") {
+        fail Error { message: "Conflicting grep filters. Remove the grep from .testudo/config.json or the run arguments." }
+    }
+    let result: Vec<str> = []
+    for o in project_opts {
+        if kind == "vitest" && vitest_scalar(o.name) && has_option(user_opts, o.name) { continue }
+        extend_args(mut result, project, o.start, o.end)
+    }
+    let split = split_at_dash(project)
+    if split == project.len() {
+        extend_args(mut result, user, 0, user.len())
+    } else {
+        let end = split_at_dash(user)
+        extend_args(mut result, user, 0, end)
+        extend_args(mut result, project, split, project.len())
+        if end < user.len() { extend_args(mut result, user, end + 1, user.len()) }
+    }
+    result
+}
+
+// Shell-style quoting for the editor only. No environment or command
+// expansion: every word goes directly into the child process argument list.
+priv fn words(raw: str) -> Vec<str> fails { Error } {
+    let result: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let mode: u8 = 0
+    let started = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        i += 1
+        if mode == 0 && (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if started {
+                result.push(word.to_str() ?? "")
+                word.clear()
+                started = false
+            }
+        } else if mode == 0 && c == '#' && !started {
+            while i < raw.len() && raw.byte(i) != '\n' { i += 1 }
+        } else if c == '\\' && mode != '\'' {
+            if i == raw.len() { fail Error { message: "Trailing escape in extra arguments." } }
+            let next = raw.byte(i)
+            i += 1
+            if next == '\n' { continue }
+            if mode == '"' && next != '"' && next != '$' && next != '\\' && next != '`' { word.push_byte(c) }
+            word.push_byte(next)
+            started = true
+        } else if mode == 0 && (c == '\'' || c == '"') {
+            mode = c
+            started = true
+        } else if c == mode && mode != 0 {
+            mode = 0
+        } else {
+            if c == 0 { fail Error { message: "Invalid NUL in extra arguments." } }
+            word.push_byte(c)
+            started = true
+        }
+    }
+    if mode != 0 { fail Error { message: "Unclosed quote in extra arguments." } }
+    if started { result.push(word.to_str() ?? "") }
+    result
+}
+
+priv fn format_args(args: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for arg in args {
+        if arg.starts_with("--grep=") { parts.push("--grep=${quote(arg[7..arg.len()].clone())}") }
+        else { parts.push(quote(arg)) }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn runner_fields(kind: str) -> Vec<str> {
+    if kind == "playwright" { return ["--workers", "--retries", "--timeout", "--repeat-each", "--max-failures"] }
+    ["--maxWorkers", "--retry", "--testTimeout", "--hookTimeout", "--bail"]
+}
+
+priv fn validate_draft(kind: str, args: Vec<str>) fails { Error } {
+    let opts = options(kind, args)
+    validate_options(opts)?
+    let fields = runner_fields(kind)
+    for o in opts {
+        if !fields.contains(o.name) { continue }
+        let workers = o.name == fields[0]
+        let percent = workers && o.value.ends_with("%")
+        let raw = if percent { o.value[0..o.value.len() - 1].clone() } else { o.value.clone() }
+        let n = std.num.parse_u64(raw) ?? std.u64.MAX
+        if n > 4294967295 || (percent && n > 100) || (n == 0 && (workers || o.name == "--repeat-each")) {
+            let expects = if workers { "a positive count or 1% to 100%" }
+                else if o.name == "--repeat-each" { "a positive count" } else { "a non-negative whole number" }
+            fail Error { message: "${o.name} needs $expects." }
+        }
+    }
+}
+
+priv fn edit_arg(kind: str, args: Vec<str>, name: str, value: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let stop = split_at_dash(args)
+    let new_value = value.trim()
+    let inserted = new_value.is_empty()
+    for o in options(kind, args) {
+        let trailing = o.name == "--grep" && o.end == stop
+        if !inserted && name != "--grep" && (name == o.name || trailing) {
+            result.push("$name=$new_value")
+            inserted = true
+        }
+        if o.name != name { extend_args(mut result, args, o.start, o.end) }
+    }
+    if !inserted { result.push("$name=$new_value") }
+    extend_args(mut result, args, stop, args.len())
+    result
+}
+
+priv fn regex_literal(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 128 && r"\.^$|?*+()[]{}".contains(s[i..i + 1]) { b.push_byte('\\') }
+        b.push_byte(c)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn tag_filter(tags: Vec<str>, selected: Set<str>) -> str {
+    let literals: Vec<str> = []
+    for tag in tags {
+        if selected.contains(tag) { literals.push(regex_literal(tag)) }
+    }
+    if literals.is_empty() { return "" }
+    "$GREP_START${std.text.join(literals, "|")}$GREP_END"
+}
+
+priv fn selected_tags(tags: Vec<str>, args: Vec<str>) -> Option<Set<str>> {
+    let opts = options("playwright", args)
+    let selected: Set<str> = Set.new()
+    let found = false
+    for o in opts {
+        if o.incomplete { return .None }
+        if o.name != "--grep" { continue }
+        if found || !o.value.starts_with(GREP_START) || !o.value.ends_with(GREP_END) { return .None }
+        found = true
+        let known: Map<str, str> = Map.new()
+        for t in tags { known.insert(regex_literal(t), t.clone()) }
+        let end = o.value.len() - GREP_END.len()
+        let start = GREP_START.len()
+        if end <= start { return .None }
+        let escaped = false
+        for i in start..=end {
+            let c = o.value.byte(i)
+            if i == end || (c == '|' && !escaped) {
+                let .Some(t) = known.lookup(o.value[start..i].clone()) else { return .None }
+                let _ = selected.insert(move t)
+                start = i + 1
+            }
+            escaped = c == '\\' && !escaped
+        }
+    }
+    .Some(move selected)
+}
+
+priv fn tag_list_args(args: Vec<str>, reporter: str) -> Vec<str> fails { Error } {
+    let opts = options("playwright", args)
+    validate_options(opts)?
+    if has_option(opts, "--grep") {
+        fail Error { message: "Custom grep active in .testudo/config.json. Remove the project grep and retry to select tags." }
+    }
+    for name in ["--ui", "--ui-host", "--ui-port"] {
+        if has_option(opts, name) { fail Error { message: "Remove Playwright UI mode options before listing tags." } }
+    }
+    let end = split_at_dash(args)
+    if end == 0 || args[0] != "test" { fail Error { message: "Expected Playwright test arguments." } }
+    let result: Vec<str> = ["test", "--list"]
+    extend_args(mut result, args, 1, end)
+    result.push("--reporter=$reporter")
+    extend_args(mut result, args, end, args.len())
+    result
+}

@@ -1,0 +1,64 @@
+namespace testudo
+
+priv fn solid(w: u32, h: u32, pixel: u32) -> image.Image {
+    let b = std.bytes.Bytes.new()
+    for _i in 0..w.to_u64() * h.to_u64() { b.push_u32_le(pixel) }
+    image.Image { w, h, pixels: b.into_vec() }
+}
+
+test "inclusive decimal percentage, exact matching by default and unmatched edges" {
+    assert within(10, 10000, 0.1)
+    assert within(29, 10000, 0.29)
+    assert !within(29, 10000, 0.2899999999999999)
+    assert within(1, 32000000, 3.125e-6)
+    assert !within(1, 32000000, 3.124e-6)
+    assert !within(1, 32000000, 1.0e-99)
+    let a = solid(320, 80, 0)
+    let b = a.clone()
+    for x in 0..25 { b.pixels[4 * x] = 1 }
+    let p = Policy { limit: 0.1 }
+    assert compare_pixels(a, b, p)?.passed
+    assert !compare_pixels(a, b, Policy {})?.passed
+    b.pixels[103] = 1
+    assert !compare_pixels(a, b, p)?.passed
+    let diff = compare_pixels(a, solid(321, 80, 0), Policy { limit: 100.0 })?
+    assert !diff.passed && diff.summary.contains("counted 80/25680")
+}
+
+test "neutral axis, opacity and solid edges" {
+    assert colour_distance(0xff000000, 0xffffffff) == 1.0
+    assert colour_distance(0, 255) == 0.0
+    let left = solid(8, 8, 0xffffffff)
+    for y in 0..8 {
+        for x in 0..4 {
+            let i = 4 * (y * 8 + x)
+            for channel in 0..3 { left.pixels[i + channel] = 0 }
+        }
+    }
+    let right = left.clone()
+    for y in 0..8 {
+        for channel in 0..3 { right.pixels[4 * (y * 8 + 4) + channel] = 0 }
+    }
+    for limit in [0.0f64, 0.999, 1.0] {
+        let d = compare_pixels(left, right, Policy { aa: true, threshold: limit })?
+        assert d.passed == (limit == 1.0)
+        assert d.mask.pixels[16] == (if d.passed { COLOUR } else { COUNTED })
+    }
+}
+
+test "mask categories are exclusive, symmetric and stable through PNG round trip" {
+    let a = solid(7, 7, 0xff0000ff)
+    for y in 0..7 { for x in 0..3 { a.pixels[4 * (7 * y + x)] = 0 } }
+    let b = a.clone()
+    b.pixels[4 * 24] = 250
+    b.pixels[4 * 33] = 250
+    b.pixels[4 * 40 + 3] = 0
+    let p = Policy { threshold: colour_distance(pixel(a, 5, 4), pixel(b, 5, 4)), aa: true }
+    let diff = compare_pixels(a, b, p)?
+    assert diff.mask.pixels == compare_pixels(b, a, p)?.mask.pixels
+    assert diff.mask.pixels[4 * 24] == SMOOTHED && diff.mask.pixels[4 * 33] == COLOUR
+    assert diff.mask.pixels[4 * 40] == COUNTED
+    assert png(png_bytes(diff.mask)?)?.pixels == diff.mask.pixels
+    assert png(png_bytes(b)?)?.pixels == b.pixels
+    assert (try png("not an image")).is_err()
+}

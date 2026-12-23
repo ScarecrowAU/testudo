@@ -1,0 +1,64 @@
+namespace testudo
+
+pub struct Worktree { path: str, label: str }
+pub struct Worktrees { items: Vec<Worktree> = [], current: u64 = 0, sub: str = "" }
+
+pub fn Worktrees.folder(w: Worktrees, i: u64) -> str {
+    if i >= w.items.len() { return "" }
+    if w.sub.is_empty() { return w.items[i].path.clone() }
+    join(w.items[i].path, w.sub)
+}
+
+// The project field shows the path in the main checkout. Preserve the
+// selected branch by path when Git reorders the list on a rescan. An
+// explicitly entered linked worktree always takes precedence.
+pub fn Worktrees.reselect(mut w: Worktrees, previous: Worktrees) {
+    if w.items.is_empty() || w.current != 0 || previous.current == 0 ||
+        w.items[0].path != previous.items[0].path { return }
+    for i in 1..w.items.len() {
+        if w.items[i].path == previous.items[previous.current].path { w.current = i; return }
+    }
+}
+
+priv fn parse_worktrees(dir: str, raw: str) -> Worktrees {
+    let w = Worktrees {}
+    let longest: u64 = 0
+    for block in raw.split("\n\n") {
+        let path = ""
+        let label = "detached"
+        let skip = false
+        for line in block.lines() {
+            if line.starts_with("worktree ") { path = line[9..line.len()].clone() }
+            if line.starts_with("HEAD ") {
+                let end = line.floor_char_boundary(std.num.min(12, line.len()))
+                label = "detached ${line[5..end]}"
+            }
+            if line.starts_with("branch ") {
+                let branch = line[7..line.len()].clone()
+                label = branch.strip_prefix("refs/heads/") ?? branch.clone()
+            }
+            if line == "bare" || line == "prunable" || line.starts_with("prunable ") { skip = true }
+        }
+        if path.is_empty() || skip { continue }
+        if path.len() > longest && under(path, dir) {
+            longest = path.len()
+            w.current = w.items.len()
+            w.sub = if path == dir { "" } else { std.path.relative(path, dir) }
+        }
+        w.items.push(Worktree { path, label })
+    }
+    if longest > 0 && w.items.len() > 1 { w } else { Worktrees {} }
+}
+
+priv fn worktrees(dir: str) -> Worktrees needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", dir.clone(), "worktree", "list", "--porcelain"]
+    let vars = host_vars()
+    let _ = vars.remove("GIT_DIR")
+    let _ = vars.remove("GIT_WORK_TREE")
+    cmd.env = .Some(child_vars(vars))
+    cmd.timeout_ns = 5000000000
+    let output = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return Worktrees {} }
+    if output.status != .Code(0) { return Worktrees {} }
+    parse_worktrees(dir, output.stdout)
+}

@@ -1,0 +1,91 @@
+// Local HTML reviews retain the recorded verdict. Exploratory comparisons
+// load relative image paths so that pruning also removes those images.
+namespace testudo
+
+@derive(std.Json)
+priv struct Source {
+    label: str
+    time: Option<f64> = .None
+    summary: str = ""
+    image: str = ""
+    mask: str = ""
+}
+
+@derive(std.Json)
+priv struct Review {
+    story: str
+    attempt: u64
+    run: str
+    recorded: Vec<str>
+    actual: str = ""
+    environment: str = ""
+    sources: Vec<Source> = []
+    originals: u64 = 0
+}
+
+pub struct Artifact { id: str, summary: str }
+
+priv fn prior_source(data: str, p: Prior, img: image.Image, policy: Policy) -> Source needs { std.sys.Fs } fails { Error } {
+    let label = "${p.run} · ${p.status} · ${img.w}×${img.h}"
+    let file = join(visual_folder(data, p.run, p.artifact), "actual.png")
+    let reference = png(read_bytes(file) ?? []) catch {
+        Error { .. } => return Source { label: "$label · unavailable", time: .Some(p.start) }
+    }
+    let diff = compare_pixels(reference, img, policy)?
+    let path = "../../${sanitize(p.run)}/frames/visual-${sanitize(p.artifact)}/actual.png"
+    Source { label, time: .Some(p.start), summary: diff.summary.clone(), image: path, mask: std.enc.base64_str(png_bytes(diff.mask)?, .Standard) }
+}
+
+priv fn review_entry(store: Store, run: str, item: Artifact, attempt: u64) -> Review needs { SQLite, std.sys.Fs } fails { Error } {
+    if item.id.starts_with("error-") {
+        return Review { story: item.summary.split(" · ")[0].clone(), attempt, run: run.clone(), recorded: [item.summary.clone()] }
+    }
+    let dir = visual_folder(store.data, run, item.id)
+    let raw = read_text(join(dir, "snapshot.json")) catch {
+        Error { .. } => fail Error { message: "Visual comparison unavailable: recording expired or missing" }
+    }
+    let snap: Snapshot = std.json.decode(raw) catch { _ => fail Error { message: "Invalid visual snapshot" } }
+    let prefix = "visual-${sanitize(item.id)}/"
+    let actual = png(read_bytes(join(dir, "actual.png"))?)?
+    let sources: Vec<Source> = []
+    for pair in snap.pairs {
+        if !safe_id(pair.mask) || !safe_id(pair.image) { fail Error { message: "Invalid category mask or image" } }
+        let mask = std.enc.base64_str(read_bytes(join(dir, pair.mask))?, .Standard)
+        sources.push(Source { label: pair.label.clone(), summary: pair.summary.clone(), image: "$prefix${pair.image}", mask })
+    }
+    let originals = sources.len()
+    let policy = policy_for(field(snap.capture, "comparison"), "previous")?
+    for prior in visual_history(store.db, snap.identity, run, false)? {
+        sources.push(prior_source(store.data, prior, actual, policy)?)
+    }
+    Review {
+        story: text(snap.capture, "story"), attempt: uint(snap.capture, "attempt"), run: run.clone()
+        recorded: snap.messages.clone(), actual: "${prefix}actual.png", environment: text(snap.capture, "environment")
+        sources, originals
+    }
+}
+
+priv fn report(store: Store, run: str, artifacts: Vec<Artifact>, template: str = REVIEW_HTML) -> str needs { SQLite, std.sys.Fs } fails { Error } {
+    if artifacts.is_empty() { fail Error { message: "No captures" } }
+    let list: Vec<Review> = []
+    for item in artifacts { list.push(review_entry(store, run, item, list.len() + 1)?) }
+    let root = frames_folder(store.data, run)
+    mkdir(root)?
+    let file = join(root, "review-${sanitize(artifacts[artifacts.len() - 1].id)}.html")
+    let data = std.json.encode(list).replace("<", "\\u003c")
+    write_text(file, template.replace("/*CAPTURES*/", data))?
+    file
+}
+
+priv fn visual_groups(store: Store, run: str) -> Map<str, Vec<Artifact>> needs { SQLite } fails { Error } {
+    let groups: Map<str, Vec<Artifact>> = Map.new()
+    for row in store.db.rows("""
+        SELECT json_extract(json,'$.testId'),json_extract(json,'$.artifact'),json_extract(json,'$.summary')
+        FROM events WHERE run_id=? AND json_extract(json,'$.type')='visualComparison' ORDER BY seq
+        """, [run.clone()])? {
+        let group = groups.remove(row[0]) ?? []
+        group.push(Artifact { id: row[1].clone(), summary: row[2].clone() })
+        groups.insert(row[0].clone(), move group)
+    }
+    groups
+}

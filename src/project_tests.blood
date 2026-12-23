@@ -1,0 +1,108 @@
+namespace testudo
+
+test "JSON5 defaults and local overrides apply in order" {
+    provide { SQLite, std.sys.MemFs } {
+        mkdir("/repo/apps/web")?
+        write_text("/repo/.env", "export FOO='one'\nK=2 # value\nMSG=\"abc\\ndef\"")?
+        let p = Project.parse("/repo", """
+        {
+            // Project-wide rules can follow local ones.
+            rules: [
+                {path:'./apps/*/', env_file:'.env', env:{ K:true }, args:['--local']},
+                {path:'apps/**', runner:['Playwright'], args:['--pw']},
+                {env:{FOO:3, PORT:3000}, args:['--global']},
+                {path:'apps/web', runner:'vitest', args:['--last'], replaceGlobalArgs:true},
+            ],
+        }
+        """)?
+        let cfg = p.resolve("playwright", "/repo/apps/web")?
+        assert cfg.args == ["--global", "--local", "--pw"]
+        assert cfg.vars.get("K")? == "true"
+        assert cfg.vars.get("MSG")? == "abc\ndef"
+        assert cfg.vars.get("PORT")? == "3000"
+        assert cfg.vars.get("FOO")? == "one"
+        assert p.resolve("vitest", "/repo/apps/web")?.args == ["--local", "--last"]
+        assert p.resolve("playwright", "/repo/apps/web/e2e")?.args == ["--global", "--pw"]
+        assert p.resolve("vitest", "/other/apps/web")?.args == ["--global"]
+        std.sys.Fs.remove("/repo/.env")?
+        assert (try p.resolve("vitest", "/repo/apps/web")).is_err()
+    }
+}
+
+test "path rules match brace alternatives, classes and whole directories relative to the scan root" {
+    provide { SQLite, std.sys.MemFs } {
+        let p = Project.parse("/repo", """
+            {rules:[
+                {path:'apps/{web,admin}', env:{PORT:8080}, args:['--ui']},
+                {path:'{apps/web,services/api}/**/v[12]', args:['--versioned']},
+                {path:'**/admin', args:['--admin']},
+                {path:'apps/*/test?', args:['--test']},
+            ]}
+            """)?
+        assert p.resolve("vitest", "/repo/apps/web")?.vars.get("PORT")? == "8080"
+        assert p.resolve("vitest", "/repo/apps/admin")?.args == ["--ui", "--admin"]
+        assert p.resolve("vitest", "/repo/apps/web/v1")?.args == ["--versioned"]
+        assert p.resolve("vitest", "/repo/services/api/other/v2")?.args == ["--versioned"]
+        assert p.resolve("vitest", "/repo/admin")?.args == ["--admin"]
+        assert p.resolve("vitest", "/repo/apps/suite/test3")?.args == ["--test"]
+        assert p.resolve("vitest", "/repo/apps/suite/a/test3")?.args.is_empty()
+        assert p.resolve("vitest", "/repo/apps/Web")?.args.is_empty()
+        assert p.resolve("vitest", "/repo/sub/apps/web")?.args.is_empty()
+    }
+}
+
+test "project parser accepts the README example and agrees with the published schema fixtures" {
+    provide { std.sys.Host, SQLite } {
+        let cases = json(read_text("schemas/testudo-config.cases.json")?)?
+        let example = read_text("README.md")?.split("```json5\n").get(1)?.split("```").get(0)?
+        assert Project.parse("/repo", example)?.rules.len() == 2
+        for key in ["valid", "invalid"] {
+            let samples = entries(field(cases, key))
+            assert !samples.is_empty()
+            for sample in samples {
+                assert (try Project.parse("/repo", sample.encode())).is_ok() == (key == "valid")
+            }
+        }
+    }
+}
+
+test "invalid runner rules and tolerances fail at load" {
+    provide { SQLite } {
+        for rule in ["runner:'jest'", "replaceGlobalArgs:true", "pathh:'x'", "path:'a/['", "path:'a/}{'", "path:'a/{b,c'",
+                     "args:[3]", "env:{VAR:{}}", "path:'app', replaceGlobalArgs:true, replace_global_args:false"] {
+            assert (try Project.parse("/repo", "{rules:[{$rule}]}")).is_err()
+        }
+        for bad in ["colourThreshold:1.1", "maxDiffPercent:-1", "ignoreAntialiasing:1", "maxDiffPercent:101", "maxDiffPercent:null"] {
+            assert (try Project.parse("/repo", "{rules:[{storybook:{comparison:{design:{$bad}}}}]}")).is_err()
+        }
+    }
+}
+
+test "merge Storybook rules per id and policy field" {
+    provide { SQLite, std.sys.MemFs } {
+        let p = Project.parse("/repo", """
+        {rules:[
+            {path:'ui',storybook:{references:{button:'b.png'},compareToPrevious:{button:false},comparison:{design:{maxDiffPercent:0}}}},
+            {runner:'vitest',storybook:{references:{button:'a.png',icon:'i.png'},compareToPrevious:{button:true},comparison:{design:{maxDiffPercent:1,ignoreAntialiasing:true}}}}
+        ]}
+        """)?
+        let v = json(p.resolve("vitest", "/repo/ui")?.visuals)?
+        let rules = field(v, "rules")
+        assert text(v, "root") == "/repo"
+        assert text(field(rules, "references"), "button") == "b.png"
+        assert text(field(rules, "references"), "icon") == "i.png"
+        assert !flag(field(rules, "compareToPrevious"), "button", true)
+        let design = field(field(rules, "comparison"), "design")
+        assert flag(design, "ignoreAntialiasing")
+        assert number(design, "maxDiffPercent", -1.0) == 0.0
+    }
+}
+
+test "settings preserve defaults, round trip and clamp recording limits" {
+    assert settings_from("broken") == Settings {}
+    assert settings_from("{}") == Settings {}
+    let x = Settings { frame_max_px: 1280, frame_rate: 15, recordings_dir: .Some("/rec"), check_updates: false, update_channel: "bleeding-edge", last_project_dir: .Some("/repo") }
+    assert settings_from(std.json.encode(x)) == x
+    let y = settings_from(r#"{"frame_rate":0,"frame_max_px":12}"#)
+    assert y.frame_rate == 1 && y.frame_max_px == 160
+}

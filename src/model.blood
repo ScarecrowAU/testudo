@@ -1,0 +1,379 @@
+// Project wire events onto a run. All times here use the receiver clock,
+// including browser events whose optional `ts` uses another time origin.
+namespace testudo
+
+pub struct Line {
+    at: f64
+    source: str
+    value: str
+}
+
+pub struct Step {
+    id: str
+    at: f64
+    title: str
+    kind: str = ""
+    end: f64 = 0.0
+    error: str = ""
+}
+
+pub struct Case {
+    id: str
+    title: str
+    path: Vec<str> = []
+    file: str = ""
+    line: u64 = 0
+    project: str = ""
+    status: str = "pending"
+    start: f64 = 0.0
+    end: f64 = 0.0
+    duration: f64 = 0.0
+    error: str = ""
+    note: str = ""
+    steps: Vec<Step> = []
+    visuals: Vec<Artifact> = []
+    lines: Vec<Line> = []
+}
+
+pub struct Request {
+    id: str
+    start: f64
+    end: f64 = 0.0
+    url: str
+    method: str
+    kind: str
+    status: u64 = 0
+    error: str = ""
+}
+
+pub struct Page {
+    id: str
+    test_id: str = ""
+    browser: str = ""
+    opened: f64
+    closed: f64 = 0.0
+    url: str = ""
+    navigations: Vec<Line> = []
+    network: Vec<Request> = []
+    console: Vec<Line> = []
+    last: f64 = 0.0
+    count: u64 = 0
+}
+
+pub struct Model {
+    id: str = ""
+    label: str = ""
+    runner: str = ""
+    dir: str = ""
+    root: str = ""
+    config: str = ""
+    selected_test: str = ""
+    // Older runStarted events only recorded the already-merged runner argv.
+    // An explicit empty userArgs must still override the startup defaults.
+    user: Option<Vec<str>> = .None
+    start: f64 = 0.0
+    end: f64 = 0.0
+    status: str = "running"
+    total: u64 = 0
+    tests: Vec<Case> = []
+    pages: Vec<Page> = []
+    lines: Vec<Line> = []
+    priv test_index: Map<str, u64> = Map.new()
+    priv page_index: Map<str, u64> = Map.new()
+}
+
+priv fn failed(status: str) -> bool { status == "failed" || status == "timedOut" || status == "timedout" }
+
+pub fn Model.test_no(m: Model, id: str) -> Option<u64> { m.test_index.lookup(id) }
+pub fn Model.page_no(m: Model, id: str) -> Option<u64> { m.page_index.lookup(id) }
+
+priv fn push_limited<T>(mut rows: Vec<T>, move item: T, cap: u64 = 5000) {
+    if rows.len() >= cap { let _ = rows.try_remove(0) }
+    rows.push(move item)
+}
+
+pub fn Page.url_at(p: Page, at: f64) -> str {
+    let i = p.navigations.len()
+    while i > 0 {
+        i -= 1
+        if p.navigations[i].at <= at { return p.navigations[i].value.clone() }
+    }
+    p.url.clone()
+}
+
+pub fn Model.page_status(m: Model, p: Page) -> str {
+    if p.closed == 0.0 { return "running" }
+    if m.test_no(p.test_id) is .Some(i) { return m.tests[i].status.clone() }
+    if m.end > 0.0 { return m.status.clone() }
+    "closed"
+}
+
+pub fn Case.current(t: Case) -> str {
+    if t.status != "running" { return "" }
+    let i = t.steps.len()
+    while i > 0 {
+        i -= 1
+        if t.steps[i].end == 0.0 { return t.steps[i].title.clone() }
+    }
+    ""
+}
+
+priv fn apply_page(mut p: Page, event: Message, kind: str) {
+    let at = event.at
+    if !event.jpeg.is_empty() { p.last = at; p.count += 1; return }
+    match kind {
+        "pageClosed" => { if p.closed == 0.0 { p.closed = at } }
+        "navigated" => p.navigations.push(Line { at, source: "url", value: text(event.obj, "url") })
+        "console" => push_limited(mut p.console, Line { at, source: text(event.obj, "level"), value: text(event.obj, "text") })
+        "network" => {
+            let id = text(event.obj, "requestId")
+            if text(event.obj, "phase") == "request" {
+                push_limited(mut p.network, Request {
+                    id, start: at, url: text(event.obj, "url"), method: text(event.obj, "method"), kind: text(event.obj, "resourceType")
+                })
+            } else {
+                let i = p.network.len()
+                while i > 0 {
+                    i -= 1
+                    if p.network[i].id != id { continue }
+                    p.network[i].status = uint(event.obj, "status", p.network[i].status)
+                    p.network[i].error = text(event.obj, "error", p.network[i].error)
+                    p.network[i].end = at
+                    break
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn apply_case(mut t: Case, event: Message, kind: str) {
+    let at = event.at
+    match kind {
+        "testBegin" => {
+            // Preserve output emitted during collection. On retry replace
+            // the previous attempt's log and steps but keep visual attempts.
+            if t.status != "pending" { t.lines.clear() }
+            t.status = "running"
+            t.start = at
+            t.end = 0.0
+            t.error = ""
+            t.note = ""
+            t.duration = 0.0
+            t.steps.clear()
+        }
+        "stepBegin" => push_limited(mut t.steps, Step {
+            at, id: text(event.obj, "stepId"), title: text(event.obj, "title"), kind: text(event.obj, "category")
+        })
+        "stepEnd" => {
+            let id = text(event.obj, "stepId")
+            let i = t.steps.len()
+            while i > 0 {
+                i -= 1
+                if t.steps[i].id != id { continue }
+                t.steps[i].error = text(event.obj, "error")
+                t.steps[i].end = at
+                break
+            }
+        }
+        "testEnd" => {
+            t.status = text(event.obj, "status", "failed")
+            t.end = at
+            t.duration = number(event.obj, "durationMs")
+            t.error = text(event.obj, "error")
+            t.note = text(event.obj, "note")
+        }
+        "testOutput" => {
+            let source = text(event.obj, "stream")
+            for value in text(event.obj, "text").lines() {
+                push_limited(mut t.lines, Line { at, source: source.clone(), value: strip_ansi(value) }, 2000)
+            }
+        }
+        "visualComparison" => t.visuals.push(Artifact { id: text(event.obj, "artifact"), summary: text(event.obj, "summary") })
+        _ => ()
+    }
+}
+
+// Reporters do not necessarily send testEnd or pageClosed on cancellation.
+// Old interrupted recordings may also be missing processExited entirely.
+pub fn Model.finish(mut m: Model, at: f64) {
+    m.end = at
+    for p in mut m.pages { if p.closed == 0.0 { p.closed = at } }
+    for t in mut m.tests {
+        if t.status == "pending" { t.status = "skipped"; t.end = at }
+        else if t.status == "running" {
+            t.status = "interrupted"
+            t.end = at
+            t.duration = later(at - t.start, 0.0)
+            for step in mut t.steps { if step.end == 0.0 { step.end = at } }
+        }
+    }
+}
+
+pub fn Model.apply(mut m: Model, event: Message) {
+    let at = event.at
+    if m.id.is_empty() { m.id = event.run.clone(); m.start = at }
+    let kind = text(event.obj, "type")
+    let page = text(event.obj, "pageId")
+    if !page.is_empty() {
+        if kind == "pageOpened" && !m.page_index.contains(page) {
+            m.page_index.insert(page.clone(), m.pages.len())
+            m.pages.push(Page {
+                id: page, test_id: text(event.obj, "testId"), opened: at
+                browser: text(event.obj, "browser"), url: text(event.obj, "url")
+            })
+        } else if m.page_no(page) is .Some(i) { apply_page(mut m.pages[i], event, kind) }
+        return
+    }
+    let id = text(event.obj, "testId")
+    if !id.is_empty() {
+        if (kind == "testBegin" || kind == "testQueued") && !m.test_index.contains(id) {
+            m.test_index.insert(id.clone(), m.tests.len())
+            m.tests.push(Case {
+                id: id.clone(), title: text(event.obj, "title"), path: string_list(field(event.obj, "titlePath")) ?? []
+                file: text(event.obj, "file"), line: uint(event.obj, "line"), project: text(event.obj, "project")
+            })
+        }
+        if m.test_no(id) is .Some(i) { apply_case(mut m.tests[i], event, kind) }
+        return
+    }
+    match kind {
+        "runStarted" => {
+            m.label = text(event.obj, "label")
+            m.runner = text(event.obj, "runner")
+            m.dir = text(event.obj, "cwd")
+            m.root = text(event.obj, "projectRoot")
+            m.config = text(event.obj, "config")
+            m.selected_test = text(event.obj, "selectedTest")
+            m.start = at
+            m.user = (try string_list(field(event.obj, "userArgs"))).ok()
+        }
+        "runBegin" => m.total = uint(event.obj, "totalTests")
+        "runEnd" => m.status = text(event.obj, "status", "failed")
+        "processExited" => {
+            if m.status == "running" { m.status = if uint(event.obj, "code", 1) == 0 { "passed" } else { "failed" } }
+            m.finish(at)
+        }
+        "stdio" => {
+            let value = text(event.obj, "line")
+            let source = if value.starts_with("[testudo]") { "testudo" } else { text(event.obj, "stream") }
+            push_limited(mut m.lines, Line { at, source, value }, 10000)
+        }
+        "adapterLog" => {
+            let value = "[${text(event.obj, "level")}] ${text(event.obj, "message")}"
+            push_limited(mut m.lines, Line { at, source: "adapter", value }, 10000)
+        }
+        _ => ()
+    }
+}
+
+@derive(Copy)
+pub struct Counts {
+    running: u64 = 0
+    pending: u64 = 0
+    passed: u64 = 0
+    failed: u64 = 0
+    skipped: u64 = 0
+}
+
+pub fn Model.counts(m: Model) -> Counts {
+    let totals = Counts {}
+    for t in m.tests {
+        match t.status {
+            "running" => totals.running += 1
+            "pending" => totals.pending += 1
+            "passed" => totals.passed += 1
+            "failed" | "timedOut" => totals.failed += 1
+            _ => totals.skipped += 1
+        }
+    }
+    totals
+}
+
+priv fn order_group(status: str) -> u64 {
+    match status {
+        "running" => 0
+        "pending" => 1
+        "failed" | "timedOut" => 2
+        _ => 3
+    }
+}
+
+@derive(Eq, Ord)
+priv struct OrderedTest { group: u64, title: str, index: u64 }
+
+priv fn test_order(m: Model, hide_completed: bool) -> Vec<OrderedTest> {
+    let rows: Vec<OrderedTest> = []
+    for i in 0..m.tests.len() {
+        let group = order_group(m.tests[i].status)
+        if hide_completed && group == 3 { continue }
+        rows.push(OrderedTest { group, title: std.text.ascii_lower_str(m.tests[i].title), index: i })
+    }
+    rows.sort()
+    rows
+}
+
+pub struct Tile {
+    title: str
+    status: str
+    page: str = ""
+    file: str = ""
+    tests: Vec<u64> = []
+}
+
+priv fn file_status(m: Model, indices: Vec<u64>) -> str {
+    let status = "skipped"
+    for i in indices {
+        let value = m.tests[i].status.clone()
+        if value == "pending" || value == "running" { return "running" }
+        if failed(value) { status = "failed" }
+        else if status != "failed" && value == "interrupted" { status = "interrupted" }
+        else if status == "skipped" && value == "passed" { status = "passed" }
+    }
+    status
+}
+
+priv fn grid_tiles(m: Model, at: f64, hide_completed: bool) -> Vec<Tile> {
+    let tiles: Vec<Tile> = []
+    let paged: Set<str> = Set.new()
+    for page in m.pages {
+        let _ = paged.insert(page.test_id.clone())
+        let status = m.page_status(page)
+        if hide_completed && page.closed > 0.0 && !failed(status) { continue }
+        let title = if m.test_no(page.test_id) is .Some(i) { m.tests[i].title.clone() } else { page.id.clone() }
+        tiles.push(Tile { title, status, page: page.id.clone() })
+    }
+    // Browser-mode Vitest uses a shared page. Node-mode tests use one
+    // terminal per file, including tests that have yet to begin.
+    let vitest = m.runner == "vitest"
+    let groups: Map<str, Vec<u64>> = Map.new()
+    if !(vitest && paged.contains("")) {
+        for i in 0..m.tests.len() {
+            if paged.contains(m.tests[i].id) { continue }
+            if vitest && !m.tests[i].file.is_empty() {
+                let indices = groups.remove(m.tests[i].file) ?? []
+                indices.push(i)
+                groups.insert(m.tests[i].file.clone(), move indices)
+                continue
+            }
+            let status = m.tests[i].status.clone()
+            if status == "pending" || (status == "running" && at < m.tests[i].start + 1000.0) { continue }
+            if hide_completed && order_group(status) == 3 { continue }
+            tiles.push(Tile { title: m.tests[i].title.clone(), status, tests: [i] })
+        }
+    }
+    for file in groups.keys_view() {
+        let .Some(indices) = groups.lookup(file) else { continue }
+        let started = for i in indices { if m.tests[i].status != "pending" { break true } } else { false }
+        if !started { continue }
+        let status = file_status(m, indices)
+        if hide_completed && order_group(status) == 3 { continue }
+        tiles.push(Tile { title: std.path.file_name(file) ?? file.clone(), status, tests: move indices, file: file.clone() })
+    }
+    tiles.sort_by { a, b =>
+        let left = order_group(a.status)
+        let right = order_group(b.status)
+        if left != right { left.cmp(right) } else { std.text.ascii_lower_str(a.title).cmp(std.text.ascii_lower_str(b.title)) }
+    }
+    tiles
+}

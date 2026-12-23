@@ -4,9 +4,9 @@
 
 <p align="center"><em>Watch your tests, not your terminal.</em></p>
 
-Testudo is a native GUI test runner. It runs your test suites, shows live views of the headless browsers they drive, and reports their results. Every run is recorded so you can scrub through it, compare it with earlier runs and spot flaky tests. It uses your project's existing runners and requires no changes to your tests.
+Testudo is a native test runner written in [Blood](https://github.com/anomalyco/blood). It runs your test suites, shows live views of the headless browsers they drive, and reports their results. Every run is recorded so you can scrub through it, compare it with earlier runs and spot flaky tests. It uses your project's existing runners and requires no changes to your tests.
 
-![Testudo running a Playwright suite: three tests running in live browser pages, finished pages beside them, the running tests in the sidebar, a Vitest suite queued behind it and runner output below](docs/screenshots/live.png)
+![Testudo running a Playwright suite: live and finished browser pages, a Vitest suite queued behind it and runner output below](docs/screenshots/live.png)
 
 ## Compatibility
 
@@ -29,7 +29,7 @@ In a git repository with linked worktrees, the directory box shows the main work
 
 If Testudo warns about missing Chromium, open the Playwright suite and click **Copy command**. Run it in a terminal, then click **Scan**. The command uses the suite's own Playwright version, which can require a different Chromium revision from the one `pnpx` installs. `testudo-cli suites <dir>` prints the same command.
 
-Runs on Linux and macOS.
+Runs on Linux and macOS. The desktop and CLI share settings, SQLite history and frame recordings with earlier Testudo releases.
 
 ## Screenshots
 
@@ -55,17 +55,22 @@ Runs on Linux and macOS.
 
 ## Install
 
-Tagged releases publish prebuilt Linux and macOS archives on the [Releases](https://github.com/ScarecrowAU/testudo/releases) page. To build from source, you need a Rust toolchain:
+Download an archive for Linux x86-64 or Apple silicon from [Releases](https://github.com/ScarecrowAU/testudo/releases). Extract it and keep `testudo`, `testudo-cli` and `adapters/` together. See [Verifying releases](SECURITY.md#verifying-releases) for signature checks.
+
+The Blood build uses SQLite 3.42 or newer. The Linux desktop needs Wayland or X11, a Vulkan driver and the [font and window libraries](CONTRIBUTING.md#setting-up). The Linux CLI runs without a display or graphics libraries. On Apple silicon, use macOS 15 or newer.
+
+To build from source, install the [build dependencies](CONTRIBUTING.md#setting-up), then run:
 
 ```sh
+make toolchain                   # checksum-verified Blood 0.0.19 under target/
 make install                     # into ~/.local, with a desktop entry
-make install PREFIX=/usr/local   # system-wide (run with sudo)
+make install PREFIX=/usr/local   # if you have write access to /usr/local
 make uninstall                   # run history is kept
 ```
 
-On Linux this adds a desktop entry and icons. On macOS it adds `Testudo.app` to `~/Applications`, so Spotlight, Launchpad and the Dock show Testudo with its icon. Set `MACAPPDIR=/Applications` to install it for all users. The app runs the installed `bin/testudo`, so updates apply to it. Started from a terminal, Testudo shows its icon in the Dock too.
+On Linux this adds a desktop entry and icons. On macOS it adds `Testudo.app` to `~/Applications`. Set `MACAPPDIR=/Applications` to install it for all users. The app runs the installed `bin/testudo`, so updates apply to it.
 
-MP4 export needs ffmpeg. Nothing else does.
+MP4 export needs `ffmpeg`. Update checks use `curl`, and installing a stable update requires `minisign` on `PATH`.
 
 ### Updates
 
@@ -74,7 +79,7 @@ Testudo checks GitHub for a newer version at startup and once a day, and offers 
 | Channel | Follows | Installs |
 |---|---|---|
 | `stable` (default) | GitHub releases | The release archive for your platform, after checking its signature against the key built into Testudo. |
-| `bleeding-edge` | Every commit on `main` | A build of that commit, made on your machine in `~/.cache/testudo/src`. Needs git and a Rust toolchain. |
+| `bleeding-edge` | Every commit on `main` | A build of that commit in `~/.cache/testudo/src`. Needs Git and the [build dependencies](CONTRIBUTING.md#setting-up). The updater fetches the pinned Blood toolchain. |
 
 ```sh
 testudo-cli update --check   # report whether there's a newer version
@@ -93,6 +98,7 @@ testudo --replay <run-id> --at 1.5         # open a recorded run at 1.5 s
 testudo-cli suites ~/dev/my-repo           # list discovered suites
 testudo-cli run ~/dev/my-repo              # run every suite headlessly, recorded
 testudo-cli history
+testudo-cli show <run-id>                  # see test results and page IDs
 testudo-cli export <run-id> <page-id> out.mp4
 ```
 
@@ -108,7 +114,7 @@ Suites run one at a time. **Run all** queues them, and so does ▶ while a run i
 
 In the live view, the sidebar lists each run with its counts and the tests running right now; click a run to show its results in the grid. Tests that open no browser page get a tile with their output and error instead. API tests and setup projects get a tile per test, and plain Vitest gets a tile per test file. Click such a tile to read its whole log. **Hide completed** leaves completed tests out of the grid, except failures. Untick it to bring them back.
 
-A finished run's ↻ button runs its suite again. The focus view's ↻ button re-runs that one test in place. When the new run's page opens, it replaces the current one in the same tab and keeps any comparison. Both buttons reuse the runner arguments the run was started with.
+Click a test in the sidebar to open its page or log and see its last 20 results, oldest first. A finished run's **Re-run** button runs its suite again. The focus view's **Re-run test** button runs that one test in place. When the new run's page opens, it replaces the current one and keeps any comparison. Both buttons reuse the original runner arguments.
 
 In the focus view, the mouse wheel scrubs, Shift+wheel or the ← and → keys step one frame, Space plays or pauses, and Esc returns to the grid. When you stop a run with its Stop button, by closing the window or with Ctrl+C, the runner gets time to shut down cleanly before Testudo kills anything.
 
@@ -141,7 +147,7 @@ include project-level mappings for suites where you cannot edit the stories.
 
 ## Configuration
 
-Settings, the ⚙ button at the top right, hold the recording resolution and frame rate, where recordings are kept, deleting old recordings, and updates. Testudo saves them to `~/.config/testudo/settings.json`, and `testudo-cli` uses them too.
+Open **Settings** at the top right to set the recording resolution, frame rate and storage folder, delete old recordings or check for updates. Testudo saves settings to `~/.config/testudo/settings.json`, and `testudo-cli` uses them too.
 
 | Environment variable | Default | Effect |
 |---|---|---|
@@ -174,7 +180,7 @@ A project can give its runs extra environment variables and arguments in `.testu
 }
 ```
 
-`path` matches the suite's directory: `*` stays within one folder, `**` crosses folders. Matching rules merge, globals first and then locals, each in file order, so local rules win conflicts. `env` merges by name, and within a rule `env` overrides `env_file`. Global arguments precede local arguments.
+`path` matches the suite's directory: `*` stays within one folder, `**` crosses folders, and `apps/{web,admin}` matches either named folder. Matching rules merge, globals first and then locals, each in file order, so local rules win conflicts. `env` merges by name, and within a rule `env` overrides `env_file`. Global arguments precede local arguments.
 
 Run arguments from the GUI or after the CLI's `--` normally follow project arguments. Three exceptions apply.
 
@@ -184,21 +190,21 @@ Run arguments from the GUI or after the CLI's `--` normally follow project argum
 
 Testudo's own variables take precedence, and `NODE_OPTIONS` and `PATH` are combined with Testudo's. The run output lists the names of the variables Testudo set, but not their values. Each run reads the config and its `env_file`s when it starts, so edits apply to the next run without a rescan. A config that doesn't parse, or a missing `env_file`, shows as a warning on the affected suites when scanned, and a run won't start until it's fixed.
 
-The `$schema` line gives editors completion, hover docs and validation from [`schemas/testudo-config.schema.json`](schemas/testudo-config.schema.json). Editors read `.json` files as JSON with comments, so quote keys and use double quotes to avoid editor errors. Testudo accepts full JSON5 either way.
+The `$schema` line gives editors completion, hover docs and validation from [`schemas/testudo-config.schema.json`](schemas/testudo-config.schema.json). Editors read `.json` files as JSON with comments, so quote keys and use double quotes to avoid editor errors. Testudo uses SQLite's JSON5 reader.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-  subgraph testudo["testudo (Rust, gpui)"]
-    orch[Orchestrator]
-    ingest["IngestServer<br/>(Unix socket)"]
-    hub[Hub]
-    ui[UI]
+  subgraph testudo["Testudo (Blood)"]
+    orch[Runner]
+    ingest["Ingest<br/>(Unix socket)"]
+    ui["Desktop or CLI"]
     rec["Recorder<br/>(SQLite + frame files)"]
-    ingest --> hub
-    hub --> ui
-    hub --> rec
+    ingest --> orch
+    orch --> ui
+    orch --> rec
+    rec -- replay --> ui
   end
   subgraph project["your project (untouched)"]
     runner["playwright test / vitest run"]
@@ -216,25 +222,27 @@ The adapters in `adapters/js` are injected only through the runner's command lin
 
 | Path | What |
 |---|---|
-| `crates/protocol` | Wire format shared with `adapters/js/transport.mjs`. |
-| `crates/core` | Orchestrator, suite discovery, ingest socket, hub. |
-| `crates/store` | Run history (SQLite), frame recordings, retention, MP4 export. |
-| `crates/ui` | The `testudo` GUI (gpui via gpui-kit). |
-| `crates/cli` | `testudo-cli`. |
-| `crates/update` | Update checks and in-place installs from releases or `main`. |
+| `src/discovery.blood`, `src/project.blood`, `src/launch.blood` | Suite discovery, project rules and runner setup. |
+| `src/runner.blood`, `src/protocol.blood` | Process orchestration and wire protocol shared with `adapters/js/transport.mjs`. |
+| `src/store.blood`, `src/recorder.blood`, `src/frames.blood` | SQLite history, frame recordings, retention and MP4 export. |
+| `src/visual.blood`, `src/pixels.blood`, `src/review.blood` | Storybook comparisons, lossless snapshots and review pages. |
+| `src/main.blood`, `src/desktop.blood`, `src/view.blood` | Native desktop built with Blood's `ui` and `ui.app` packages. |
+| `src/cli.blood`, `src/dev.blood` | The headless CLI and development watcher. |
+| `src/update.blood` | Update checks and in-place installs from releases or `main`. |
 | `adapters/js` | Zero-dependency Node adapters. |
 | `examples/` | Demo projects. `acme-shop` has a Playwright and a Vitest suite and is used for the screenshots. `playwright-demo` and `vitest-browser-demo` cover Playwright and Vitest browser mode. |
 
 ## Developing
 
 ```sh
+make toolchain                                   # once per checkout
 make dev                                         # rebuild on change, restart the GUI
 make dev ARGS="~/dev/some-app --run playwright"  # args are passed to testudo
 make test
 make lint
 ```
 
-`make dev` restarts only after a successful build and logs to `target/dev/testudo.log`. Set `TESTUDO_OTLP_ENDPOINT=http://<collector>:4318` to export Testudo's own traces over OTLP/HTTP. For `make dev`, set it in `dev/.env`.
+`make dev` restarts only after a successful build and logs to `target/dev/testudo.log`. To export Testudo's own traces over OTLP/HTTP, set `TESTUDO_OTLP_ENDPOINT=http://127.0.0.1:4318` in the environment or `dev/.env`. Logs require a separate opt-in, `TESTUDO_OTLP_LOGS=1`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, conventions and how pull requests are reviewed.
 

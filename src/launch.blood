@@ -1,0 +1,116 @@
+// Plan an invocation without a shell or project edits. The same resolver
+// prepares tag discovery, queued suites, command mode and single-test runs.
+namespace testudo
+
+priv fn command_suite(dir: str, program: str) -> Suite {
+    Suite { root: dir.clone(), dir: dir.clone(), label: "command · $program", id: "cmd:$program", kind: "command", bin: program.clone() }
+}
+
+pub struct Launch {
+    cmd: std.sys.Command
+    args: Vec<str>
+    notes: Vec<str> = []
+    vars: Map<str, str>
+    adapters: str
+    visuals: str
+}
+
+priv fn runner_args(s: Suite, args: Vec<str>, adapters: str) -> Vec<str> {
+    if s.kind == "command" { return args.clone() }
+    let opts = options(s.kind, args)
+    let config = !s.config.is_empty() && !has_option(opts, "-c") && !has_option(opts, "--config")
+    let result: Vec<str> = []
+    let skip: u64 = 0
+    if s.kind == "playwright" {
+        result.push("test")
+        if config { result.push("-c"); result.push(s.config.clone()) }
+    } else {
+        let commands: Vec<str> = ["run", "watch", "dev", "related", "bench"]
+        if !args.is_empty() && commands.contains(args[0]) {
+            result.push(args[0].clone())
+            skip = 1
+        } else { result.push("run") }
+        if config { result.push("--config=${s.config}") }
+        result.push("--reporter=default")
+        result.push("--reporter=$adapters/vitest-reporter.mjs")
+        if !has_option(opts, "--includeTaskLocation") { result.push("--includeTaskLocation") }
+    }
+    extend_args(mut result, args, skip, args.len())
+    result
+}
+
+pub fn Launch.prepare(s: Suite, user: Vec<str>, adapters: str, single: bool = false) -> Launch
+    needs { std.sys.Env, std.sys.Fs, SQLite } fails { Error } {
+    if !s.problem.is_empty() { fail Error { message: s.problem.clone() } }
+    let cfg = s.config_now()?
+    if single { cfg.args = without_selectors(s.kind, cfg.args)? }
+    let args = merge_args(s.kind, cfg.args, user)?
+    let notes: Vec<str> = []
+    let vars = host_vars()
+    let names: Vec<str> = []
+    for key in cfg.vars.keys_view() {
+        vars.insert(key.clone(), cfg.vars.get(key) ?? "")
+        names.push(key.clone())
+    }
+    let bin = s.bin.clone()
+    if s.kind != "command" {
+        bin = local_module(s.dir, ".bin/${s.kind}")
+        if bin.is_empty() { fail Error { message: "${s.kind} is not installed in ${s.dir} or above" } }
+        notes.push("[testudo] ${s.kind} ${s.version} ($bin)")
+        let path = node_path(s.dir, vars.get("PATH") ?? "", mut notes)
+        vars.insert("PATH", move path)
+    }
+    if !names.is_empty() {
+        names.sort()
+        notes.push("[testudo] env from .testudo/config.json: ${std.text.join(names, ", ")}")
+    }
+    let cmd = std.sys.command(bin)
+    cmd.cwd = s.dir.clone()
+    cmd.args = runner_args(s, args, adapters)
+    Launch { cmd, args, notes, vars, adapters: adapters.clone(), visuals: cfg.visuals.clone() }
+}
+
+pub fn Launch.instrument(mut launch: Launch, kind: str, settings: Settings, socket: Ingest, data: str, record: bool)
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let adapters = launch.adapters.clone()
+    let preload = file_url(join(adapters, "preload.mjs"))
+    let node_options = launch.vars.get("NODE_OPTIONS") ?? ""
+    launch.vars.insert("NODE_OPTIONS", "--import $preload $node_options")
+    launch.vars.insert("TESTUDO_SOCKET", socket.path.clone())
+    launch.vars.insert("TESTUDO_RUN_ID", socket.id.clone())
+    launch.vars.insert("TESTUDO_PROJECT_ROOT", launch.cmd.cwd.clone())
+    launch.vars.insert("TESTUDO_FRAME_RATE", "${settings.frame_rate}")
+    launch.vars.insert("TESTUDO_FRAME_MAX", "${settings.frame_max_px}")
+    // Node warns about setting both colour switches, even for FORCE_COLOR=0.
+    let _ = launch.vars.remove("NO_COLOR")
+    launch.vars.insert("FORCE_COLOR", "0")
+    if kind == "playwright" {
+        launch.vars.insert("PW_TEST_REPORTER", join(adapters, "playwright-reporter.mjs"))
+    } else if kind == "vitest" {
+        write_text(join(socket.scratch, "config.json"), launch.visuals)?
+        launch.vars.insert("TESTUDO_VISUAL_TEMP", socket.scratch.clone())
+        launch.vars.insert("TESTUDO_VISUAL_DATA", data.clone())
+        launch.vars.insert("TESTUDO_VISUAL_EXE", executable()?)
+        launch.vars.insert("TESTUDO_VISUAL_RECORD", if record { "1" } else { "0" })
+    }
+    launch.cmd.env = .Some(child_vars(launch.vars))
+}
+
+priv fn tag_command(s: Suite, adapters: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, SQLite } fails { Error } {
+    if s.kind != "playwright" { fail Error { message: "Expected a Playwright suite" } }
+    let launch = Launch.prepare(s, [], adapters)?
+    launch.cmd.args = tag_list_args(launch.cmd.args, join(adapters, "playwright-tags.mjs"))?
+    for key in ["PW_TEST_REPORTER", "PWTEST_WATCH", "TESTUDO_SOCKET", "TESTUDO_RUN_ID"] { let _ = launch.vars.remove(key) }
+    launch.cmd.env = .Some(child_vars(launch.vars))
+    launch.cmd
+}
+
+priv fn read_tags(stdout: str) -> Vec<str> fails { Error } {
+    let raw = ""
+    for line in stdout.lines() {
+        if line.starts_with("TESTUDO_TAGS=") { raw = line[13..line.len()].clone() }
+    }
+    if raw.is_empty() { fail Error { message: "Playwright did not return tags" } }
+    if raw.len() > 1048576 { fail Error { message: "Tag list exceeds 1 MiB" } }
+    string_list(json(raw)?)?
+}

@@ -1,0 +1,193 @@
+// One suite per Playwright configuration, one per Vitest workspace. The root
+// is the user's selection; package resolution may walk above it for hoisting.
+namespace testudo
+
+@derive(std.Json)
+pub struct Suite {
+    root: str
+    dir: str
+    id: str
+    label: str
+    kind: str
+    config: str = ""
+    bin: str = ""
+    version: str = ""
+    problem: str = ""
+    warning: str = ""
+    install: str = ""
+}
+
+pub fn Suite.matches(s: Suite, filter: str) -> bool {
+    let f = std.text.ascii_lower_str(filter)
+    f == "all" || f == s.kind || std.text.ascii_lower_str(s.label).contains(f) || std.text.ascii_lower_str(s.id).contains(f)
+}
+
+pub fn Suite.config_now(s: Suite) -> RunConfig needs { std.sys.Fs, SQLite } fails { Error } {
+    if s.kind == "command" { return RunConfig {} }
+    let .Some(project) = Project.find(s.root)? else { return RunConfig {} }
+    project.resolve(s.kind, s.dir)?
+}
+
+priv fn is_config(name: str, tool: str) -> bool {
+    if !(name.starts_with("$tool.") || name.starts_with("$tool-") || name.starts_with("${tool}_")) { return false }
+    for ext in ["ts", "mts", "cts", "js", "mjs", "cjs"] {
+        if name.ends_with(".config.$ext") { return true }
+    }
+    false
+}
+
+priv fn variant(name: str, tool: str) -> str {
+    let end = name.find(".config.") ?? tool.len()
+    if end <= tool.len() { return "" }
+    name[tool.len()..end].trim_bytes { b => b == '.' || b == '-' || b == '_' }
+}
+
+priv fn walk(dir: str, depth: u64, mut files: Vec<str>) needs { std.sys.Fs } {
+    if depth > 8 { return }
+    let skip: Vec<str> = ["node_modules", "target", "dist", "build", "out", "coverage", "vendor",
+        "storybook-static", "test-results", "playwright-report", "blob-report"]
+    let children = std.sys.Fs.list(dir) ?? []
+    for entry in children {
+        let name = entry.name.clone()
+        if name.starts_with(".") { continue }
+        let path = join(dir, name)
+        if entry.kind is .Dir {
+            if !skip.contains(name) && !exists(join(path, ".git")) { walk(path, depth + 1, mut files) }
+        } else if is_config(name, "playwright") || is_config(name, "vitest") ||
+            name.starts_with("vitest.workspace.") || name.starts_with("vite.config.") || name == "go.mod" {
+            files.push(move path)
+        }
+    }
+}
+
+priv fn local_module(dir: str, file: str) -> str needs { std.sys.Fs } {
+    for d in ancestors(dir) {
+        let path = join(d, "node_modules/$file")
+        if exists(path) { return path }
+    }
+    ""
+}
+
+priv fn resolve_pkg(dir: str, name: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "" }
+    let file = local_module(dir, "$name/package.json")
+    if file.is_empty() { return "" }
+    std.sys.Fs.resolve(std.path.parent(file) ?? "") ?? ""
+}
+
+priv fn browser_cache(dir: str, core: str, setting: str) -> str needs { std.sys.Env } {
+    if setting == "0" { return join(core, ".local-browsers") }
+    if setting != "" { return join(dir, setting) }
+    let home = env("HOME")
+    let base = if std.os.macos() { join(home, "Library/Caches") } else { env("XDG_CACHE_HOME", join(home, ".cache")) }
+    join(base, "ms-playwright")
+}
+
+priv fn missing_chromium(s: Suite, pkg: str, setting: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let playwright = if pkg.ends_with("/playwright") { pkg.clone() } else { resolve_pkg(pkg, "playwright") }
+    let core = resolve_pkg(playwright, "playwright-core")
+    if core.is_empty() { return "" }
+    let data = json(read_text(join(core, "browsers.json")) ?? "") ?? .Null
+    let cache = browser_cache(s.dir, core, setting)
+    let revision = ""
+    for b in entries(field(data, "browsers")) {
+        let name = text(b, "name")
+        if name != "chromium" && name != "chromium-headless-shell" { continue }
+        let rev = text(b, "revision")
+        if rev.is_empty() { continue }
+        let file = name.replace("-", "_")
+        if exists(join(cache, "$file-$rev")) { return "" }
+        if revision.is_empty() || name == "chromium" { revision = rev.clone() }
+    }
+    revision
+}
+
+priv fn install_command(dir: str, bin: str, setting: Option<str>) -> str {
+    let exe = if under(dir, bin) { "./${std.path.relative(dir, bin)}" } else { bin.clone() }
+    let prefix = if setting is .Some(path) { "PLAYWRIGHT_BROWSERS_PATH=${quote(path)} " } else { "" }
+    "cd ${quote(dir)} && $prefix${quote(exe)} install chromium"
+}
+
+priv fn make_suite(root: str, path: str, kind: str) -> Suite needs { std.sys.Fs, std.sys.Env, SQLite } {
+    let dir = std.path.parent(path) ?? root.clone()
+    let folder = if dir == root { std.path.file_name(dir) ?? dir.clone() } else { std.path.relative(root, dir) }
+    let tool = if kind == "playwright" { "Playwright" } else if kind == "vitest" { "Vitest" } else { "Go" }
+    let suffix = variant(std.path.file_name(path) ?? "", kind)
+    let label = "$folder · $tool"
+    if suffix != "" && suffix != "workspace" { label.push(" ($suffix)") }
+    let s = Suite { root: root.clone(), dir: dir.clone(), id: std.path.relative(root, path), label, kind: kind.clone() }
+    if kind == "go" {
+        s.problem = "Go test runner support is planned"
+        return s
+    }
+    s.config = path.clone()
+    s.bin = local_module(dir, ".bin/$kind")
+    if s.bin.is_empty() {
+        s.problem = "$tool is not installed here (no node_modules/.bin/$kind in $folder or above); run your package manager's install"
+    }
+    let pkg = if kind == "playwright" { resolve_pkg(dir, "@playwright/test") } else { "" }
+    if pkg.is_empty() { pkg = resolve_pkg(dir, kind) }
+    if !pkg.is_empty() {
+        s.version = text(json(read_text(join(pkg, "package.json")) ?? "") ?? .Null, "version")
+    }
+    let cfg = s.config_now() catch {
+        Error { message } => {
+            s.warning = "$message. Runs won't start until it's fixed."
+            return s
+        }
+    }
+    if kind == "playwright" && !s.bin.is_empty() {
+        let setting: Option<str> = if cfg.vars.get_view("PLAYWRIGHT_BROWSERS_PATH") is .Some(value) {
+            .Some(value.to_owned())
+        } else { std.sys.Env.var("PLAYWRIGHT_BROWSERS_PATH") }
+        let revision = missing_chromium(s, pkg, setting ?? "")
+        if revision != "" {
+            s.warning = "Playwright ${s.version} needs Chromium revision $revision, which is missing. Use this suite’s Playwright to install it. pnpx can fetch a different version."
+            s.install = install_command(dir, s.bin, setting)
+        }
+    }
+    s
+}
+
+priv fn discover(path: str) -> Vec<Suite> needs { std.sys.Fs, std.sys.Env, SQLite } {
+    let root = std.sys.Fs.resolve(path) ?? path.clone()
+    let files: Vec<str> = []
+    walk(root, 0, mut files)
+    files.sort()
+    let workspaces: Vec<str> = []
+    let explicit: Set<str> = Set.new()
+    for file in files {
+        let name = std.path.file_name(file) ?? ""
+        if is_config(name, "vitest") || name.starts_with("vitest.workspace.") {
+            let dir = std.path.parent(file) catch { NotFound { .. } => continue }
+            let _ = explicit.insert(dir.clone())
+            let source = read_text(file) ?? ""
+            if name.starts_with("vitest.workspace.") || source.contains("projects:") || source.contains("workspace:") {
+                workspaces.push(move dir)
+            }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let suites: Vec<Suite> = []
+    for file in files {
+        let name = std.path.file_name(file) ?? ""
+        if is_config(name, "playwright") {
+            suites.push(make_suite(root, file, "playwright"))
+        } else if name == "go.mod" {
+            suites.push(make_suite(root, file, "go"))
+        } else {
+            let dir = std.path.parent(file) catch { NotFound { .. } => continue }
+            let nested = false
+            for ws in workspaces { if dir != ws && under(ws, dir) { nested = true } }
+            if nested || seen.contains(dir) { continue }
+            if name.starts_with("vite.config.") {
+                if !is_config(name, "vite") || explicit.contains(dir) { continue }
+                let source = read_text(file) ?? ""
+                if !source.contains("test:") && !source.contains("test :") { continue }
+            }
+            let _ = seen.insert(dir.clone())
+            suites.push(make_suite(root, file, "vitest"))
+        }
+    }
+    suites
+}

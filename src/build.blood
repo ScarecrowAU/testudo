@@ -1,0 +1,18 @@
+// The release build stamps a private copy of this file with the checkout's
+// commit and target. A direct `blood build` remains useful without Git.
+namespace testudo
+
+priv const VERSION: str = "0.1.2"
+priv const COMMIT: str = ""
+priv const TARGET: str = ""
+
+priv fn build_target() -> str needs { std.sys.Env } {
+    if !TARGET.is_empty() { return TARGET }
+    if std.os.macos() { return "aarch64-apple-darwin" }
+    if std.os.host_arch() is .Some(.Aarch64) { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" }
+}
+
+priv fn build_label() -> str {
+    if COMMIT.len() < 7 { return VERSION }
+    "$VERSION (${COMMIT[0..7]})"
+}

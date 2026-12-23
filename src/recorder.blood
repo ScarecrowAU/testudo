@@ -1,0 +1,169 @@
+// A small batch covers a single I/O turn. Commit before returning to the
+// desktop or waiting for a runner, so other readers and writers can proceed.
+namespace testudo
+
+pub struct Message {
+    run: str
+    at: f64
+    obj: std.json.Value
+    raw: str
+    jpeg: Vec<u8> = []
+}
+
+pub fn Message.event(run: str, at: f64, raw: str) -> Message fails { Error } {
+    Message { run: run.clone(), at, obj: json(raw)?, raw: raw.clone() }
+}
+
+pub struct Recorder {
+    policy: Retention
+    recordings: Map<str, Recording> = Map.new()
+    reported: Map<str, str> = Map.new()
+    problem: str = ""
+}
+
+priv fn visual_folder(data: str, run: str, artifact: str) -> str {
+    join(frames_folder(data, run), "visual-${sanitize(artifact)}")
+}
+
+priv fn discard_review(data: str, run: str, artifact: str, last: bool) needs { std.sys.Fs } fails { Error } {
+    let dir = visual_folder(data, run, artifact)
+    if !is_dir(dir) { return }
+    if last {
+        let snapshot = json(read_text(join(dir, "snapshot.json")) ?? "") ?? .Null
+        if flag(field(snapshot, "capture"), "previous") {
+            std.sys.Fs.rename(join(dir, "actual.png"), "$dir.baseline.png") catch { e => fail io_error(e) }
+        }
+    }
+    remove_dir(dir)?
+    remove_file(join(frames_folder(data, run), "review-${sanitize(artifact)}.html"))?
+}
+
+priv fn drop_passing(s: Store, run: str) needs { std.sys.Fs, SQLite } fails { Error } {
+    let artifacts = s.db.rows("""
+        SELECT artifact,v.rowid=max(v.rowid) OVER (PARTITION BY test_id)
+        FROM visuals v JOIN tests USING(run_id,test_id) WHERE run_id=? AND status='passed'
+        """, [run.clone()])?
+    for a in artifacts { discard_review(s.data, run, a[0], a[1] == "1")? }
+    let pages = s.db.rows("""
+        SELECT page_id FROM pages p JOIN runs r ON r.id=p.run_id LEFT JOIN tests t USING(run_id,test_id)
+        WHERE p.run_id=? AND (t.status NOT IN ('failed','timedOut','interrupted')
+            OR (t.status IS NULL AND r.status='passed'))
+        """, [run.clone()])?
+    for p in pages { remove_file(frame_path(s.data, run, p[0]))? }
+}
+
+priv fn update_counts(db: Database, run: str) needs { SQLite } fails { Error } {
+    db.exec("""
+        UPDATE runs SET
+          passed=(SELECT count(*) FROM tests WHERE run_id=?1 AND status='passed'),
+          failed=(SELECT count(*) FROM tests WHERE run_id=?1 AND status IN ('failed','timedOut')),
+          skipped=(SELECT count(*) FROM tests WHERE run_id=?1 AND status='skipped')
+        WHERE id=?1 AND status!='running'
+        """, [run.clone()])?
+}
+
+priv fn close_page(mut r: Recorder, s: Store, run: str, page: str, at: str) needs { SQLite } fails { Error } {
+    let path = frame_path(s.data, run, page)
+    let count = if r.recordings.remove(path) is .Some(rec) { rec.frames.len() } else { 0 }
+    s.db.exec("""
+        UPDATE pages SET closed_at=coalesce(closed_at,?3), frames=max(frames,cast(?4 AS INTEGER))
+        WHERE run_id=?1 AND page_id=?2
+        """, [run.clone(), page.clone(), at.clone(), "$count"])?
+}
+
+priv fn finish_run(mut r: Recorder, s: Store, m: Message, at: str) needs { SQLite } fails { Error } {
+    let code = field(m.obj, "code")
+    let status = match r.reported.remove(m.run) ?? "" {
+        "passed" => "passed"
+        "failed" => "failed"
+        "interrupted" => "interrupted"
+        "timedout" => "timedout"
+        _ => if code.is_null() { "killed" } else if (code.as_u64() ?? 1) == 0 { "passed" } else { "failed" }
+    }
+    for page in s.pages(m.run)? {
+        if page[4] == "" { close_page(mut r, s, m.run, page[0], at)? }
+    }
+    s.db.exec("UPDATE runs SET ended_at=?2,exit_code=json_extract(?3,'$.code'),status=?4 WHERE id=?1",
+        [m.run.clone(), at.clone(), m.raw.clone(), status])?
+    s.interrupt_unfinished(m.run)?
+    update_counts(s.db, m.run)?
+}
+
+priv fn derive_event(mut r: Recorder, s: Store, m: Message, at: str) needs { SQLite } fails { Error } {
+    let id = m.run.clone()
+    let raw = m.raw.clone()
+    match text(m.obj, "type") {
+        "runStarted" => s.db.exec("""
+            UPDATE runs SET label=json_extract(?2,'$.label'),runner=json_extract(?2,'$.runner'),
+              cwd=json_extract(?2,'$.cwd'),args=coalesce(json_extract(?2,'$.args'),'[]'),started_at=?3 WHERE id=?1
+            """, [id, raw, at.clone()])?
+        "runBegin" => s.db.exec("UPDATE runs SET total=json_extract(?2,'$.totalTests') WHERE id=?1", [id, raw])?
+        "testBegin" => s.db.exec("""
+            INSERT INTO tests(run_id,test_id,title,title_path,file,line,project,started_at)
+            VALUES (?1,json_extract(?2,'$.testId'),json_extract(?2,'$.title'),
+                coalesce(json_extract(?2,'$.titlePath'),'[]'),json_extract(?2,'$.file'),
+                json_extract(?2,'$.line'),json_extract(?2,'$.project'),?3)
+            ON CONFLICT(run_id,test_id) DO UPDATE SET
+                status=NULL,error=NULL,duration_ms=NULL,ended_at=NULL,started_at=excluded.started_at
+            """, [id, raw, at.clone()])?
+        "visualComparison" => s.db.exec("""
+            INSERT INTO visuals(run_id,test_id,identity,artifact)
+            VALUES(?1,json_extract(?2,'$.testId'),json_extract(?2,'$.identity'),json_extract(?2,'$.artifact'))
+            """, [id, raw])?
+        "testEnd" => {
+            s.db.exec("""
+                UPDATE tests SET status=json_extract(?2,'$.status'),duration_ms=json_extract(?2,'$.durationMs'),
+                    error=json_extract(?2,'$.error'),ended_at=?3
+                WHERE run_id=?1 AND test_id=json_extract(?2,'$.testId')
+                """, [id, raw, at.clone()])?
+            update_counts(s.db, m.run)?
+        }
+        "pageOpened" => s.db.exec("""
+            INSERT OR REPLACE INTO pages(run_id,page_id,test_id,browser,opened_at)
+            VALUES(?1,json_extract(?2,'$.pageId'),json_extract(?2,'$.testId'),json_extract(?2,'$.browser'),?3)
+            """, [id, raw, at.clone()])?
+        "pageClosed" => close_page(mut r, s, m.run, text(m.obj, "pageId"), at)?
+        "runEnd" => r.reported.insert(id, text(m.obj, "status"))
+        "processExited" => finish_run(mut r, s, m, at)?
+        _ => ()
+    }
+}
+
+priv fn append_event(mut r: Recorder, s: Store, m: Message) needs { SQLite, std.sys.Process } fails { Error } {
+    let at = decimal(m.at, 3)
+    let pid = std.sys.Process.pid()
+    s.db.exec("INSERT OR IGNORE INTO runs(id,started_at,owner_pid) VALUES(?,?,?)", [m.run.clone(), at.clone(), "$pid"])?
+    s.db.exec("""
+        INSERT INTO events(run_id,seq,at,json) VALUES(?1,
+          (SELECT coalesce(max(seq)+1,0) FROM events WHERE run_id=?1),?2,?3)
+        """, [m.run.clone(), at.clone(), m.raw.clone()])?
+    derive_event(mut r, s, m, at)?
+}
+
+pub fn Recorder.save(mut r: Recorder, s: Store, batch: Vec<Message>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, SQLite } fails { Error } {
+    if batch.is_empty() { return }
+    let ended: Vec<str> = []
+    let transaction = false
+    errdefer {
+        if transaction { s.db.exec("ROLLBACK") catch { Error { message } => warn("Rolling back recording: $message") } }
+    }
+    for m in batch {
+        if !m.jpeg.is_empty() {
+            let path = frame_path(s.data, m.run, text(m.obj, "pageId"))
+            let rec = r.recordings.remove(path) ?? Recording { path: path.clone() }
+            // A page can lose its frame file mid-run. Keep processing the
+            // lifecycle events and the other runners sharing this batch.
+            rec.append(m.at, m.jpeg) catch { Error { message } => r.problem = "Saving $path: $message" }
+            r.recordings.insert(move path, move rec)
+        } else {
+            if !transaction { s.db.exec("BEGIN IMMEDIATE")?; transaction = true }
+            append_event(mut r, s, m)?
+            if text(m.obj, "type") == "processExited" { ended.push(m.run.clone()) }
+        }
+    }
+    if transaction { s.db.exec("COMMIT")?; transaction = false }
+    if !ended.is_empty() {
+        if r.policy.failed_only { for run in ended { drop_passing(s, run)? } }
+        let _ = s.prune(r.policy)?
+    }
+}

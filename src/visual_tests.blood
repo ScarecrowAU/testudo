@@ -1,0 +1,82 @@
+namespace testudo
+
+priv fn capture_for(key: str, attempt: u64 = 1) -> std.json.Value fails { Error } {
+    json("""
+        {"suite":"vitest.config.js","baseline_key":"$key","project":"ui","story":"</script> & test",
+         "browser":"chromium","environment":"linux","attempt":$attempt,"artifact":"$key-$attempt",
+         "comparison":{"design":{"maxDiffPercent":100},"previous":{}},"previous":true,"design":"example.png","design_bytes":0}
+        """)?
+}
+
+priv fn save_capture(s: Store, id: str, start: f64, v: Verdict, failed_only: bool = false)
+    needs { SQLite, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let r = Recorder { policy: Retention { failed_only } }
+    let batch = sample_recording(id, start, if v.passed { "passed" } else { "failed" })?
+    let raw = "{\"type\":\"visualComparison\",\"testId\":\"t\",\"artifact\":${obj_string(v.artifact)},\"identity\":${obj_string(v.identity)},\"summary\":${obj_string(v.summary)}}"
+    batch.insert(6, Message.event(id, start + 5.5, raw)?) catch { _ => fail Error { message: "missing sample" } }
+    r.save(s, batch)?
+}
+
+test "lossless review, stable retries, expired references and original verdict survive history changes" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let data = tmp.path()
+        let s = Store.open(data)?
+        defer s.close()
+        let red = png_bytes(solid(5, 3, 0xff0000ff))?
+        let blue = png_bytes(solid(5, 3, 0xffff0000))?
+        let a = evaluate(data, "10-1", data, true, capture_for("one")?, red, red)?
+        assert a.passed && a.summary.contains("No baseline")
+        save_capture(s, "10-1", 10.0, a)?
+        let b = evaluate(data, "20-1", data, true, capture_for("two")?, red, blue)?
+        assert !b.passed && b.summary.contains("Pass (within tolerance)") && b.summary.contains("Run 10-1: Fail")
+        save_capture(s, "20-1", 20.0, b)?
+        let group = visual_groups(s, "20-1")?.get("t")?
+        let html = report(s, "20-1", group, "/*CAPTURES*/")?
+        let content = read_text(html)?
+        assert !content.contains("</script>") && content.contains("\\u003c/script>")
+        assert content.contains("../../10-1/frames/visual-one-1/actual.png")
+        assert entries(field(entries(json(content)?)[0], "sources")).len() == 3
+        remove_dir(frames_folder(data, "10-1"))?
+        let retry = evaluate(data, "20-1", data, true, capture_for("two", 2)?, red, red)?
+        assert retry.passed && retry.summary.contains("Run 10-1: Pass")
+        let tall = png_bytes(solid(5, 4, 0xff0000ff))?
+        assert (try evaluate(data, "20-1", data, true, capture_for("two", 3)?, red, tall)).is_err()
+        let c = evaluate(data, "30-1", data, false, capture_for("three")?, red, red)?
+        assert !c.passed && c.summary.contains("Baseline 10-1 unavailable")
+        assert !exists(run_folder(data, "30-1"))
+        let new_review = read_text(report(s, "20-1", group, "/*CAPTURES*/")?)?
+        assert new_review.contains("unavailable") && new_review.contains("Run 10-1: Fail")
+    }
+}
+
+test "failed-only retention saves only the passing baseline and no-record reports missing baselines" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let data = tmp.path()
+        let img = png_bytes(solid(1, 1, 0xff112233))?
+        let absent = evaluate(data, "1-1", "", false, capture_for("zero")?, img, img)?
+        assert !absent.passed && !exists(join(data, "testudo.db"))
+        let s = Store.open(data)?
+        defer s.close()
+        let a = evaluate(data, "10-1", data, true, capture_for("one")?, img, img)?
+        save_capture(s, "10-1", 10.0, a, true)?
+        assert !exists(visual_folder(data, "10-1", a.artifact))
+        let b = evaluate(data, "20-1", data, false, capture_for("two")?, img, img)?
+        assert b.passed && b.summary.contains("Run 10-1: Pass")
+        assert (try report(s, "10-1", visual_groups(s, "10-1")?.get("t")?, "/*CAPTURES*/")).is_err()
+    }
+}
+
+test "legacy history has no visuals; policy validation rejects invalid options" {
+    provide { SQLite } {
+        let db = Database.open(":memory:")?
+        defer db.close()
+        db.exec("PRAGMA user_version=1")?
+        assert visual_history(db, "test", "100", true)?.is_empty()
+        assert (try policy_for(json(r#"{"previous":{"ignoreAntialiasing":1}}"#)?, "previous")).is_err()
+        assert (try policy_for(json(r#"{"design":{"colourThreshold":1.01}}"#)?, "design")).is_err()
+    }
+}

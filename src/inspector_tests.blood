@@ -1,0 +1,56 @@
+namespace testudo
+
+test "inspector filters retain event identity and the original timestamp after sorting" {
+    let m = Model {}
+    model_event(mut m, 10.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
+    model_event(mut m, 12.0, r#"{"type":"network","pageId":"p","phase":"request","url":"https://shop/Z","resourceType":"fetch","requestId":"a","method":"PUT"}"#)?
+    model_event(mut m, 15.0, r#"{"type":"network","pageId":"p","phase":"response","status":502,"requestId":"a"}"#)?
+    model_event(mut m, 18.0, r#"{"type":"network","pageId":"p","phase":"request","url":"https://shop/A","resourceType":"script","requestId":"b","method":"GET"}"#)?
+    model_event(mut m, 20.0, r#"{"type":"console","pageId":"p","level":"warning","text":"Deprecation"}"#)?
+    let t = Table { tab: "Network", sort: "URL" }
+    let sorted = traces(m, .Some(0), t)
+    assert sorted.rows[0].index == 1 && sorted.rows[0].at == 18.0
+    assert sorted.counts.get("Errors")? == 1 && sorted.counts.get("Fetch")? == 1 && sorted.counts.get("JS")? == 1
+    t.filter = "Errors"
+    t.search = "SHOP"
+    let filtered = traces(m, .Some(0), t)
+    assert filtered.rows.len() == 1 && filtered.rows[0].at == 12.0 && filtered.rows[0].end == 15.0
+    assert trace_color(filtered.rows[0], t.tab, false, false) == RED && trace_color(filtered.rows[0], t.tab, false, true) == DIM
+    edit_table(mut t, .Tab("Console"))
+    assert t.search.is_empty() && t.sort == "Time" && t.filter == "All"
+    edit_table(mut t, .Filter("Warnings"))
+    assert traces(m, .Some(0), t).rows[0].message == "Deprecation"
+}
+
+test "stderr folding leaves stdout and isolated failures intact" {
+    let m = Model {}
+    for i in 0..4 { m.lines.push(Line { at: i.to_f64(), source: "stderr", value: "noise" }) }
+    m.lines.push(Line { at: 8.0, source: "stdout", value: "noise" })
+    m.lines.push(Line { at: 9.0, source: "stderr", value: "Error: timed out" })
+    let t = Table {}
+    let filtered = traces(m, .None, t)
+    assert filtered.folded == 3 && filtered.rows.len() == 3 && filtered.rows[0].index == 0
+    assert filtered.rows[0].repeats == 4 && filtered.rows[0].message == "noise" && filtered.rows[1].index == 4
+    assert looks_failed(filtered.rows[2].message) && !looks_failed(" summary: 0 failed")
+    edit_table(mut t, .Dedup)
+    edit_table(mut t, .Filter("stderr"))
+    assert traces(m, .None, t).rows.len() == 5
+    edit_table(mut t, .Sort("Message"))
+    assert !t.follow
+    edit_table(mut t, .Follow)
+    assert t.follow && !t.desc && t.sort == "Time"
+}
+
+test "comparison layout uses the page aspect ratio and terminal previews keep failures visible" {
+    assert best_columns(2, 1000.0, 300.0, 1.6, 26.0) == 2
+    assert best_columns(2, 530.0, 900.0, 1.6, 26.0) == 1
+    assert best_columns(6, 1100.0, 590.0, 1.6, 26.0) == 3
+    assert timecode(72991.8) == "01:12.991"
+    let m = Model { runner: "vitest" }
+    for i in 0..6 {
+        m.tests.push(Case { id: "$i", file: "/demo/cart.test.ts", title: "test $i", status: if i == 3 { "failed" } else { "passed" } })
+    }
+    let tile = grid_tiles(m, 100.0, false)
+    let preview = terminal_lines(m, tile[0], 2)
+    assert preview.len() == 2 && preview[0].color == RED && preview[0].value.contains("test 3")
+}

@@ -1,0 +1,159 @@
+// Shared CLI / desktop orchestration. There is no UI state on the child
+// handles. Both front ends consume the same ordered batch as the recorder.
+namespace testudo
+
+pub struct Job {
+    process: Process
+    socket: Ingest
+    label: str
+}
+
+@derive(std.Json)
+priv struct Started {
+    label: str
+    runner: str
+    cwd: str
+    projectRoot: str
+    config: str
+    selectedTest: str
+    args: Vec<str>
+    userArgs: Vec<str>
+    r#type: str = "runStarted"
+}
+
+priv fn output_line(mut batch: Vec<Message>, run: str, stream: str, line: str) needs { std.sys.Clock } fails { Error } {
+    if line.contains("MallocStackLogging: ") { return }
+    let clean = strip_ansi(line)
+    let raw = "{\"type\":\"stdio\",\"stream\":${obj_string(stream)},\"line\":${obj_string(clean)}}"
+    batch.push(Message.event(run, timestamp(), raw)?)
+}
+
+priv fn output_lines(mut batch: Vec<Message>, run: str, stream: str, mut bytes: std.bytes.Bytes, eof: bool)
+    needs { std.sys.Clock } fails { Error } {
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes.view_of()[i] != 10 && i - start < 1048576 { continue }
+        let next = if bytes.view_of()[i] == 10 { i + 1 } else { i }
+        let end = if i > start && bytes.view_of()[i - 1] == 13 { i - 1 } else { i }
+        let line = std.text.from_utf8_lossy(bytes.view_of()[start..end])
+        output_line(mut batch, run, stream, line)?
+        start = next
+    }
+    if eof && start < bytes.len() {
+        output_line(mut batch, run, stream, std.text.from_utf8_lossy(bytes.view_of()[start..bytes.len()]))?
+        start = bytes.len()
+    }
+    if start > 0 { bytes.consume(start) }
+}
+
+pub fn Job.start(s: Suite, user: Vec<str>, selected: str, settings: Settings, data: str, record: bool, seq: u64, mut batch: Vec<Message>) -> Job
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio, SQLite, Posix } fails { Error } {
+    let adapters = adapters_dir()?
+    let launch = Launch.prepare(s, user, adapters, !selected.is_empty())?
+    // Include the process number so two Testudo instances starting in the
+    // same millisecond cannot select the same history directory.
+    let id = "${wall_ms()}-${std.sys.Process.pid()}${seq}"
+    let socket = Ingest.bind(id)?
+    errdefer socket.close()
+    launch.instrument(s.kind, settings, socket, data, record)?
+    let process = Process.spawn(launch.cmd)?
+    errdefer process.close()
+    let start = Started {
+        label: s.label.clone(), runner: s.kind.clone(), cwd: s.dir.clone(), projectRoot: s.root.clone(), config: s.config.clone()
+        args: launch.args.clone(), userArgs: user.clone(), selectedTest: selected.clone()
+    }
+    batch.push(Message.event(id, timestamp(), std.json.encode(start))?)
+    for note in launch.notes { output_line(mut batch, id, "stderr", note)? }
+    Job { process: move process, socket: move socket, label: s.label.clone() }
+}
+
+pub fn Job.advance(mut job: Job, mut batch: Vec<Message>) -> bool
+    needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Fs, Posix } fails { Error } {
+    let done = job.process.advance()?
+    let run = job.socket.id.clone()
+    output_lines(mut batch, run, "stdout", mut job.process.stdout, done || job.process.out_eof)?
+    output_lines(mut batch, run, "stderr", mut job.process.stderr, done || job.process.err_eof)?
+    job.socket.receive(mut batch)?
+    if !done { return false }
+    let since = now_ms() - job.process.ended
+    if since < 20 || (since < 3000 && !job.socket.peers.is_empty_linear()) { return false }
+    if job.process.signal != 0 {
+        batch.push(Message.event(run, timestamp(), r#"{"type":"runEnd","status":"interrupted"}"#)?)
+    }
+    let code = if job.process.exit is .Some(.Code(n)) { "$n" } else { "null" }
+    batch.push(Message.event(run, timestamp(), "{\"type\":\"processExited\",\"code\":$code}")?)
+    true
+}
+
+pub fn Job.close(move job: Job) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, Posix } {
+    let Job { process, socket, .. } = move job
+    process.close()
+    socket.close()
+}
+
+pub struct Completed { id: str, label: str, code: u8, stopped: bool }
+
+pub struct Runs {
+    jobs: Vec<Job>
+    next: u64 = 1
+    batch: Vec<Message> = []
+    recorder: Recorder
+    record: bool
+    data: str
+}
+
+pub fn Runs.new(data: str, record: bool = true) -> Runs needs { std.sys.Env } {
+    Runs { data: data.clone(), record, jobs: Vec.new_linear(), recorder: Recorder { policy: Retention.load() } }
+}
+
+pub fn Runs.prepare(mut runs: Runs, store: Store) needs { SQLite, std.sys.Process, std.sys.Fs, Posix } {
+    if !runs.record { return }
+    store.prepare_recording(runs.recorder.policy) catch {
+        Error { message } => runs.recorder.problem = "Preparing recordings: $message"
+    }
+}
+
+pub fn Runs.start(mut runs: Runs, suite: Suite, args: Vec<str>, settings: Settings, selected: str = "") -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio, SQLite, Posix } fails { Error } {
+    let job = Job.start(suite, args, selected, settings, runs.data, runs.record, runs.next, mut runs.batch)?
+    runs.next += 1
+    let id = job.socket.id.clone()
+    runs.jobs.push_linear(move job)
+    id
+}
+
+pub fn Runs.stop(mut runs: Runs, id: str = "") needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Posix } {
+    for i in 0..runs.jobs.len_linear() {
+        if id == "" || runs.jobs[i].socket.id == id { runs.jobs[i].process.stop() }
+    }
+}
+
+pub fn Runs.advance(mut runs: Runs, store: Store) -> Vec<Completed>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Posix, SQLite } fails { Error } {
+    let completed: Vec<Completed> = []
+    let i = runs.jobs.len_linear()
+    while i > 0 {
+        i -= 1
+        if runs.jobs[i].advance(mut runs.batch)? {
+            let job = runs.jobs.swap_remove(i) catch { NotFound { .. } => continue }
+            completed.push(Completed {
+                id: job.socket.id.clone(), label: job.label.clone(), code: exit_code(job.process.exit)
+                stopped: job.process.signal != 0 || !(job.process.exit is .Some(.Code(_)))
+            })
+            job.close()
+        }
+    }
+    if runs.record {
+        // The runner owns the exit code. An unavailable history database must
+        // neither cancel other suites nor discard their live output.
+        runs.recorder.save(store, runs.batch) catch {
+            Error { message } => runs.recorder.problem = "Saving history: $message"
+        }
+    }
+    completed
+}
+
+pub fn Runs.close(move runs: Runs) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, Posix } {
+    let Runs { jobs, .. } = move runs
+    jobs.drain_with { move job => job.close() }
+}

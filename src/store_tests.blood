@@ -1,0 +1,125 @@
+namespace testudo
+
+priv fn sample_recording(id: str, start: f64, status: str) -> Vec<Message> fails { Error } {
+    let batch: Vec<Message> = []
+    let lines: Vec<str> = [
+        r#"{"type":"runStarted","label":"Example","runner":"playwright","cwd":"/a","args":["--workers=2"]}"#
+        r#"{"type":"runBegin","totalTests":1}"#
+        r#"{"type":"testBegin","testId":"t","title":"login","titlePath":["account","login"],"file":"a.ts","line":11}"#
+        r#"{"type":"pageOpened","pageId":"p","testId":"t","browser":"chromium"}"#
+        r#"{"pageId":"p","ts":42}"#
+        r#"{"type":"pageClosed","pageId":"p"}"#
+        "{\"type\":\"testEnd\",\"testId\":\"t\",\"status\":\"$status\",\"durationMs\":33.2}"
+        "{\"type\":\"runEnd\",\"status\":\"$status\"}"
+        r#"{"type":"processExited","code":0}"#
+    ]
+    for i in 0..lines.len() {
+        let m = Message.event(id, start + i.to_f64(), lines[i])?
+        if i == 4 { m.jpeg = std.bytes.of_str("fake jpeg") }
+        batch.push(move m)
+    }
+    batch
+}
+
+test "v2 history persists events, summaries, pages, flakiness and prior recordings" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let r = Recorder { policy: Retention {} }
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        s.recover()?
+        r.save(s, sample_recording("r1", 10.0, "passed")?)?
+        r.save(s, sample_recording("r2", 20.0, "failed")?)?
+        let other = Store.open(tmp.path())?
+        defer other.close()
+        assert other.runs()?.len() == 2
+        let latest = other.run("r2")?
+        assert latest.status == "failed" && latest.failed == 1 && latest.total == 1
+        assert latest.label == "Example" && latest.cwd == "/a" && latest.code == "0"
+        assert other.run("r1")?.passed == 1
+        assert other.pages("r1")?[0][5] == "1"
+        assert other.events("r2")?.len() == 8
+        assert other.flaky(1)?.is_empty()
+        assert other.flaky(2)?[0] == ["login", "a.ts", "1", "1"]
+        assert other.results("a.ts", ["account", "login"])?[0][1] == "failed"
+        let pages = other.prior("a.ts", ["account", "login"], "r2")?
+        assert pages.len() == 1 && pages[0].run == "r1" && pages[0].opened == 13.0
+        assert other.prior("a.ts", ["account", "login"], "r1")?.is_empty()
+        assert Recording.open(frame_path(tmp.path(), "r1", "p"))?.read(0)? == std.bytes.of_str("fake jpeg")
+        assert other.prune(Retention { frame_mb: 0 })?.recordings == 2
+        assert other.prior("a.ts", ["account", "login"], "r2")?.is_empty()
+        assert other.run("r2")?.status == "failed"
+        assert other.prune(Retention { runs: 1 })?.runs == 1
+        assert other.events("r1")?.is_empty()
+        assert (try other.run("r1")).is_err()
+    }
+}
+
+test "a failed frame write does not discard test outcomes or other recordings" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention {} }
+        fixture(tmp.path(), "runs/broken/frames", "not a directory")?
+        let batch = sample_recording("broken", 10.0, "failed")?
+        for message in move sample_recording("ok", 20.0, "passed")? { batch.push(move message) }
+        r.save(s, batch)?
+        assert r.problem.contains("broken") && s.run("broken")?.failed == 1
+        assert s.run("ok")?.passed == 1 && exists(frame_path(tmp.path(), "ok", "p"))
+    }
+}
+
+test "a missing process exit finalizes interrupted tests at recovery and in legacy replay" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention {} }
+        r.save(s, sample_recording("r", 100.0, "passed")?.slice(0, 4))?
+        s.recover()?
+        assert s.db.scalar("SELECT status FROM tests")? == "interrupted"
+        let replay = Replay.load(s, "r", 1.0)?
+        assert replay.full.tests[0].status == "interrupted" && replay.current.tests[0].status == "interrupted"
+        assert replay.current.pages[0].closed == 103.0
+    }
+}
+
+test "delete by age skips running jobs and missing frame folders; stale owners recover" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        s.db.exec("INSERT INTO runs(id,started_at,owner_pid,status) VALUES('r',1,2147483646,'running'),('old',2,1,'passed'),('new',10,1,'failed')")?
+        assert s.finished(8.0)? == ["old"]
+        assert s.delete(["old", "r", "missing"])?.runs == 1
+        assert s.run("r")?.status == "running"
+        s.recover()?
+        assert s.run("r")?.status == "interrupted"
+        assert s.finished()? == ["new", "r"]
+        s.prepare_recording(Retention { runs: 1 })?
+        assert s.finished()? == ["new"]
+        assert s.delete(s.finished()?)?.runs == 1
+    }
+}
+
+test "late results update counts, failed-only retention uses test outcome" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let r = Recorder { policy: Retention { failed_only: true } }
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        r.save(s, sample_recording("r", 10.0, "passed")?)?
+        assert !exists(frame_path(tmp.path(), "r", "p"))
+        let late = Message.event("r", 19.0, r#"{"type":"testEnd","testId":"t","status":"timedOut"}"#)?
+        r.save(s, [late])?
+        assert s.run("r")?.failed == 1 && s.run("r")?.passed == 0
+        r.save(s, sample_recording("r2", 20.0, "failed")?)?
+        assert exists(frame_path(tmp.path(), "r2", "p"))
+    }
+}

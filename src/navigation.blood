@@ -1,0 +1,323 @@
+// User input and navigation live separately from the native window, running
+// processes and database. Scanning a new project invalidates the old queue;
+// rescanning the same folder keeps the arguments captured when queued.
+namespace testudo
+
+priv struct Startup {
+    dir: str = ""
+    filter: str = ""
+    replay: str = ""
+    page: str = ""
+    seconds: f64 = 0.0
+    args: Vec<str> = []
+    headless: bool = false
+    screenshot: str = ""
+    wait_ms: u64 = 0
+}
+
+priv fn startup(args: Vec<str>) -> Startup fails { Error } {
+    let s = Startup {}
+    let i: u64 = 0
+    while i < args.len() {
+        let key = args[i].clone()
+        i += 1
+        if key == "--" { s.args = args.slice(i, args.len()); break }
+        if !key.starts_with("-") { s.dir = key; continue }
+        let value = args.get(i) catch { NotFound { .. } => fail Error { message: "Expected a value for $key" } }
+        i += 1
+        match key {
+            "--run" => s.filter = value
+            "--replay" => s.replay = value
+            "--focus" => s.page = value
+            "--at" => s.seconds = std.num.parse_f64(value) catch { std.Malformed { .. } => fail Error { message: "Expected seconds after --at" } }
+            "--headless-render" => s.headless = true
+            "--screenshot" => { s.headless = true; s.screenshot = value }
+            "--wait-ms" => s.wait_ms = std.num.parse_u64(value) catch { _ => fail Error { message: "Expected milliseconds after --wait-ms" } }
+            "--frames" | "--headless-events" => ()
+            _ => fail Error { message: "Unknown option: $key" }
+        }
+    }
+    if s.wait_ms > 120000 { fail Error { message: "The screenshot delay cannot exceed two minutes." } }
+    s
+}
+
+priv fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return join(home, path[2..path.len()].clone()) }
+    path.clone()
+}
+
+priv fn short_path(path: str, home: str) -> str {
+    if !home.is_empty() && path == home { return "~" }
+    if !home.is_empty() && path.starts_with("$home/") { return "~${path[home.len()..path.len()]}" }
+    path.clone()
+}
+
+priv struct Waiting { id: str, args: Vec<str> }
+
+pub struct Draft {
+    raw: str = ""
+    tags: Vec<str> = []
+    loading: bool = false
+    loaded: bool = false
+    problem: str = ""
+    search: str = ""
+}
+
+pub fn Draft.args(d: Draft, kind: str) -> Vec<str> fails { Error } {
+    let args = words(d.raw)?
+    validate_draft(kind, args)?
+    args
+}
+
+pub fn Draft.edit(mut d: Draft, kind: str, name: str, value: str) fails { Error } {
+    let args = words(d.raw)?
+    validate_options(options(kind, args))?
+    d.raw = format_args(edit_arg(kind, args, name, value))
+}
+
+pub fn Draft.check_tag(mut d: Draft, tag: str) fails { Error } {
+    let args = words(d.raw)?
+    let .Some(selected) = selected_tags(d.tags, args) else {
+        fail Error { message: "Remove the custom grep to select tags." }
+    }
+    if tag.is_empty() { selected.clear() }
+    else if d.tags.contains(tag) && !selected.remove(tag) { let _ = selected.insert(tag.clone()) }
+    d.raw = format_args(edit_arg("playwright", args, "--grep", tag_filter(d.tags, selected)))
+}
+
+pub struct ProjectView {
+    path: str = ""
+    root: str = ""
+    trees: Worktrees = Worktrees {}
+    suites: Vec<Suite> = []
+    defaults: Vec<str> = []
+    queue: Vec<Waiting> = []
+    drafts: Vec<Draft> = []
+    configuring: Option<u64> = .None
+    revision: u64 = 0
+}
+
+pub fn ProjectView.position(p: ProjectView, id: str) -> Option<u64> {
+    for i in 0..p.queue.len() { if p.queue[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn ProjectView.enqueue(mut p: ProjectView, i: u64, args: Vec<str>) {
+    if i >= p.suites.len() || !p.suites[i].problem.is_empty() || p.position(p.suites[i].id).is_some() { return }
+    p.queue.push(Waiting { id: p.suites[i].id.clone(), args: args.clone() })
+}
+
+pub fn ProjectView.enqueue_all(mut p: ProjectView, filter: str) {
+    let defaults = p.defaults.clone()
+    for i in 0..p.suites.len() {
+        if p.suites[i].matches(filter) { p.enqueue(i, defaults) }
+    }
+}
+
+pub fn ProjectView.replace(mut p: ProjectView, root: str, move suites: Vec<Suite>) {
+    if p.root != root { p.queue.clear() }
+    p.revision += 1
+    p.root = root.clone()
+    p.suites = move suites
+    p.configuring = .None
+    p.drafts.clear()
+    for _s in p.suites { p.drafts.push(Draft { raw: format_args(p.defaults) }) }
+}
+
+pub fn ProjectView.display_path(p: ProjectView, home: str) -> str {
+    short_path(if p.trees.current == 0 { p.root.clone() } else { p.trees.folder(0) }, home)
+}
+
+pub fn ProjectView.scan(mut p: ProjectView, home: str, keep_tree: bool = true) needs { std.sys.Host, SQLite } fails { Error } {
+    let path = expand_home(p.path.trim(), home)
+    // A failed edit leaves the successful scan and its queue in force. Put
+    // its path back in the editor so the displayed target is unambiguous.
+    errdefer { if !p.root.is_empty() { p.path = p.display_path(home) } }
+    // The selected branch may contain a subfolder that main does not have.
+    if keep_tree && p.trees.current != 0 && path == p.trees.folder(0) { path = p.root.clone() }
+    if !is_dir(path) { fail Error { message: "Not a directory: $path" } }
+    let root = std.sys.Fs.resolve(path) catch { e => fail io_error(e) }
+    let trees = worktrees(root)
+    if keep_tree { trees.reselect(p.trees) }
+    if trees.current != 0 {
+        root = trees.folder(trees.current)
+        if !is_dir(root) { fail Error { message: "Not a directory: $root" } }
+    }
+    p.trees = move trees
+    p.replace(root, discover(root))
+    p.path = p.display_path(home)
+}
+
+priv fn matching_suite(m: Model, suites: Vec<Suite>, dir: str, fallback: bool) -> Option<Suite> fails { Error } {
+    let candidate: Option<u64> = .None
+    for i in 0..suites.len() {
+        let s = suites[i]
+        if s.kind != m.runner || s.dir != dir { continue }
+        if !m.config.is_empty() {
+            if s.config == m.config { return .Some(s.clone()) }
+            continue
+        }
+        if !fallback && s.label != m.label { continue }
+        if candidate.is_some() {
+            fail Error { message: "Multiple ${m.runner} configs in $dir match ${m.label}. Choose a suite to run." }
+        }
+        candidate = .Some(i)
+    }
+    if candidate is .Some(i) { return .Some(suites[i].clone()) }
+    .None
+}
+
+priv fn run_suite(m: Model, suites: Vec<Suite>) -> Suite needs { std.sys.Host, SQLite } fails { Error } {
+    if m.runner == "command" && m.label.starts_with("command · ") {
+        return command_suite(m.dir, m.label.strip_prefix("command · ") ?? "")
+    }
+    let dir = std.sys.Fs.resolve(m.dir) ?? m.dir.clone()
+    if matching_suite(m, suites, dir, false)? is .Some(s) {
+        if m.root.is_empty() || s.root == m.root { return s }
+    }
+    let found = discover(if !m.root.is_empty() && under(m.root, dir) { m.root.clone() } else { dir.clone() })
+    if matching_suite(m, found, dir, false)? is .Some(s) { return s }
+    // Legacy events only have a scan-relative display label. It can change
+    // when the project is opened from a subdirectory.
+    if m.config.is_empty() {
+        if matching_suite(m, found, dir, true)? is .Some(s) { return s }
+    }
+    fail Error { message: "Could not find ${m.label} in ${m.dir}." }
+}
+
+priv struct Table {
+    tab: str = "Output"
+    search: str = ""
+    filter: str = "All"
+    sort: str = "Time"
+    desc: bool = false
+    follow: bool = true
+    dedup: bool = true
+    page: u64 = 0
+    expanded: Option<u64> = .None
+}
+
+pub struct Focus {
+    page: str = ""
+    player: Player = Player {}
+    table: Table = Table { tab: "Steps" }
+    compare: Comparison = Comparison {}
+    index: u64 = 0
+    count: u64 = 0
+}
+
+pub fn Focus.open(p: Page, at: f64, live: bool) -> Focus {
+    let end = later(later(p.last, p.closed), p.opened + 1.0)
+    if p.closed == 0.0 { end = later(at, end) }
+    let follow = live && p.closed == 0.0
+    let time = if live { end } else { bounded(at, p.opened, end) }
+    Focus { page: p.id.clone(), player: Player { start: p.opened, end, at: time, follow } }
+}
+
+pub fn Focus.advance(mut f: Focus, m: Model, now: f64, dt: f64) {
+    let .Some(i) = m.page_no(f.page) else { return }
+    let p = m.pages[i]
+    let end = if p.closed == 0.0 { now } else { p.closed }
+    end = later(later(end, p.last), p.opened + 1.0)
+    if p.closed != 0.0 {
+        if f.player.follow { f.player.at = end; f.player.follow = false }
+        for lane in f.compare.lanes {
+            end = later(end, p.opened + lane.info.closed - lane.info.opened)
+        }
+    }
+    f.player.end = end
+    if f.player.at > end { f.player.at = end }
+    let _ = f.player.advance(dt)
+    if m.test_no(p.test_id) is .Some(j) {
+        f.compare.sync(m.tests[j].steps, p.opened, f.player.at)
+    }
+}
+
+priv fn comparison_for(store: Store, m: Model, page: str, n: u64, by_step: bool) -> Comparison
+    needs { std.sys.Fs, SQLite } fails { Error } {
+    let .Some(i) = m.page_no(page) else { fail Error { message: "No page selected." } }
+    let .Some(j) = m.test_no(m.pages[i].test_id) else { fail Error { message: "This page has no associated test." } }
+    let available = store.prior(m.tests[j].file, m.tests[j].path, m.id)?
+    if available.is_empty() { fail Error { message: "No other recordings for this test." } }
+    let c = Comparison { available, by_step }
+    c.show(store, 0, n)?
+    c
+}
+
+pub struct Pane {
+    focus: Focus = Focus {}
+    table: Table = Table {}
+    hide: bool = false
+    expanded: Map<str, Vec<str>> = Map.new()
+    blocks: Map<u64, RowBlock> = Map.new()
+    collapsed: Set<str> = Set.new()
+    log_file: str = ""
+    log_test: str = ""
+    grid_page: u64 = 0
+    selected_page: str = ""
+    follow_run: str = ""
+}
+
+pub fn Pane.clear(mut p: Pane) {
+    p.focus = Focus {}
+    p.log_file = ""
+    p.log_test = ""
+    p.follow_run = ""
+}
+
+pub fn Pane.select(mut p: Pane) {
+    p.clear()
+    p.grid_page = 0
+    p.selected_page = ""
+    p.table.page = 0
+    p.table.expanded = .None
+}
+
+pub fn Pane.inspect(p: Pane) -> view Table from { p } {
+    if p.focus.page.is_empty() { p.table } else { p.focus.table }
+}
+
+priv fn toggle_set(mut set: Set<str>, key: str) {
+    if !set.remove(key) { let _ = set.insert(key.clone()) }
+}
+
+pub struct History {
+    rows: Vec<RunRow> = []
+    flaky: Vec<Vec<str>> = []
+    show_flaky: bool = false
+    player: Replay = Replay {}
+}
+
+pub fn History.refresh(mut h: History, store: Store) needs { SQLite } fails { Error } {
+    h.rows = store.runs()?
+    h.flaky = store.flaky()?
+}
+
+pub fn History.stats(h: History) -> (u64, u64) {
+    let total: u64 = 0
+    let passed: u64 = 0
+    for r in h.rows {
+        if r.end == 0.0 { continue }
+        total += 1
+        if r.status == "passed" { passed += 1 }
+    }
+    (passed, total)
+}
+
+pub struct Picker {
+    storage: bool
+    path: str
+    dirs: Vec<str> = []
+}
+
+pub fn Picker.open(path: str, storage: bool) -> Picker needs { std.sys.Fs } fails { Error } {
+    let folder = std.sys.Fs.resolve(path) catch { e => fail io_error(e) }
+    let picker = Picker { path: folder, storage }
+    let entries = std.sys.Fs.list(picker.path) catch { e => fail io_error(e) }
+    for entry in entries {
+        if entry.kind is .Dir && !entry.name.starts_with(".") { picker.dirs.push(entry.name.clone()) }
+    }
+    picker.dirs.sort()
+    picker
+}

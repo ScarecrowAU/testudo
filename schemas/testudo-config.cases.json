@@ -1,0 +1,34 @@
+{
+  "valid": [
+    {},
+    { "$schema": "https://example.org/config.json", "rules": [] },
+    { "rules": [{ "runner": "playwright", "env": { "CI": true, "PORT": 4000, "BASE": "local" } }] },
+    { "rules": [{ "path": "apps/{web,admin}", "runner": ["playwright", "vitest"], "args": ["--retry=1"], "env_file": ".env", "replaceGlobalArgs": true }] },
+    { "rules": [{ "runner": null, "path": null, "env_file": null, "storybook": null }] },
+    { "rules": [{ "storybook": {
+      "references": { "icon": "icon.png" },
+      "compareToPrevious": { "icon": false },
+      "comparison": {
+        "design": { "maxDiffPercent": 0, "colourThreshold": 1, "ignoreAntialiasing": true },
+        "previous": { "maxDiffPercent": 100, "colourThreshold": 0, "ignoreAntialiasing": false }
+      }
+    } }] }
+  ],
+  "invalid": [
+    { "$schema": 7 },
+    { "rulez": [] },
+    { "rules": null },
+    { "rules": [{ "runner": "playright" }] },
+    { "rules": [{ "runner": ["vitest", "jest"] }] },
+    { "rules": [{ "pathh": "web" }] },
+    { "rules": [{ "env": { "A": [1] } }] },
+    { "rules": [{ "args": "--workers=2" }] },
+    { "rules": [{ "args": [42] }] },
+    { "rules": [{ "storybook": { "references": { "icon": 1 } } }] },
+    { "rules": [{ "storybook": { "compareToPrevious": { "icon": "yes" } } }] },
+    { "rules": [{ "storybook": { "comparison": { "prev": {} } } }] },
+    { "rules": [{ "storybook": { "comparison": { "design": { "colourThreshold": -0.1 } } } }] },
+    { "rules": [{ "storybook": { "comparison": { "previous": { "maxDiffPercent": 101 } } } }] },
+    { "rules": [{ "storybook": { "comparison": { "previous": { "ignoreAntialiasing": 1 } } } }] }
+  ]
+}

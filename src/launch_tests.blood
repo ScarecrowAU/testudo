@@ -1,0 +1,111 @@
+namespace testudo
+
+test "login environment ignores shell noise and combines PATH without duplicates" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/bin:/usr/bin")
+        std.sys.Env.Test.set("FOO", "present")
+        let patch = parse_login("noise__TESTUDO_ENV_START__PATH=/brew:/bin\0FOO=changed\0BAR=x=y\0PWD=/old\0MallocStackLogging=0\0__TESTUDO_ENV_END__bye")
+        provide { std.sys.Env.Overlay(move patch) } {
+            assert env("PATH") == "/brew:/bin:/usr/bin"
+            assert env("FOO") == "present" && env("BAR") == "x=y"
+            assert env("PWD") == "" && env("MallocStackLogging") == ""
+        }
+        assert env("PATH") == "/bin:/usr/bin"
+        assert parse_login("broken").is_empty()
+    }
+}
+
+test "select nearest nvm or fnm version, then newest same major" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("NVM_DIR", "/nvm")
+        std.sys.Env.Test.set("FNM_DIR", "/fnm")
+        for name in ["v24.1.0", "v26.9.0", "v26.10.1", "v27.0.0"] {
+            fixture("/nvm", "versions/node/$name/bin/node")?
+        }
+        fixture("/fnm", "node-versions/v26.8.1/installation/bin/node")?
+        fixture("/repo", ".nvmrc", "26.12.1\n")?
+        let notes: Vec<str> = []
+        assert node_path("/repo/sub", "/bin", mut notes) == "/nvm/versions/node/v26.10.1/bin:/bin"
+        fixture("/repo/sub", ".node-version", "v26.8")?
+        assert node_path("/repo/sub", "/bin", mut notes) == "/fnm/node-versions/v26.8.1/installation/bin:/bin"
+        fixture("/repo/sub", ".node-version", "lts/*")?
+        assert node_path("/repo/sub", "/bin", mut notes) == "/bin"
+        assert notes[2].contains("unsupported")
+    }
+}
+
+test "worktree selector keeps the opened subdirectory and skips unavailable roots" {
+    let w = parse_worktrees("/repo/work/two words/apps", """
+        worktree /repo
+        HEAD 012345678
+        branch refs/heads/main
+
+        worktree /repo/work/two words
+        HEAD 1234abcd
+        detached
+
+        worktree /repo/bare
+        bare
+
+        worktree /repo/missing
+        prunable stale
+        """)
+    assert w.items.len() == 2 && w.current == 1
+    assert w.items[1].label == "detached 1234abc"
+    assert w.items[0].label == "main"
+    assert w.folder(0) == "/repo/apps"
+    assert w.folder(1) == "/repo/work/two words/apps"
+    let project = ProjectView { root: w.folder(1), trees: w.clone() }
+    assert project.display_path("/repo") == "~/apps"
+    let rescanned = parse_worktrees("/repo/libs", "worktree /repo\n\nworktree /elsewhere\n\nworktree /repo/work/two words")
+    rescanned.reselect(w)
+    assert rescanned.current == 2 && rescanned.folder(2) == "/repo/work/two words/libs"
+    let explicit = parse_worktrees("/elsewhere", "worktree /repo\n\nworktree /elsewhere\n\nworktree /repo/work/two words")
+    explicit.reselect(w)
+    assert explicit.current == 1
+    provide { std.sys.Host } { assert worktrees("/no/such/repo").items.is_empty() }
+}
+
+test "runner env and tag listing isolate host settings while keeping project variables" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        fixture(dir, "playwright.config.ts")?
+        fixture(dir, "node_modules/.bin/playwright")?
+        fixture(dir, ".testudo/config.json", """
+            {rules:[{args:['--project','chromium'],env:{
+                MY_VALUE:'private',TESTUDO_OTLP_TOKEN:'omitted',TESTUDO_LOG:'debug',TESTUDO_LOG_FILE:'local',MallocStackLogging:0,
+                PATH:'/usr/bin',NODE_OPTIONS:'--trace-warnings',PW_TEST_REPORTER:'unexpected',PWTEST_WATCH:'1'
+            }}]}
+            """)?
+        let s = discover(dir)[0].clone()
+        let a = "/tmp/some path/μ#1"
+        let l = Launch.prepare(s, ["--retries=2"], a)?
+        let server = Ingest.bind("123-4")?
+        defer server.close()
+        l.instrument(s.kind, Settings {}, server, dir, true)?
+        assert l.cmd.args == ["test","-c",s.config.clone(),"--project","chromium","--retries=2"]
+        let vars = l.cmd.env ?? []
+        assert vars.contains("TESTUDO_RUN_ID=123-4") && vars.contains("MY_VALUE=private")
+        assert vars.contains("NODE_OPTIONS=--import file:///tmp/some%20path/%CE%BC%231/preload.mjs --trace-warnings")
+        assert vars.contains("PW_TEST_REPORTER=$a/playwright-reporter.mjs")
+        assert !vars.contains("TESTUDO_OTLP_TOKEN=omitted") && !vars.contains("MallocStackLogging=0")
+        assert !vars.contains("TESTUDO_LOG_FILE=local") && !vars.contains("TESTUDO_LOG=debug")
+        assert !std.text.join(l.notes, " ").contains("private")
+        let cmd = tag_command(s, a)?
+        assert cmd.args == ["test","--list","-c",s.config.clone(),"--project","chromium","--reporter=$a/playwright-tags.mjs"]
+        let listing = cmd.env ?? []
+        assert !listing.contains("PW_TEST_REPORTER=unexpected") && !listing.contains("PWTEST_WATCH=1")
+        assert !listing.contains("TESTUDO_OTLP_TOKEN=omitted") && !listing.contains("TESTUDO_LOG_FILE=local")
+        assert read_tags("banner\nTESTUDO_TAGS=[\"@Smoke\",\"@slow\"]\n")? == ["@Smoke","@slow"]
+        assert (try read_tags("noise")).is_err()
+    }
+}
+
+test "Vitest reporter injection respects overrides and preserves the subcommand" {
+    let suite = Suite { dir: "/a", root: "/a", label: "a", config: "/a/vitest.config.ts", id: "vitest.config.ts", kind: "vitest" }
+    assert runner_args(suite, [], "/adapters") == ["run", "--config=/a/vitest.config.ts", "--reporter=default", "--reporter=/adapters/vitest-reporter.mjs", "--includeTaskLocation"]
+    assert runner_args(suite, ["watch", "--config=other.ts", "--includeTaskLocation=false"], "/a") ==
+        ["watch", "--reporter=default", "--reporter=/a/vitest-reporter.mjs", "--config=other.ts", "--includeTaskLocation=false"]
+}

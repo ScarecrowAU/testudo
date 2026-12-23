@@ -1,0 +1,200 @@
+// The history grid replays only the events up to the playhead. Focus keeps
+// the complete recording so it can show upcoming rows and seek to them.
+namespace testudo
+
+priv fn later(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+priv fn earlier(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn bounded(x: f64, lo: f64, hi: f64) -> f64 { later(lo, earlier(x, hi)) }
+
+@derive(Copy)
+pub struct Player {
+    start: f64 = 0.0
+    end: f64 = 1.0
+    at: f64 = 0.0
+    playing: bool = false
+    follow: bool = false
+    speed: f64 = 1.0
+}
+
+pub fn Player.seek(mut p: Player, at: f64) {
+    p.at = bounded(at, p.start, p.end)
+    p.follow = false
+}
+
+pub fn Player.toggle(mut p: Player) {
+    if p.follow { p.follow = false; p.playing = false; return }
+    if p.at >= p.end { p.at = p.start }
+    p.playing = !p.playing
+}
+
+pub fn Player.advance(mut p: Player, dt: f64) -> bool {
+    if p.follow { p.at = p.end; return true }
+    if !p.playing { return false }
+    p.seek(p.at + dt * p.speed)
+    if p.at >= p.end { p.playing = false }
+    true
+}
+
+pub fn Player.step(mut p: Player, recording: Recording, delta: i64) {
+    if recording.frames.is_empty() { return }
+    let cur = recording.index_at(p.at) ?? 0
+    let next = std.num.clamp(cur.to_i64() + delta, 0, recording.frames.len().to_i64() - 1)
+    p.playing = false
+    p.seek(recording.frames[next.to_u64()].at)
+}
+
+pub struct Span { start: f64, end: f64, lane: u64, status: str = "running" }
+
+pub struct Replay {
+    full: Model = Model {}
+    current: Model = Model {}
+    player: Player = Player {}
+    spans: Vec<Span> = []
+    lanes: u64 = 0
+    priv messages: Vec<Message> = []
+    priv cursor: u64 = 0
+}
+
+pub fn Replay.load(s: Store, id: str, seconds: f64 = 0.0) -> Replay needs { SQLite } fails { Error } {
+    let row = s.run(id)?
+    let r = Replay {}
+    let open: Map<str, u64> = Map.new()
+    let lanes: Vec<u64> = []
+    let end = later(row.start + 1.0, row.end)
+    for event in s.events(id)? {
+        let at = row_time(event, 0)
+        let message = Message.event(id, at, event[1])?
+        end = later(at, end)
+        match text(message.obj, "type") {
+            "testBegin" => {
+                let lane: u64 = 0
+                while lane < lanes.len() && r.spans[lanes[lane]].end > at { lane += 1 }
+                if lane == lanes.len() { lanes.push(r.spans.len()) }
+                else { lanes[lane] = r.spans.len() }
+                open.insert(text(message.obj, "testId"), r.spans.len())
+                r.spans.push(Span { start: at, end: 1.0e16, lane })
+            }
+            "testEnd" => {
+                if open.remove(text(message.obj, "testId")) is .Some(i) {
+                    r.spans[i].status = text(message.obj, "status")
+                    r.spans[i].end = at
+                }
+            }
+            _ => ()
+        }
+        r.full.apply(message)
+        r.messages.push(move message)
+    }
+    for span in mut r.spans { span.end = earlier(span.end, end) }
+    r.lanes = std.num.max(1, lanes.len())
+    r.full.status = row.status.clone()
+    if row.status != "running" { r.full.finish(end) }
+    r.player = Player { start: row.start, end }
+    r.player.seek(row.start + 1000.0 * seconds)
+    r.sync()
+    r
+}
+
+pub fn Replay.sync(mut r: Replay) {
+    if r.cursor > 0 && r.messages[r.cursor - 1].at > r.player.at {
+        r.current = Model {}
+        r.cursor = 0
+    }
+    while r.cursor < r.messages.len() && r.messages[r.cursor].at <= r.player.at {
+        r.current.apply(r.messages[r.cursor])
+        r.cursor += 1
+    }
+    if r.player.at >= r.player.end {
+        r.current.status = r.full.status.clone()
+        if r.full.status != "running" { r.current.finish(r.full.end) }
+    }
+}
+
+// Repeated actions are matched by title AND occurrence. A divergent step
+// falls back to elapsed time with a visible indication in the playback UI.
+priv fn align_step(current: Vec<Step>, other: Vec<Step>, at: f64, opened: f64, previous: f64) -> Option<f64> {
+    let i = current.len()
+    while i > 0 && current[i - 1].at > at { i -= 1 }
+    if i == 0 {
+        let time = previous + at - opened
+        return .Some(if other.is_empty() { time } else { earlier(time, other[0].at) })
+    }
+    i -= 1
+    let occurrence: u64 = 0
+    for j in 0..i { if current[j].title == current[i].title { occurrence += 1 } }
+    for j in 0..other.len() {
+        if other[j].title != current[i].title { continue }
+        if occurrence != 0 { occurrence -= 1; continue }
+        let time = other[j].at + (at - current[i].at)
+        if j + 1 == other.len() { return .Some(time) }
+        return .Some(earlier(time, other[j + 1].at - 0.001))
+    }
+    .None
+}
+
+pub struct Lane {
+    info: PriorPage
+    steps: Vec<Step> = []
+    at: f64 = 0.0
+    fallback: bool = false
+}
+
+pub struct Comparison {
+    available: Vec<PriorPage> = []
+    offset: u64 = 0
+    lanes: Vec<Lane> = []
+    by_step: bool = true
+}
+
+pub fn Comparison.show(mut c: Comparison, store: Store, offset: u64, count: u64) needs { SQLite } fails { Error } {
+    let n = std.num.min(std.num.min(count, 5), c.available.len())
+    let first = std.num.min(offset, c.available.len() - n)
+    let lanes: Vec<Lane> = []
+    for i in first..first + n {
+        let info = c.available[i].clone()
+        let steps: Vec<Step> = []
+        let rows = store.db.rows("""
+            SELECT at,json_extract(json,'$.type'),json_extract(json,'$.title')
+            FROM events WHERE run_id=?1 AND json_extract(json,'$.testId')=?2
+              AND json_extract(json,'$.type') IN ('stepBegin','testBegin') ORDER BY seq
+            """, [info.run.clone(), info.test_id.clone()])?
+        for row in rows {
+            if row[1] == "testBegin" { steps.clear() }
+            else { steps.push(Step { id: "", at: row_time(row, 0), title: row[2].clone() }) }
+        }
+        lanes.push(Lane { info, steps })
+    }
+    c.offset = first
+    c.lanes = move lanes
+}
+
+pub fn Comparison.sync(mut c: Comparison, steps: Vec<Step>, opened: f64, at: f64) {
+    for lane in mut c.lanes {
+        let mapped: Option<f64> = if c.by_step { align_step(steps, lane.steps, at, opened, lane.info.opened) } else { .None }
+        lane.fallback = c.by_step && mapped.is_none()
+        lane.at = mapped ?? (lane.info.opened + at - opened)
+    }
+}
+
+pub fn Comparison.position(c: Comparison) -> str {
+    let high = c.available.len() - c.offset
+    if c.lanes.len() < 2 { return "$high of ${c.available.len()}" }
+    "${high + 1 - c.lanes.len()}–$high of ${c.available.len()}"
+}
+
+priv fn rerun_args(kind: str, dir: str, t: Case) -> Vec<str> {
+    if t.file.is_empty() || t.line == 0 || (kind != "playwright" && kind != "vitest") { return [] }
+    let file = if under(dir, t.file) { std.path.relative(dir, t.file) } else { t.file.clone() }
+    let args: Vec<str> = []
+    if !t.project.is_empty() { args.push("--project=${t.project}") }
+    // Playwright treats file filters as regular expressions. Both runners
+    // ignore location filters after `--`, so use a single positional operand.
+    if kind == "playwright" {
+        let prefix = if file.starts_with("/") { "^" } else { "(^|/)" }
+        args.push("$prefix${regex_literal(file)}$:${t.line}")
+    } else {
+        let prefix = if file.starts_with("-") { "./" } else { "" }
+        args.push("$prefix$file:${t.line}")
+    }
+    args
+}

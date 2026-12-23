@@ -1,0 +1,250 @@
+// Project config: validate the whole file before matching, then apply global
+// and local rules in separate passes. Launch re-reads both config and env files.
+namespace testudo
+
+pub struct Project {
+    root: str
+    rules: Vec<Rule> = []
+}
+
+pub struct Rule {
+    pattern: str = ""
+    runners: Vec<str> = []
+    vars: Map<str, str> = Map.new()
+    env_file: str = ""
+    args: Vec<str> = []
+    replace: bool = false
+    storybook: std.json.Value = .Null
+}
+
+pub struct RunConfig {
+    vars: Map<str, str> = Map.new()
+    args: Vec<str> = []
+    visuals: str = "{}"
+}
+
+// Missing fields inherit; an explicit false or zero must override, even when
+// another rule supplies the rest of a policy.
+@derive(std.Json)
+priv struct VisualRules {
+    references: Map<str, str> = Map.new()
+    compareToPrevious: Map<str, bool> = Map.new()
+    comparison: Map<str, Map<str, std.json.Value>> = Map.new()
+}
+
+priv fn only(obj: std.json.Value, allowed: Vec<str>) fails { Error } {
+    if !obj.is_object() { fail Error { message: "expected an object" } }
+    for name in keys(obj) {
+        if !allowed.contains(name) { fail Error { message: "unknown field $name" } }
+    }
+}
+
+priv fn validate_policy(policy: std.json.Value) fails { Error } {
+    only(policy, ["ignoreAntialiasing", "colourThreshold", "maxDiffPercent"])?
+    for name in keys(policy) {
+        let value = field(policy, name)
+        if name == "ignoreAntialiasing" {
+            if !value.is_bool() { fail Error { message: "$name must be boolean" } }
+        } else {
+            let max: f64 = if name == "colourThreshold" { 1.0 } else { 100.0 }
+            let n = value.as_f64() ?? -1.0
+            if !(n >= 0.0 && n <= max) { fail Error { message: "$name must be between 0 and $max" } }
+        }
+    }
+}
+
+priv fn merge_visuals(mut dest: VisualRules, rule: std.json.Value) fails { Error } {
+    if rule.is_null() { return }
+    only(rule, ["references", "compareToPrevious", "comparison"])?
+    for k in keys(rule) {
+        let group = field(rule, k)
+        if !group.is_object() { fail Error { message: "storybook.$k must be an object" } }
+        if k == "comparison" { only(group, ["design", "previous"])? }
+        for key in keys(group) {
+            let v = field(group, key)
+            if k == "references" {
+                let .Some(path) = v.as_str() else { fail Error { message: "expected a reference path for $key" } }
+                dest.references.insert(key.clone(), move path)
+            } else if k == "compareToPrevious" {
+                let .Some(b) = v.as_bool() else { fail Error { message: "expected a boolean for $key" } }
+                dest.compareToPrevious.insert(key.clone(), b)
+            } else {
+                validate_policy(v)?
+                let fields = dest.comparison.remove(key) ?? Map.new()
+                for name in keys(v) { fields.insert(name.clone(), field(v, name)) }
+                dest.comparison.insert(key.clone(), move fields)
+            }
+        }
+    }
+}
+
+priv fn parse_rule(v: std.json.Value) -> Rule fails { Error } {
+    only(v, ["path", "runner", "env", "env_file", "args", "replaceGlobalArgs", "replace_global_args", "storybook"])?
+    if v.get_view("replaceGlobalArgs").is_some() && v.get_view("replace_global_args").is_some() {
+        fail Error { message: "duplicate field replaceGlobalArgs" }
+    }
+    let r = Rule {}
+    for name in keys(v) {
+        let item = field(v, name)
+        if name == "args" { r.args = string_list(item)? }
+        if name == "env" {
+            if !item.is_object() { fail Error { message: "env must be an object" } }
+            for key in keys(item) {
+                let val = field(item, key)
+                if key.is_empty() || key.contains("=") || !(val.is_str() || val.is_bool() || val.is_number()) {
+                    fail Error { message: "invalid env entry $key" }
+                }
+                r.vars.insert(key.clone(), val.as_str() ?? val.encode())
+            }
+        }
+        if name == "env_file" && !item.is_null() {
+            let .Some(file) = item.as_str() else { fail Error { message: "expected env_file path" } }
+            r.env_file = file
+        }
+        if name == "path" && !item.is_null() {
+            let p = text(v, "path").trim()
+            while p.starts_with("./") { p = p[2..p.len()].clone() }
+            while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+            if p.is_empty() { fail Error { message: "path is empty; omit it for a global rule" } }
+            if !valid_glob(p) { fail Error { message: "invalid path glob: $p" } }
+            r.pattern = p
+        }
+        if name == "runner" && !item.is_null() {
+            let runners: Vec<str> = if item.is_str() { [text(v, "runner")] } else { string_list(item)? }
+            for runner in runners {
+                let kind = std.text.ascii_lower_str(runner)
+                if kind != "playwright" && kind != "vitest" { fail Error { message: "unknown runner \"$runner\"" } }
+                r.runners.push(move kind)
+            }
+            if runners.is_empty() { r.runners.push("none") }
+        }
+        if name == "replaceGlobalArgs" || name == "replace_global_args" {
+            let .Some(b) = item.as_bool() else { fail Error { message: "expected boolean replaceGlobalArgs" } }
+            r.replace = b
+        }
+        if name == "storybook" {
+            let check = VisualRules {}
+            merge_visuals(mut check, item)?
+            r.storybook = item
+        }
+    }
+    if r.replace && r.pattern.is_empty() {
+        fail Error { message: "replaceGlobalArgs only applies to rules with a `path`" }
+    }
+    r
+}
+
+pub fn Project.parse(root: str, source: str) -> Project needs { SQLite } fails { Error } {
+    // SQLite 3.42+ normalises JSON5 to JSON without invoking a JS runtime.
+    let db = Database.open(":memory:")?
+    defer db.close()
+    let normalized = db.rows("SELECT json(?)", [source.clone()])?
+    let obj = json(normalized[0][0])?
+    only(obj, [r"$schema", "rules"])?
+    let schema = field(obj, r"$schema")
+    if !schema.is_null() && !schema.is_str() { fail Error { message: "expected a schema URL" } }
+    let project = Project { root: root.clone() }
+    if obj.get_view("rules") is .Some(rules) {
+        if !rules.is_array() { fail Error { message: "expected rules array" } }
+        for rule in entries(rules) {
+            let index = project.rules.len()
+            let parsed = parse_rule(rule) catch {
+                Error { message } => fail Error { message: "rules[$index]: $message" }
+            }
+            project.rules.push(move parsed)
+        }
+    }
+    project
+}
+
+pub fn Project.find(root: str) -> Option<Project> needs { std.sys.Fs, SQLite } fails { Error } {
+    for dir in ancestors(root) {
+        let path = join(dir, ".testudo/config.json")
+        if exists(path) {
+            let source = read_text(path)?
+            let project = Project.parse(dir, source) catch {
+                Error { message } => fail Error { message: "invalid $path: $message" }
+            }
+            return .Some(move project)
+        }
+        if exists(join(dir, ".git")) { break }
+    }
+    .None
+}
+
+// walk treats malformed patterns as literals. Project config has always
+// rejected unclosed classes and alternatives before selecting any suite.
+priv fn valid_glob(pattern: str) -> bool {
+    let braces: u64 = 0
+    let in_class = false
+    let escaped = false
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        if escaped { escaped = false; continue }
+        if c == '\\' { escaped = true; continue }
+        if in_class {
+            if c == ']' { in_class = false }
+        } else if c == '[' { in_class = true }
+        else if c == '{' { braces += 1 }
+        else if c == '}' {
+            if braces == 0 { return false }
+            braces -= 1
+        }
+    }
+    !in_class && !escaped && braces == 0
+}
+
+priv fn dotenv(mut vars: Map<str, str>, source: str) {
+    for line in source.lines() {
+        let s = line.trim()
+        if s.starts_with("#") { continue }
+        let raw = s.strip_prefix("export ") ?? s.clone()
+        let eq = raw.find("=") catch { NotFound { .. } => continue }
+        let key = raw[0..eq].trim()
+        if key.is_empty() { continue }
+        let val = raw[eq + 1..raw.len()].trim()
+        let v = if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") {
+            val[1..val.len() - 1].clone().replace("\\n", "\n").replace("\\\"", "\"")
+        } else if val.len() >= 2 && val.starts_with("'") && val.ends_with("'") {
+            val[1..val.len() - 1].clone()
+        } else {
+            val.split(" #")[0].trim_end()
+        }
+        vars.insert(move key, move v)
+    }
+}
+
+pub fn Project.resolve(p: Project, kind: str, dir: str) -> RunConfig needs { std.sys.Fs } fails { Error } {
+    let cfg = RunConfig {}
+    let visuals = VisualRules {}
+    let rel = if dir == p.root { "" } else { std.path.relative(p.root, dir) }
+    let globals: Vec<str> = []
+    let replace = false
+    for local in [false, true] {
+        for rule in p.rules {
+            if local == rule.pattern.is_empty() || (!rule.runners.is_empty() && !rule.runners.contains(kind)) { continue }
+            if local && (!under(p.root, dir) || !walk.glob_at(rule.pattern, 0, rel, 0, .Sensitive)) { continue }
+            if !rule.env_file.is_empty() {
+                let source = read_text(join(p.root, rule.env_file)) catch {
+                    Error { message } => fail Error { message: "env_file $message" }
+                }
+                dotenv(mut cfg.vars, source)
+            }
+            for key in rule.vars.keys_view() { cfg.vars.insert(key.clone(), rule.vars.get(key) ?? "") }
+            if rule.replace { replace = true }
+            for arg in rule.args {
+                if local { cfg.args.push(arg.clone()) } else { globals.push(arg.clone()) }
+            }
+            merge_visuals(mut visuals, rule.storybook)?
+        }
+    }
+    if !replace && !globals.is_empty() {
+        for a in cfg.args { globals.push(a.clone()) }
+        cfg.args = globals
+    }
+    // Even an empty config anchors a story's relative design PNGs.
+    if kind == "vitest" {
+        cfg.visuals = "{\"root\":${obj_string(p.root)},\"rules\":${std.json.encode(visuals)}}"
+    }
+    cfg
+}

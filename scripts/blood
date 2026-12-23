@@ -1,0 +1,20 @@
+#!/bin/sh
+# Run from either the checkout or the release staging directory. Keep native
+# headers in the compiler's include/ tree so Blood can verify the C depfiles.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+version=$(sed -n 's/^ *toolchain: "\([0-9.]*\)"/\1/p' "$repo/package.blood")
+if [ -z "${BLOOD:-}" ] && [ -x "$repo/target/blood-$version/blood" ]; then
+    BLOOD=$repo/target/blood-$version/blood
+fi
+if ! command -v "${BLOOD:-blood}" >/dev/null; then
+    echo "Run 'make toolchain' to install Blood $version in this checkout." >&2
+    exit 1
+fi
+if [ "$(uname -s)" = Linux ]; then
+    prefix=$repo/target/wgpu
+    "$repo/scripts/linux-toolchain" "$prefix"
+    export BLOOD_CC="$prefix/bin/blood-clang"
+    export BLOOD_NO_LLD=1 BLOOD_DIRECT_LD=0
+fi
+exec "${BLOOD:-blood}" "$@"

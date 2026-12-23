@@ -1,0 +1,604 @@
+// The window emits actions only. Applying them between UI turns means neither
+// a redraw nor an input probe can spawn a command, write settings or seek a file.
+namespace testudo
+
+pub enum Action {
+    Exit
+    Back
+    Dismiss
+    Copy(str)
+    Switch(bool)
+    Scan
+    Edit { name: str, value: str }
+    Browse { path: str, storage: bool }
+    Choose
+    Trees
+    Worktree(u64)
+    Configure(u64)
+    Tags
+    Tag(str)
+    Start
+    Queue(u64)
+    All
+    Now(u64)
+    Remove(u64)
+    ClearQueue
+    Select(u64)
+    Collapse(str)
+    Hide
+    Sidebar
+    Stop(str)
+    Rerun(str)
+    RerunTest
+    OpenTest { run: str, id: str }
+    Visual { run: str, id: str }
+    Export { run: str, page: str }
+    Exports
+    Tile(u64)
+    GridPage(u64)
+    Refresh
+    Flaky
+    Replay(str)
+    Player(Transport)
+    Table(Inspect)
+    Preferences(Preference)
+}
+
+@derive(Copy)
+pub enum Transport {
+    Toggle
+    Speed
+    Follow
+    Ratio(f32)
+    Seek(f64)
+    Scrub(f64)
+    Step(i64)
+    Compare
+    Align(bool)
+    Lanes { offset: u64, count: u64 }
+}
+
+pub enum Inspect {
+    Tab(str)
+    Filter(str)
+    Sort(str)
+    Follow
+    Dedup
+    Page(u64)
+    Select(str)
+    Details { index: u64, at: f64, page: u64, list: ui.Id }
+}
+
+pub enum Preference {
+    Show
+    Save
+    Width(u64)
+    Rate(u64)
+    ResetDir
+    Days(u64)
+    Confirm(bool)
+    Cancel
+    Delete
+    Auto
+    Channel(str)
+    Check
+    Install
+    Notes
+    Restart
+    Dismiss
+}
+
+priv struct Preferences {
+    visible: bool = false
+    draft: Settings = Settings {}
+    path: str = ""
+    override_dir: bool = false
+    days: u64 = 30
+    bytes: u64 = 0
+    runs: u64 = 0
+    deleting: Vec<str> = []
+    updates: Updates = Updates {}
+}
+
+priv const GRID_LIMIT: u64 = 24
+
+pub struct Desktop {
+    project: ProjectView = ProjectView {}
+    settings: Settings = Settings {}
+    prefs: Preferences = Preferences {}
+    exe: str = ""
+    home: str = ""
+    data: str = ""
+    headless: bool = false
+    history: History = History {}
+    replay: bool = false
+    live: Vec<Model> = []
+    selected: u64 = 0
+    empty: Model = Model {}
+    pane: Pane = Pane {}
+    other: Pane = Pane {}
+    tiles: Vec<Tile> = []
+    pictures: Vec<Picture> = []
+    picker: Option<Picker> = .None
+    trees: bool = false
+    sidebar: bool = true
+    zone: i64 = 0
+    message: str = ""
+    clipboard: str = ""
+    reveal: Option<ui.Id> = .None
+    exporting: bool = false
+    reviewing: bool = false
+    now: f64 = 0.0
+    actions: Vec<Action> = []
+    quit: bool = false
+}
+
+pub fn Desktop.model(d: Desktop) -> view Model from { d } {
+    if d.replay {
+        if !d.pane.focus.page.is_empty() { return d.history.player.full }
+        return d.history.player.current
+    }
+    if d.selected < d.live.len() { return d.live[d.selected] }
+    d.empty
+}
+
+pub fn Desktop.run(d: Desktop, id: str) -> view Model from { d } {
+    if d.replay && d.history.player.full.id == id { return d.history.player.full }
+    for i in 0..d.live.len() { if d.live[i].id == id { return d.live[i] } }
+    d.empty
+}
+
+pub fn Desktop.switch(mut d: Desktop, history: bool) {
+    if history != d.replay {
+        std.mem.swap(mut d.pane, mut d.other)
+        d.replay = history
+    }
+    d.project.configuring = .None
+    d.trees = false
+}
+
+pub fn Desktop.select(mut d: Desktop, i: u64) {
+    if i >= d.live.len() { return }
+    d.switch(false)
+    d.selected = i
+    d.pane.select()
+}
+
+pub fn Desktop.scan(mut d: Desktop, mut runs: Runs, keep_tree: bool = true) needs { std.sys.Host, SQLite, Posix } fails { Error } {
+    let previous = d.project.root.clone()
+    d.project.scan(d.home, keep_tree)?
+    d.switch(false)
+    if previous != d.project.root {
+        // Drain cancelled processes normally for history, but never reattach
+        // their late events to the new project's live view.
+        runs.stop()
+        d.live.clear()
+        d.selected = 0
+        d.pane = Pane {}
+        d.other.follow_run = ""
+        d.tiles.clear()
+    }
+    d.settings.last_project_dir = .Some(d.project.root.clone())
+    if !d.headless { d.settings.save()? }
+}
+
+pub fn Desktop.load(mut d: Desktop, store: Store, id: str, seconds: f64 = 0.0) needs { SQLite } fails { Error } {
+    d.history.refresh(store)?
+    d.history.player = Replay.load(store, id, seconds)?
+    d.switch(true)
+    d.pane.select()
+    d.pane.blocks.clear()
+    d.history.show_flaky = false
+}
+
+pub fn Desktop.open(mut d: Desktop, page: str) fails { Error } {
+    if d.replay {
+        let .Some(i) = d.history.player.full.page_no(page) else { fail Error { message: "No page $page in this recording." } }
+        d.history.player.player.playing = false
+        d.pane.focus = Focus.open(d.history.player.full.pages[i], d.history.player.player.at, false)
+    } else {
+        if d.selected >= d.live.len() { return }
+        let .Some(i) = d.live[d.selected].page_no(page) else { return }
+        d.pane.focus = Focus.open(d.live[d.selected].pages[i], d.now, true)
+    }
+    d.pane.selected_page = page.clone()
+    d.pane.log_file = ""
+    d.pane.log_test = ""
+}
+
+pub fn Desktop.back(mut d: Desktop) {
+    if d.picker.is_some() { d.picker = .None; return }
+    if d.trees { d.trees = false; return }
+    if !d.prefs.deleting.is_empty() { d.prefs.deleting.clear(); return }
+    if d.prefs.visible { d.prefs.visible = false; return }
+    if d.project.configuring.is_some() { d.project.configuring = .None; return }
+    d.pane.clear()
+}
+
+pub fn Desktop.launch(mut d: Desktop, mut runs: Runs, s: Suite, args: Vec<str>, selected: str = "", follow: bool = false)
+    needs { std.sys.Host, SQLite, Posix } fails { Error } {
+    if d.prefs.updates.installing { fail Error { message: "Wait for the update to finish before starting a run." } }
+    let id = runs.start(s, args, d.settings, selected)?
+    for m in d.live {
+        if m.end != 0.0 {
+            if d.replay { let _ = d.other.collapsed.insert(m.id.clone()) }
+            else { let _ = d.pane.collapsed.insert(m.id.clone()) }
+        }
+    }
+    d.live.push(Model { id: id.clone(), label: s.label.clone(), runner: s.kind.clone(), start: d.now })
+    if follow { d.pane.follow_run = id }
+    else { d.select(d.live.len() - 1) }
+}
+
+pub fn Desktop.dequeue(mut d: Desktop, mut runs: Runs, at: u64) needs { std.sys.Host, SQLite, Posix } fails { Error } {
+    let .Some(q) = d.project.queue.try_remove(at) else { return }
+    for i in 0..d.project.suites.len() {
+        if d.project.suites[i].id == q.id {
+            let suite = d.project.suites[i].clone()
+            d.launch(mut runs, suite, q.args)?
+            return
+        }
+    }
+}
+
+pub fn Desktop.busy(d: Desktop) -> bool {
+    for m in d.live { if m.end == 0.0 { return true } }
+    false
+}
+
+pub fn Desktop.next_run(mut d: Desktop, mut runs: Runs) needs { std.sys.Host, SQLite, Posix } {
+    while !d.project.queue.is_empty() && !d.busy() {
+        d.dequeue(mut runs, 0) catch { Error { message } => d.message = message }
+    }
+}
+
+priv fn rerun_target(m: Model, project: ProjectView, page: str) -> (Suite, Vec<str>, str)
+    needs { std.sys.Host, SQLite } fails { Error } {
+    let s = run_suite(m, project.suites)?
+    let args = m.user.clone() ?? project.defaults.clone()
+    if page.is_empty() { return (s, args, m.selected_test.clone()) }
+    let .Some(i) = m.page_no(page) else { fail Error { message: "No page selected." } }
+    let .Some(j) = m.test_no(m.pages[i].test_id) else { fail Error { message: "This page has no associated test." } }
+    let filter = rerun_args(m.runner, m.dir, m.tests[j])
+    if filter.is_empty() { fail Error { message: "The runner did not report a usable test location." } }
+    let single = without_selectors(m.runner, args)?
+    for arg in move filter { single.push(move arg) }
+    (s, single, m.tests[j].id.clone())
+}
+
+pub fn Desktop.follow(mut d: Desktop, store: Store, i: u64, page: str) needs { std.sys.Fs, SQLite } fails { Error } {
+    let old = std.mem.replace(mut d.pane.focus, Focus {})
+    d.pane.follow_run = ""
+    d.select(i)
+    d.open(page)?
+    d.pane.focus.table = old.table.clone()
+    d.pane.focus.player.speed = old.player.speed
+    if !old.compare.lanes.is_empty() {
+        d.pane.focus.compare = comparison_for(store, d.live[i], page, old.compare.lanes.len(), old.compare.by_step)?
+    }
+}
+
+pub fn Desktop.receive(mut d: Desktop, store: Store, batch: Vec<Message>) needs { std.sys.Fs, SQLite } {
+    for event in batch {
+        let i = d.live.len()
+        while i > 0 {
+            i -= 1
+            if d.live[i].id != event.run { continue }
+            d.live[i].apply(event)
+            if d.pane.follow_run == event.run && text(event.obj, "type") == "pageOpened" &&
+                text(event.obj, "testId") == d.live[i].selected_test {
+                d.follow(store, i, text(event.obj, "pageId")) catch { Error { message } => d.message = message }
+            }
+            if text(event.obj, "type") == "processExited" {
+                if d.pane.follow_run == event.run { d.pane.follow_run = ""; d.message = "The re-run opened no page for this test." }
+                if d.other.follow_run == event.run { d.other.follow_run = "" }
+            }
+            break
+        }
+    }
+}
+
+priv fn edit_table(mut t: Table, action: Inspect) {
+    if action is .Details { index, page, .. } {
+        t.expanded = if t.expanded == .Some(index) { .None } else { .Some(index) }
+        t.follow = false
+        t.page = page
+        return
+    }
+    t.expanded = .None
+    match action {
+        .Tab(name) => {
+            t.tab = name.clone()
+            t.search = ""
+            t.filter = "All"
+            t.sort = "Time"
+            t.desc = false
+            t.follow = true
+        }
+        .Filter(value) => t.filter = value.clone()
+        .Sort(value) => {
+            t.desc = value == t.sort && !t.desc
+            t.sort = value.clone()
+            t.follow = false
+        }
+        .Follow => {
+            t.follow = !t.follow
+            if t.follow { t.sort = "Time"; t.desc = false }
+        }
+        .Dedup => t.dedup = !t.dedup
+        .Page(i) => { t.page = i; t.follow = false; return }
+        .Select(_) | .Details { .. } => ()
+    }
+    t.page = 0
+}
+
+priv fn control_player(mut p: Player, action: Transport) {
+    match action {
+        .Toggle => p.toggle()
+        .Speed => {
+            p.speed = if p.speed == 0.25 { 0.5 } else if p.speed == 0.5 { 0.75 } else if p.speed == 0.75 { 1.0 }
+                else if p.speed == 1.0 { 1.5 } else if p.speed == 1.5 { 2.0 } else { 0.25 }
+        }
+        .Follow => { p.follow = true; p.playing = false; p.at = p.end }
+        .Ratio(ratio) => p.seek(p.start + (p.end - p.start) * ratio.to_f64())
+        .Seek(at) => p.seek(at)
+        .Scrub(delta) => { p.playing = false; p.seek(p.at + delta) }
+        _ => ()
+    }
+}
+
+pub fn Desktop.transport(mut d: Desktop, store: Store, action: Transport) needs { std.sys.Fs, SQLite } fails { Error } {
+    if d.pane.focus.page.is_empty() {
+        if d.replay { control_player(mut d.history.player.player, action); d.history.player.sync() }
+        return
+    }
+    match action {
+        .Step(delta) => {
+            if !d.pictures.is_empty() { d.pane.focus.player.step(d.pictures[0].recording, delta) }
+        }
+        .Align(by_step) => d.pane.focus.compare.by_step = by_step
+        .Compare => {
+            if d.pane.focus.compare.lanes.is_empty() {
+                d.pane.focus.compare = comparison_for(store, d.model(), d.pane.focus.page, 1, true)?
+            } else { d.pane.focus.compare = Comparison {} }
+        }
+        .Lanes { offset, count } => d.pane.focus.compare.show(store, offset, count)?
+        _ => control_player(mut d.pane.focus.player, action)
+    }
+}
+
+pub fn Desktop.playing(d: Desktop) -> bool {
+    if d.pane.focus.page.is_empty() { return d.replay && d.history.player.player.playing }
+    d.pane.focus.player.playing || d.pane.focus.player.follow
+}
+
+pub fn Desktop.advance(mut d: Desktop, elapsed: f64, was_playing: bool) {
+    // Play can be the first action after a long idle interval. Only time
+    // since the last playing frame belongs to this recording.
+    let dt = if was_playing { elapsed } else { 0.0 }
+    if d.pane.focus.page.is_empty() {
+        if d.replay && d.history.player.player.advance(dt) { d.history.player.sync() }
+        let at = if d.replay { d.history.player.player.at } else { d.now }
+        d.tiles = grid_tiles(d.model(), at, d.pane.hide)
+        if d.pane.grid_page * GRID_LIMIT >= d.tiles.len() { d.pane.grid_page = 0 }
+    } else if d.replay { d.pane.focus.advance(d.history.player.full, d.now, dt) }
+    else if d.selected < d.live.len() { d.pane.focus.advance(d.live[d.selected], d.now, dt) }
+}
+
+pub fn Desktop.edit(mut d: Desktop, name: str, value: str) fails { Error } {
+    match name {
+        "project" => d.project.path = value.clone()
+        "storage" => d.prefs.path = value.clone()
+        "search" => {
+            if d.pane.focus.page.is_empty() { d.pane.table.search = value.clone(); d.pane.table.page = 0 }
+            else { d.pane.focus.table.search = value.clone(); d.pane.focus.table.page = 0 }
+        }
+        _ => {
+            let .Some(i) = d.project.configuring else { return }
+            if name == "args" { d.project.drafts[i].raw = value.clone() }
+            else if name == "tag-search" { d.project.drafts[i].search = value.clone() }
+            else { d.project.drafts[i].edit(d.project.suites[i].kind, name, value)? }
+        }
+    }
+}
+
+priv fn show_visual(store: Store, run: str, id: str) needs { std.sys.Host, SQLite } fails { Error } {
+    let groups = visual_groups(store, run)?
+    let .Some(items) = groups.get_view(id) else { fail Error { message: "No retained captures for this test." } }
+    open_external(report(store, run, items)?)?
+}
+
+pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut runs: Runs, mut helpers: Helpers)
+    needs { std.sys.Host, SQLite, Posix } fails { Error } {
+    match move action {
+        .Exit => d.quit = true
+        .Back => d.back()
+        .Dismiss => d.message = ""
+        .Copy(value) => d.clipboard = value
+        .Switch(history) => {
+            d.switch(history)
+            if history { d.history.refresh(store)? }
+        }
+        .Scan => d.scan(mut runs)?
+        .Edit { name, value } => d.edit(name, value)?
+        .Browse { path, storage } => {
+            let folder = expand_home(path, d.home)
+            d.picker = .Some(Picker.open(if is_dir(folder) { folder } else { d.home.clone() }, storage)?)
+        }
+        .Choose => {
+            let picked = std.mem.replace(mut d.picker, .None)
+            if move picked is .Some(folder) {
+                if folder.storage { d.prefs.path = folder.path }
+                else { d.project.path = folder.path; d.scan(mut runs, false)? }
+            }
+        }
+        .Trees => d.trees = !d.trees
+        .Worktree(i) => {
+            if i >= d.project.trees.items.len() { return }
+            d.project.path = d.project.trees.folder(i)
+            d.scan(mut runs, false)?
+        }
+        .Configure(i) => {
+            if i >= d.project.suites.len() { return }
+            d.project.configuring = .Some(i)
+            d.project.drafts[i].search = ""
+            if !d.project.drafts[i].loaded { helpers.tags(mut d.project, i) }
+        }
+        .Tag(tag) => { if d.project.configuring is .Some(i) { d.project.drafts[i].check_tag(tag)? } }
+        .Tags => { if d.project.configuring is .Some(i) { helpers.tags(mut d.project, i) } }
+        .Start => {
+            let .Some(i) = d.project.configuring else { return }
+            let args = d.project.drafts[i].args(d.project.suites[i].kind)?
+            d.project.enqueue(i, args)
+            d.project.configuring = .None
+        }
+        .Queue(i) => {
+            let defaults = d.project.defaults.clone()
+            d.project.enqueue(i, defaults)
+            d.project.configuring = .None
+        }
+        .All => { d.project.enqueue_all("all"); d.project.configuring = .None }
+        .Now(i) => d.dequeue(mut runs, i)?
+        .Remove(i) => { let _ = d.project.queue.try_remove(i) }
+        .ClearQueue => d.project.queue.clear()
+        .Stop(id) => runs.stop(id)
+        .Select(i) => d.select(i)
+        .Collapse(id) => toggle_set(mut d.pane.collapsed, id)
+        .Hide => { d.pane.hide = !d.pane.hide; d.pane.grid_page = 0; d.pane.blocks.clear() }
+        .Sidebar => d.sidebar = !d.sidebar
+        .Rerun(id) => {
+            let (s, args, selected) = rerun_target(d.run(id), d.project, "")?
+            d.launch(mut runs, s, args, selected)?
+        }
+        .RerunTest => {
+            if !d.pane.follow_run.is_empty() { return }
+            let (s, args, selected) = rerun_target(d.model(), d.project, d.pane.focus.page)?
+            d.launch(mut runs, s, args, selected, true)?
+        }
+        .OpenTest { run, id } => {
+            if !d.replay && d.model().id != run {
+                for i in 0..d.live.len() { if d.live[i].id == run { d.select(i); break } }
+            }
+            let key = "$run/$id"
+            if d.pane.expanded.remove(key).is_none() {
+                let statuses = recent_results(store, d.run(run), id)?
+                d.pane.expanded.insert(key, move statuses)
+            }
+            let page = page_for_test(d.model(), id)
+            if !page.is_empty() { d.open(page)? }
+            else { d.pane.clear(); d.pane.log_test = id }
+        }
+        .Visual { run, id } => {
+            if d.reviewing { return }
+            helpers.background(d.exe, .Review, [d.data.clone(), run, id])?
+            d.reviewing = true
+        }
+        .Export { run, page } => {
+            if d.exporting { return }
+            let input = frame_path(d.data, run, page)
+            if !exists(input) { fail Error { message: "No recording for this page." } }
+            let file = join(d.data, "exports/${sanitize(run)}-${sanitize(page)}.mp4")
+            helpers.background(d.exe, .Export(file.clone()), [input, file])?
+            d.exporting = true
+        }
+        .Exports => {
+            let folder = join(d.data, "exports")
+            mkdir(folder)?
+            open_external(folder)?
+        }
+        .Tile(i) => {
+            if i >= d.tiles.len() { return }
+            let tile = d.tiles[i].clone()
+            if !tile.page.is_empty() { d.open(tile.page)? }
+            else if !tile.file.is_empty() { d.pane.log_file = tile.file.clone() }
+            else if !tile.tests.is_empty() { d.pane.log_test = d.model().tests[tile.tests[0]].id.clone() }
+        }
+        .GridPage(i) => d.pane.grid_page = i
+        .Refresh => d.history.refresh(store)?
+        .Flaky => d.history.show_flaky = !d.history.show_flaky
+        .Replay(id) => d.load(store, id)?
+        .Player(cmd) => d.transport(store, cmd)?
+        .Table(cmd) => {
+            if cmd is .Details { at, list, .. } {
+                if d.replay || !d.pane.focus.page.is_empty() { d.transport(store, .Seek(at))? }
+                d.reveal = .Some(list)
+            }
+            if cmd is .Select(id) { d.pane.selected_page = id.clone(); d.pane.table.page = 0; d.pane.table.expanded = .None }
+            else if d.pane.focus.page.is_empty() { edit_table(mut d.pane.table, cmd) }
+            else { edit_table(mut d.pane.focus.table, cmd) }
+        }
+        .Preferences(cmd) => d.preferences(cmd, store, runs, mut helpers)?
+    }
+}
+
+priv fn page_for_test(m: Model, id: str) -> str {
+    let i = m.pages.len()
+    while i > 0 {
+        i -= 1
+        if m.pages[i].test_id == id { return m.pages[i].id.clone() }
+    }
+    ""
+}
+
+pub fn Desktop.preferences(mut d: Desktop, cmd: Preference, store: Store, runs: Runs, mut helpers: Helpers)
+    needs { std.sys.Host, SQLite } fails { Error } {
+    match cmd {
+        .Show => {
+            d.prefs.visible = true
+            d.prefs.draft = d.settings.clone()
+            d.prefs.path = d.settings.recordings_dir.clone() ?? ""
+            d.prefs.override_dir = std.sys.Env.var("TESTUDO_DATA_DIR").is_some()
+            d.prefs.bytes = directory_size(join(d.data, "runs"))
+            d.prefs.runs = store.finished()?.len()
+        }
+        .Save => {
+            let path = expand_home(d.prefs.path.trim(), d.home)
+            if !path.is_empty() && !path.starts_with("/") { fail Error { message: "Enter an absolute folder path." } }
+            d.prefs.draft.recordings_dir = if path.is_empty() { .None } else { .Some(path) }
+            d.prefs.draft.save()?
+            if d.prefs.draft.update_channel != d.settings.update_channel && !d.prefs.updates.ready && !d.prefs.updates.installing {
+                d.prefs.updates.generation += 1
+                d.prefs.updates.checking = false
+                d.prefs.updates.checked = 0
+                d.prefs.updates.available = .None
+                d.prefs.updates.status = ""
+            }
+            d.settings = d.prefs.draft.clone()
+            d.prefs.visible = false
+        }
+        .Width(px) => d.prefs.draft.frame_max_px = px
+        .Rate(rate) => d.prefs.draft.frame_rate = rate
+        .ResetDir => d.prefs.path = ""
+        .Days(n) => d.prefs.days = n
+        .Confirm(all) => {
+            let before = if all { 1.0e16 } else { d.now - d.prefs.days.to_f64() * 86400000.0 }
+            d.prefs.deleting = store.finished(before)?
+            if d.prefs.deleting.is_empty() { d.message = "No finished runs match this selection." }
+        }
+        .Cancel => d.prefs.deleting.clear()
+        .Delete => {
+            let report = store.delete(d.prefs.deleting)?
+            if d.prefs.deleting.contains(d.history.player.full.id) {
+                d.history.player = Replay {}
+                if d.replay { d.pane.select() } else { d.other.select() }
+            }
+            d.prefs.deleting.clear()
+            d.prefs.runs = store.finished()?.len()
+            d.prefs.bytes = directory_size(join(d.data, "runs"))
+            d.message = "Deleted ${report.runs} runs and freed ${decimal(report.bytes.to_f64() / 1048576.0)} MB."
+            d.history.refresh(store)?
+        }
+        .Auto => d.prefs.draft.check_updates = !d.prefs.draft.check_updates
+        .Channel(channel) => d.prefs.draft.update_channel = channel.clone()
+        .Check => helpers.update(mut d.prefs.updates, d.settings.update_channel, false)?
+        .Install | .Restart => {
+            if !runs.jobs.is_empty_linear() || !d.project.queue.is_empty() {
+                fail Error { message: "Finish active and queued runs before updating." }
+            }
+            if cmd is .Install { helpers.update(mut d.prefs.updates, d.settings.update_channel, true)? }
+            else if d.prefs.updates.ready { relaunch(d.exe, d.project.root)?; d.quit = true }
+        }
+        .Notes => { if d.prefs.updates.available is .Some(u) { open_external(u.url)? } }
+        .Dismiss => d.prefs.updates.dismissed = true
+    }
+}

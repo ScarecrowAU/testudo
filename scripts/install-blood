@@ -1,0 +1,41 @@
+#!/bin/sh
+# Keep this checkout's compiler and matching precompiled standard library
+# together. No installer, login shell edits or machine-wide changes.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+version=$(sed -n 's/^ *toolchain: "\([0-9.]*\)"/\1/p' "$repo/package.blood")
+case "$version/$(uname -sm)" in
+    "0.0.19/Linux x86_64")
+        host=linux-x86_64
+        sha=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
+    "0.0.19/Linux aarch64")
+        host=linux-arm64
+        sha=248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90 ;;
+    "0.0.19/Darwin arm64")
+        host=macos-arm64
+        sha=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
+    *) echo "No pinned Blood $version archive for $(uname -sm)" >&2; exit 1 ;;
+esac
+dest=$repo/target/blood-$version
+if [ ! -x "$dest/blood" ]; then
+    mkdir -p "$repo/target"
+    tmp=$(mktemp -d "$repo/target/.toolchain.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    archive=blood-$version-$host.tar.gz
+    url=https://github.com/anomalyco/blood/releases/download/v$version/$archive
+    echo "Downloading $url" >&2
+    curl -fsSL --retry 3 "$url" -o "$tmp/$archive"
+    cd "$tmp"
+    if command -v sha256sum >/dev/null; then
+        printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
+    else
+        printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 -c -
+    fi
+    mkdir install
+    tar -xzf "$archive" -C install
+    test -x install/blood
+    test -s install/std-store/sysroot.k2
+    mv install "$dest"
+    cd "$repo"
+fi
+"$dest/blood" --version

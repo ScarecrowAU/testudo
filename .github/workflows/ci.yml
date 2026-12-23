@@ -16,15 +16,15 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   # Filtered per job, not with `on.paths`, so a docs-only PR still reports
   # the required `CI` check instead of leaving it pending.
   changes:
     name: Changes
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       code: ${{ steps.filter.outputs.code == 'true' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
     steps:
@@ -34,24 +34,26 @@ jobs:
         with:
           filters: |
             code:
-              - "crates/**"
+              - "src/**"
               - "adapters/**"
-              - "Cargo.toml"
-              - "Cargo.lock"
+              - "examples/acme-shop/**"
+              - "package.blood"
+              - "package.lock"
+              - "packaging/**"
+              - "schemas/**"
+              - "scripts/**"
               - "Makefile"
               - ".github/workflows/ci.yml"
 
-  # Cheap, needs no build: runs on every change.
-  fmt:
-    name: Rustfmt
+  scripts:
+    name: Scripts and adapters
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          components: rustfmt
-      - run: cargo fmt --all --check
+      - run: |
+          for f in scripts/*; do bash -n "$f"; done
+          for f in adapters/js/*.mjs; do node --check "$f"; done
+          node -e "require('./schemas/testudo-config.schema.json')"
 
   test:
     name: ${{ matrix.name }}
@@ -63,59 +65,104 @@ jobs:
         include:
           - name: Linux
             os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
           - name: macOS
             os: macos-15
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-
-      # gpui's Linux backends (Wayland, X11, fonts) link against these.
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libfontconfig-dev libfreetype-dev \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libx11-xcb-dev libxcb1-dev libvulkan-dev
+            clang mold libsqlite3-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libvulkan1 mesa-vulkan-drivers fonts-dejavu-core python3-jsonschema
 
-      # rust-cache's own key ignores [profile] changes, which recompile every
-      # crate; keyed on the manifest too, such a change saves a fresh cache
-      # instead of restoring a stale one on every run.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ hashFiles('Cargo.toml') }}
+      - name: Check the editor schema against the parser fixtures and README
+        if: runner.os == 'Linux'
+        shell: /usr/bin/python3 {0}
+        run: |
+          import json, pathlib, sqlite3
+          from jsonschema import Draft7Validator
+          schema = json.loads(pathlib.Path("schemas/testudo-config.schema.json").read_text())
+          Draft7Validator.check_schema(schema)
+          validator = Draft7Validator(schema)
+          examples = json.loads(pathlib.Path("schemas/testudo-config.cases.json").read_text())
+          readme = pathlib.Path("README.md").read_text().split("```json5\n", 1)[1].split("```", 1)[0]
+          examples["valid"].append(json.loads(sqlite3.connect(":memory:").execute("SELECT json(?)", (readme,)).fetchone()[0]))
+          for example in examples["valid"]:
+              validator.validate(example)
+          for example in examples["invalid"]:
+              assert not validator.is_valid(example), example
+
+      - name: Install pinned Blood compiler and standard library
+        run: make toolchain
 
       # The updater compares the tag with the version built into the binary.
       - name: Check the tag matches the version
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+          version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME, package.blood $version"; exit 1; }
 
-      # Optimised (tests decode recorded frames), but without the release
-      # profile's LTO and single codegen unit, which only the shipped binaries
-      # need and which make every test binary slow to link.
-      - name: Test
-        run: >-
-          cargo test --workspace --locked --release
-          --config 'profile.release.lto=false'
-          --config 'profile.release.codegen-units=16'
+      - name: Check, lint and test
+        run: |
+          make lint test
+          git diff --exit-code -- package.blood package.lock
 
-      - name: Build release binaries
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: make build
+      - name: Build and exercise staged release binaries
+        env:
+          TESTUDO_DATA_DIR: ${{ runner.temp }}/history
+          TESTUDO_CONFIG_DIR: ${{ runner.temp }}/config
+        run: |
+          make install DESTDIR="$RUNNER_TEMP/stage" PREFIX=/usr/local MACAPPDIR=/Applications
+          bin="$RUNNER_TEMP/stage/usr/local/bin"
+          "$bin/testudo" --version | grep -F "(${GITHUB_SHA:0:7})"
+          "$bin/testudo-cli" --version | grep -F "(${GITHUB_SHA:0:7})"
+          "$bin/testudo-cli" run cmd:/bin/sh . -- -c 'echo smoke'
+          "$bin/testudo-cli" history | grep -F passed
+          if [ "$RUNNER_OS" = Linux ]; then
+            readelf -d "$bin/testudo-cli" > "$RUNNER_TEMP/libraries"
+            if grep -E 'lib(wayland|xcb|freetype|harfbuzz|wgpu)' "$RUNNER_TEMP/libraries"; then exit 1; fi
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: runner.os == 'Linux' && github.ref_type != 'tag'
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Record and replay the Playwright and Vitest demo
+        if: runner.os == 'Linux' && github.ref_type != 'tag'
+        working-directory: examples/acme-shop
+        env:
+          TESTUDO_DATA_DIR: ${{ runner.temp }}/acme-history
+          TESTUDO_CONFIG_DIR: ${{ runner.temp }}/config
+          TESTUDO_NO_SHELL_ENV: "1"
+        run: |
+          npm ci
+          node_modules/.bin/playwright install --with-deps --only-shell chromium
+          bin="$RUNNER_TEMP/stage/usr/local/bin"
+          "$bin/testudo-cli" run . --quiet
+          "$bin/testudo-cli" history > "$RUNNER_TEMP/runs"
+          grep -E 'passed +11 +0 +0 .*Vitest' "$RUNNER_TEMP/runs"
+          grep -E 'passed +8 +0 +0 .*Playwright' "$RUNNER_TEMP/runs"
+          run=$(awk '/Playwright/ {print $1}' "$RUNNER_TEMP/runs")
+          "$bin/testudo-cli" show "$run" | grep -E 'frames=[1-9]'
+          "$bin/testudo" . --replay "$run" --at 3 --screenshot "$RUNNER_TEMP/history.png"
+          test -s "$RUNNER_TEMP/history.png"
 
       # Portable layout: the binaries find adapters/ next to themselves.
       # Named by target triple, which is how the updater finds its archive.
       - name: Package
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          name=testudo-${GITHUB_REF_NAME}-$(rustc -vV | sed -n 's/^host: //p')
+          name=testudo-${GITHUB_REF_NAME}-${{ matrix.target }}
           mkdir -p "dist/$name/adapters"
           cp target/release/testudo target/release/testudo-cli README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
           cp adapters/js/*.mjs adapters/js/package.json "dist/$name/adapters/"
@@ -169,18 +216,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.minisig --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
 
-  # The one check branch rules require: passes when formatting is clean and
+  # The one check branch rules require: passes when scripts are valid and
   # the tests passed or were skipped as irrelevant, fails otherwise. (A skipped
   # matrix job reports no per-platform checks, so those can't be required.)
   ci:
     name: CI
     if: always()
-    needs: [changes, fmt, test]
+    needs: [changes, scripts, test]
     runs-on: ubuntu-24.04
     steps:
       - name: Check results
         run: |
-          echo "changes=${{ needs.changes.result }} fmt=${{ needs.fmt.result }} test=${{ needs.test.result }}"
+          echo "changes=${{ needs.changes.result }} scripts=${{ needs.scripts.result }} test=${{ needs.test.result }}"
           [ "${{ needs.changes.result }}" = success ] || exit 1
-          [ "${{ needs.fmt.result }}" = success ] || exit 1
+          [ "${{ needs.scripts.result }}" = success ] || exit 1
           case "${{ needs.test.result }}" in success|skipped) ;; *) exit 1 ;; esac

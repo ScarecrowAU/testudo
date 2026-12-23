@@ -1,0 +1,36 @@
+#!/bin/sh
+# Build the roots in order: Blood serializes changes to a package store.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$repo"
+out=$repo/target/$1
+mkdir -p "$out"
+case "$1" in
+    debug) set -- --dev ;;
+    release)
+        # Stamp the immutable revision in a private copy. Never edit tracked
+        # sources or change the store an editor or dev build is using.
+        version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
+        commit=$(git rev-parse --verify HEAD 2>/dev/null || :)
+        case "$(uname -sm)" in
+            "Linux x86_64") target=x86_64-unknown-linux-gnu ;;
+            "Linux aarch64") target=aarch64-unknown-linux-gnu ;;
+            "Darwin arm64") target=aarch64-apple-darwin ;;
+            *) echo "Unsupported platform: $(uname -sm)" >&2; exit 1 ;;
+        esac
+        stage=$repo/target/blood-release
+        mkdir -p "$stage"
+        rm -rf "$stage/src"
+        cp -R src package.blood package.lock "$stage/"
+        sed -e "s/^priv const VERSION: .*/priv const VERSION: str = \"$version\"/" \
+            -e "s/^priv const COMMIT: .*/priv const COMMIT: str = \"$commit\"/" \
+            -e "s/^priv const TARGET: .*/priv const TARGET: str = \"$target\"/" \
+            src/build.blood > "$stage/src/build.blood"
+        cd "$stage"
+        set -- --release --lto off
+        ;;
+    *) echo "Usage: scripts/build debug|release" >&2; exit 2 ;;
+esac
+"$repo/scripts/blood" --frozen pkg fetch
+"$repo/scripts/blood" build testudo.main "$@" -o "$out/testudo"
+"$repo/scripts/blood" build testudo.cli.main "$@" -o "$out/testudo-cli"

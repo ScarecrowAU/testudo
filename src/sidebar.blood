@@ -1,0 +1,332 @@
+namespace testudo
+
+priv fn sidebar(mut v: ui.View<Action>, d: Desktop, w: f32, h: f32) {
+    let side = v.open_col("sidebar", ui.Box { w: fixed(w), h: .Fill, style: surface(mut v, SIDE) })
+    if d.replay {
+        history_list(mut v, d, w, h)
+        if !d.history.player.full.id.is_empty() {
+            rule(mut v, "history-run")
+            let g = v.open_scroll("tests", ui.Box { h: .Fill, pad: ui.Insets.all(10.0) })
+            run_view(mut v, d, d.model(), 0, w - 20.0)
+            v.end(move g)
+        }
+    } else {
+        suite_list(mut v, d.project, w, h)
+        rule(mut v, "suite-run")
+        let header = v.open_row("runs-head", ui.Box { align: .Center, pad: ui.Insets.xy(14.0, 10.0), gap: 8.0 })
+        heading(mut v, "Runs")
+        label(mut v, "${d.live.len()}", MUTED, 12.0)
+        v.end(move header)
+        let g = v.open_scroll("runs", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(10.0, 3.0) })
+        let i = d.live.len()
+        while i > 0 {
+            i -= 1
+            run_view(mut v, d, d.live[i], i, w - 20.0)
+        }
+        if d.live.is_empty() { label(mut v, "No runs this session", MUTED, 12.0) }
+        v.end(move g)
+    }
+    v.end(move side)
+}
+
+priv fn suite_list(mut v: ui.View<Action>, p: ProjectView, w: f32, h: f32) {
+    let section = v.open_col("suites", ui.Box { gap: 9.0, pad: ui.Insets.all(12.0) })
+    let header = row(mut v, "head", 8.0)
+    heading(mut v, "Suites")
+    label(mut v, "${p.suites.len()}", MUTED, 12.0)
+    v.space()
+    if !p.suites.is_empty() { button(mut v, "all", "Run all", .All, .Primary) }
+    v.end(move header)
+    if p.suites.is_empty() {
+        label(mut v, if p.root.is_empty() { "Choose a project to scan for tests." } else { "No Playwright or Vitest configs found." }, MUTED, 12.5)
+    } else {
+        let list = v.open_scroll("list", ui.Box { gap: 4.0, max_h: px(h * 0.32, 72.0, 340.0) })
+        for i in 0..p.suites.len() { suite_row(mut v, p, p.suites[i], i, w - 24.0) }
+        v.end(move list)
+    }
+    if !p.queue.is_empty() {
+        let waiting = row(mut v, "queue")
+        label(mut v, "${p.queue.len()} queued", BLUE, 12.0)
+        v.space()
+        small(mut v, "clear", "Clear queue", .ClearQueue, .Normal)
+        v.end(move waiting)
+    }
+    v.end(move section)
+}
+
+priv fn suite_row(mut v: ui.View<Action>, p: ProjectView, s: Suite, i: u64, w: f32) {
+    let selected = p.configuring == .Some(i)
+    let block = v.open_col(s.id, ui.Box { gap: 5.0, pad: ui.Insets.xy(5.0, 4.0), style: surface(mut v, if selected { ACTIVE } else { CARD }, 6.0) })
+    let g = row(mut v, "suite", 4.0)
+    let queued = p.position(s.id)
+    if queued is .Some(n) { badge(mut v, "number", "#${n + 1}", BLUE) }
+    else if s.problem.is_empty() {
+        play_button(mut v, "run", "Run ${s.label}", false, false, .Queue(i))
+    } else { label(mut v, "!", RED, 14.0, ui.FACE_BOLD) }
+    let room = if queued.is_some() { w - 130.0 } else { w - 102.0 }
+    let name = fit(mut v, s.label, room, ui.Font.sized(12.0, ui.FACE_MEDIUM))
+    v.button_box("config", name, .Fill, fixed(25.0), v.style(ui.Style {
+        color: .Some(rgb(INK)), hover_color: .Some(rgb(BLUE)), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, 5.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM), text_align: .Some(.Left)
+    }), .Configure(i))
+    if queued is .Some(n) {
+        small(mut v, "now", "Start", .Now(n), .Active)
+        small(mut v, "remove", "×", .Remove(n))
+    } else { mono(mut v, clipped(s.version, 9), MUTED, 10.5) }
+    v.end(move g)
+    if !s.problem.is_empty() { label(mut v, s.problem, RED, 11.5) }
+    if !s.warning.is_empty() { label(mut v, s.warning, GOLD, 11.5) }
+    if !s.install.is_empty() {
+        mono(mut v, s.install, BODY, 11.0)
+        small(mut v, "copy", "Copy install command", .Copy(s.install.clone()), .Normal)
+    }
+    v.end(move block)
+}
+
+priv fn summary_counts(mut v: ui.View<Action>, m: Model, i: u64, replay: bool) {
+    let c = m.counts()
+    let g = row(mut v, "summary", 5.0)
+    if !replay { v.on_click(.Select(i)) }
+    if c.passed > 0 { badge(mut v, "passed", "${c.passed} pass", GREEN) }
+    if c.failed > 0 { badge(mut v, "failed", "${c.failed} fail", RED) }
+    if c.running > 0 { badge(mut v, "running", "${c.running} live", BLUE) }
+    if c.skipped > 0 { badge(mut v, "skipped", "${c.skipped} skip", GOLD) }
+    let n = std.num.max(m.total, m.tests.len())
+    if n > 0 { label(mut v, "$n tests", MUTED, 11.5) }
+    v.end(move g)
+}
+
+priv fn run_view(mut v: ui.View<Action>, d: Desktop, m: Model, index: u64, w: f32) {
+    let collapsed = d.pane.collapsed.contains(m.id)
+    let selected = d.replay || d.selected == index
+    let bg = if selected { CARD } else { SIDE }
+    let box = v.open_col(m.id, ui.Box {
+        pad: ui.Insets.all(8.0), gap: 5.0, style: surface(mut v, bg, 8.0, if selected { 0x375574 } else { EDGE })
+    })
+    let top = row(mut v, "run", 4.0)
+    small(mut v, "collapse", if collapsed { "+" } else { "−" }, .Collapse(m.id.clone()))
+    flex(mut v, "name", m.label, w - 126.0, INK, 13.0, ui.FACE_SEMIBOLD)
+    if !d.replay { v.on_click(.Select(index)) }
+    status_badge(mut v, m.status)
+    v.end(move top)
+    summary_counts(mut v, m, index, d.replay)
+    if m.end != 0.0 || !d.replay {
+        let actions = row(mut v, "buttons", 6.0)
+        if m.end == 0.0 { small(mut v, "stop", "Stop", .Stop(m.id.clone()), .Danger) }
+        else {
+            small(mut v, "again", "Re-run", .Rerun(m.id.clone()), .Normal)
+            if !d.replay { small(mut v, "replay", "Replay", .Replay(m.id.clone()), .Normal) }
+            v.space()
+            mono(mut v, duration(later(m.end - m.start, 0.0)))
+        }
+        v.end(move actions)
+    }
+    if !collapsed { test_rows(mut v, d, m, w - 18.0) }
+    v.end(move box)
+}
+
+// Keep native scrolling and hit testing for variable-height rows. Measure
+// whole blocks, including expanded errors, and reserve their space when off
+// screen. The partial tail can grow as tests arrive, so always lay it out.
+priv const TEST_BLOCK: u64 = 32
+
+@derive(Copy)
+priv struct RowBlock { visible: bool, height: f32 }
+
+priv fn test_rows(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32) {
+    let rows = test_order(m, d.pane.hide)
+    for b in 0..(rows.len() + TEST_BLOCK - 1) / TEST_BLOCK {
+        let start = b * TEST_BLOCK
+        let end = std.num.min(start + TEST_BLOCK, rows.len())
+        let state = d.pane.blocks.lookup(v.scope_id().index(b).bits)
+        let visible = if state is .Some(block) { block.visible } else { b < 2 }
+        if visible || rows.len() <= TEST_BLOCK * 2 || end - start < TEST_BLOCK {
+            let body = v.open_col_ix(b, ui.Box { gap: 5.0 })
+            for i in start..end { test_row(mut v, d, m, m.tests[rows[i].index], w) }
+            v.end(move body)
+        } else {
+            let height = if state is .Some(block) { block.height } else { TEST_BLOCK.to_f32() * 27.0 - 5.0 }
+            let padding = v.open_col_ix(b, ui.Box { h: fixed(height) })
+            v.end(move padding)
+        }
+    }
+}
+
+priv fn listed_tests(m: Model, hide: bool) -> u64 {
+    if !hide { return m.tests.len() }
+    let counts = m.counts()
+    counts.running + counts.pending + counts.failed
+}
+
+priv fn visible_tests(mut d: Desktop, scene: ui.Scene<Action>) -> bool {
+    if !d.sidebar || d.prefs.visible || d.trees || d.picker.is_some() { return false }
+    let list = ui.key("main").child("body").child("sidebar").child(if d.replay { "tests" } else { "runs" })
+    let .Some(viewport) = scene.rect_of(list) else { return false }
+    let changed = false
+    let runs: u64 = if d.replay { 1 } else { d.live.len() }
+    for i in 0..runs {
+        let n = if d.replay { listed_tests(d.model(), d.pane.hide) } else { listed_tests(d.live[i], d.pane.hide) }
+        if n <= TEST_BLOCK * 2 { continue }
+        let run = if d.replay { d.model().id.clone() } else { d.live[i].id.clone() }
+        if d.pane.collapsed.contains(run) { continue }
+        let id = list.child(run)
+        for b in 0..n / TEST_BLOCK {
+            let key = id.index(b)
+            let .Some(rect) = scene.rect_of(key) else { break }
+            let visible = rect.y + rect.h >= viewport.y - 300.0 && rect.y <= viewport.y + viewport.h + 300.0
+            let previous = if d.pane.blocks.lookup(key.bits) is .Some(block) { block.visible } else { b < 2 }
+            if visible != previous { changed = true }
+            d.pane.blocks.insert(key.bits, RowBlock { visible, height: rect.h })
+        }
+    }
+    changed
+}
+
+priv fn test_icon(status: str) -> str {
+    match status {
+        "passed" => "✓"
+        "failed" | "timedOut" => "×"
+        "running" => "●"
+        "pending" => "○"
+        _ => "–"
+    }
+}
+
+// Only read the database once, on expansion. Paint remains pure while the
+// playhead is moving or new events are arriving.
+priv fn recent_results(store: Store, m: Model, id: str) -> Vec<str> needs { SQLite } fails { Error } {
+    let .Some(i) = m.test_no(id) else { return [] }
+    if m.tests[i].file.is_empty() || m.tests[i].path.is_empty() { return [] }
+    let rows = store.results(m.tests[i].file, m.tests[i].path, 20)?
+    let result: Vec<str> = []
+    for j in 0..rows.len() { result.push(rows[rows.len() - j - 1][1].clone()) }
+    result
+}
+
+priv fn recent_strip(mut v: ui.View<Action>, results: Vec<str>) {
+    if results.is_empty() { return }
+    let flaky = results.contains("passed") && (results.contains("failed") || results.contains("timedOut"))
+    let recent = row(mut v, "results", 6.0)
+    label(mut v, "Last ${results.len()}", MUTED, 11.0)
+    v.canvas("strip", ui.Size { w: results.len().to_f32() * 7.0, h: 12.0 }) { mut c, _ =>
+        for i in 0..results.len() {
+            let x = 3.0 + 7.0 * i.to_f32()
+            stroke(mut c, x, 1.0, x, 11.0, status_color(results[i]), 5.0)
+        }
+    }
+    if flaky { label(mut v, "Flaky", GOLD, 11.0) }
+    v.end(move recent)
+}
+
+priv fn test_row(mut v: ui.View<Action>, d: Desktop, m: Model, t: Case, w: f32) {
+    let key = "${m.id}/${t.id}"
+    let group = v.open_col(t.id, ui.Box { gap: 3.0 })
+    let head = v.open_row("test", ui.Box { align: .Center, gap: 5.0, pad: ui.Insets.xy(3.0, 2.0), style: surface(mut v, CARD, 4.0, 0, true) })
+    v.on_click(.OpenTest { run: m.id.clone(), id: t.id.clone() })
+    if t.status == "passed" { tick(mut v, GREEN) }
+    else { label(mut v, test_icon(t.status), status_color(t.status), 13.0, ui.FACE_BOLD) }
+    flex(mut v, "title", t.title, w - 84.0, if t.status == "pending" { DIM } else { BODY }, 12.0)
+    if t.duration > 0.0 { mono(mut v, duration(t.duration), MUTED, 10.5) }
+    v.end(move head)
+    let step = t.current()
+    if !step.is_empty() { flex(mut v, "step", "    ${step}", w - 14.0, MUTED, 11.0) }
+    if !t.note.is_empty() { label(mut v, t.note, GOLD, 11.5) }
+    if d.pane.expanded.get_view(key) is .Some(results) {
+        if !t.file.is_empty() { label(mut v, "${t.file}:${t.line}", MUTED, 11.0) }
+        recent_strip(mut v, results)
+        if !t.error.is_empty() { mono(mut v, t.error, RED, 11.0) }
+    } else if !t.error.is_empty() {
+        flex(mut v, "error", t.error, w - 12.0, RED, 11.5)
+    }
+    if !t.visuals.is_empty() {
+        let visual = row(mut v, "visual")
+        small(mut v, "review", "Visual", .Visual { run: m.id.clone(), id: t.id.clone() }, .Active)
+        flex(mut v, "summary", t.visuals[t.visuals.len() - 1].summary, w - 75.0, MUTED, 11.0)
+        v.end(move visual)
+    }
+    v.end(move group)
+}
+
+priv fn history_list(mut v: ui.View<Action>, d: Desktop, w: f32, h: f32) {
+    let size: ui.Sizing = if d.history.player.full.id.is_empty() { .Fill } else { fixed(px(h * 0.52, 190.0, 540.0)) }
+    let group = v.open_col("history", ui.Box { h: size, gap: 8.0, pad: ui.Insets.all(12.0) })
+    let head = row(mut v, "head")
+    heading(mut v, "History")
+    v.space()
+    small(mut v, "refresh", "Refresh", .Refresh, .Normal)
+    v.end(move head)
+    flex(mut v, "location", short_path(d.data, d.home), w - 26.0, MUTED, 11.5)
+    if d.history.rows.is_empty() { blank(mut v, "No recordings", "Completed runs appear here.") }
+    else {
+        history_stats(mut v, d.history)
+        let list = v.open_scroll("recent", ui.Box { h: .Fill, gap: 4.0 })
+        if d.history.show_flaky {
+            if d.history.flaky.is_empty() { label(mut v, "No flaky tests in the last 50 runs.", MUTED, 12.0) }
+            for i in 0..d.history.flaky.len() {
+                let item = d.history.flaky[i]
+                let box = v.open_col_ix(i, ui.Box { gap: 4.0, pad: ui.Insets.all(8.0), style: surface(mut v, CARD, 6.0) })
+                label(mut v, item[0], INK)
+                label(mut v, "${std.path.file_name(item[1]) ?? ""}  ·  ${item[2]} passed  ·  ${item[3]} failed", GOLD, 11.5)
+                v.end(move box)
+            }
+        } else {
+            for r in d.history.rows { history_row(mut v, d, r, w - 24.0) }
+        }
+        v.end(move list)
+    }
+    v.end(move group)
+}
+
+priv fn history_stats(mut v: ui.View<Action>, h: History) {
+    let cards = v.open_row("stats", ui.Box { gap: 5.0, h: fixed(67.0) })
+    let (passed, total) = h.stats()
+    let labels = [if total == 0 { "—" } else { "${passed * 100 / total}%" }, "${h.flaky.len()}"]
+    for i in 0..3 {
+        let card = v.open_col_ix(i, ui.Box {
+            h: .Fill, pad: ui.Insets.all(7.0), gap: 2.0
+            style: surface(mut v, if h.show_flaky && i == 1 { ACTIVE } else { CARD }, 7.0, EDGE, i == 1)
+        })
+        if i == 1 { v.on_click(.Flaky) }
+        label(mut v, if i == 0 { "Pass rate" } else if i == 1 { "Flaky tests" } else { "Recent" }, MUTED, 11.0)
+        if i < 2 {
+            label(mut v, labels[i],
+                if i == 0 { GREEN } else if h.flaky.is_empty() { INK } else { GOLD }, 15.0, ui.FACE_SEMIBOLD)
+            label(mut v, if i == 0 { "$passed of $total" } else { "last 50" }, MUTED, 10.0)
+        } else {
+            let n = std.num.min(h.rows.len(), 10)
+            let longest = 1.0
+            for j in 0..n { longest = later(longest, h.rows[j].end - h.rows[j].start) }
+            v.canvas("durations", ui.Size { w: 60.0, h: 32.0 }) { mut c, _ =>
+                for j in 0..n {
+                    let x = 3.0 + (n - j - 1).to_f32() * 6.0
+                    let duration = later(0.0, h.rows[j].end - h.rows[j].start)
+                    let y = 29.0 - (duration / longest).to_f32() * 26.0
+                    stroke(mut c, x, 31.0, x, y, status_color(h.rows[j].status), 4.0)
+                }
+            }
+        }
+        v.end(move card)
+    }
+    v.end(move cards)
+}
+
+priv fn history_row(mut v: ui.View<Action>, d: Desktop, r: RunRow, w: f32) {
+    let bg = if d.history.player.full.id == r.id { ACTIVE } else { SIDE }
+    let entry = v.open_col(r.id, ui.Box { gap: 4.0, pad: ui.Insets.xy(6.0, 7.0), style: surface(mut v, bg, 6.0, 0, true) })
+    v.on_click(.Replay(r.id.clone()))
+    let head = row(mut v, "header", 6.0)
+    status_badge(mut v, r.status)
+    flex(mut v, "title", r.label, w - 134.0, INK, 12.0, ui.FACE_MEDIUM)
+    if r.end > 0.0 { mono(mut v, duration(r.end - r.start), MUTED, 10.5) }
+    v.end(move head)
+    let info = row(mut v, "info")
+    tick(mut v, if r.passed > 0 { GREEN } else { MUTED })
+    label(mut v, "${r.passed}", if r.passed > 0 { GREEN } else { MUTED }, 11.0)
+    if r.failed > 0 { label(mut v, "× ${r.failed}", RED, 11.0) }
+    if r.skipped > 0 { label(mut v, "– ${r.skipped}", GOLD, 11.0) }
+    v.space()
+    if w > 260.0 { label(mut v, age(d.now - r.start), MUTED, 11.0) }
+    mono(mut v, clock_time(r.start, d.zone), MUTED, 10.5)
+    v.end(move info)
+    v.end(move entry)
+}

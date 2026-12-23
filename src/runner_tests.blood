@@ -1,0 +1,114 @@
+namespace testudo
+
+test "runner captures both streams, partial lines and exact exit codes across simultaneous jobs" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", tmp.path())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let s = Store.open(tmp.path())?
+            defer s.close()
+            let runs = Runs.new(tmp.path())
+            defer runs.close()
+            runs.recorder.policy = Retention {}
+            let suite = command_suite(tmp.path(), "/bin/sh")
+            let id = runs.start(suite, ["-c", "printf '\\033[31mok\\033[0m\\nlast'; printf 'problem\\n' >&2; exit 7"], Settings {})?
+            let id2 = runs.start(suite, ["-c", r#"test "$TESTUDO_FRAME_RATE" = 15"#], Settings { frame_rate: 15 })?
+            assert id != id2
+            let deadline = now_ms() + 6000
+            let codes: Map<str, u8> = Map.new()
+            while !runs.jobs.is_empty_linear() && now_ms() < deadline {
+                for done in runs.advance(s)? { codes.insert(done.id.clone(), done.code) }
+                runs.batch.clear()
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            assert codes.get(id)? == 7 && codes.get(id2)? == 0
+            assert s.run(id2)?.status == "passed" && s.run(id)?.status == "failed"
+            let events = s.events(id)?
+            assert events.len() == 5
+            let first = json(events[0][1])?
+            assert text(first, "type") == "runStarted"
+            assert string_list(field(first, "userArgs"))?[0] == "-c"
+            let lines: Vec<str> = []
+            for event in events { lines.push(text(json(event[1])?, "line")) }
+            assert lines.contains("problem") && lines.contains("ok") && lines.contains("last")
+            assert text(json(events[4][1])?, "type") == "processExited"
+        }
+    }
+}
+
+test "a database write failure preserves live output and runner exit codes" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", tmp.path())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let s = Store.open(tmp.path())?
+            defer s.close()
+            s.db.exec("PRAGMA query_only=ON")?
+            let runs = Runs.new(tmp.path())
+            defer runs.close()
+            let suite = command_suite(tmp.path(), "/bin/sh")
+            let _ = runs.start(suite, ["-c", "echo one; exit 3"], Settings {})?
+            let _ = runs.start(suite, ["-c", "echo two"], Settings {})?
+            let lines: Vec<str> = []
+            let codes: Vec<u8> = []
+            let deadline = now_ms() + 6000
+            while !runs.jobs.is_empty_linear() && now_ms() < deadline {
+                for done in runs.advance(s)? { codes.push(done.code) }
+                for event in runs.batch { lines.push(text(event.obj, "line")) }
+                runs.batch.clear()
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            assert runs.recorder.problem.contains("SQLite")
+            assert lines.contains("one") && lines.contains("two")
+            assert codes.contains(0) && codes.contains(3)
+        }
+    }
+}
+
+test "interrupt gives the runner time to flush and records an interrupted exit" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", tmp.path())?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let s = Store.open(tmp.path())?
+            defer s.close()
+            let runs = Runs.new(tmp.path())
+            defer runs.close()
+            runs.recorder.policy = Retention {}
+            let args: Vec<str> = ["-c", "trap 'echo cleanup; exit 0' INT; echo ready; while :; do sleep 1; done"]
+            let id = runs.start(command_suite(tmp.path(), "/bin/sh"), args, Settings {})?
+            let deadline = now_ms() + 9000
+            let cleanup = false
+            while !runs.jobs.is_empty_linear() && now_ms() < deadline {
+                let _ = runs.advance(s)?
+                let stop = false
+                for event in runs.batch {
+                    if text(event.obj, "line") == "ready" { stop = true }
+                    if text(event.obj, "line") == "cleanup" { cleanup = true }
+                }
+                runs.batch.clear()
+                if stop { runs.stop(id) }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert cleanup
+            assert s.run(id)?.status == "interrupted"
+        }
+    }
+}
+
+test "process tree snapshot handles nested helpers and names containing parentheses" {
+    let info = linux_info(123, "123 (node (helper)) S 1 44 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 567 8 9")
+    let .Some(root) = info else { assert false; return }
+    assert root.parent == 1 && root.group == 44 && root.started == "567"
+    let list: Vec<ProcessInfo> = [
+        ProcessInfo { pid: 126, parent: 125, group: 125, started: "5" }
+        ProcessInfo { pid: 125, parent: 123, group: 125, started: "4" }
+        ProcessInfo { pid: 124, parent: 1, group: 44, started: "3" }
+        root
+    ]
+    let children = descendants(123, list)
+    assert children.len() == 2 && children[1].pid == 126
+}

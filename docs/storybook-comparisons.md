@@ -245,30 +245,25 @@ layer choices. With all layers visible the overlay covers every raw difference.
 At 0% opacity the original pixels are visible; at 100% the chosen colour covers
 them. Visibility and styling never change classification, counts or verdicts.
 
-## Implementation sequence
+## Implementation
 
-1. **Prove capture and identity first.** Build an addon-vitest fixture with
-   identical display names, concurrent stories, a delayed `play` and a retry.
-   Verify a browser-side hook can obtain the resolved parameters and story ID,
-   set the viewport before render, and await capture before teardown. Join by
-   run, test ID and attempt. If injection cannot guarantee this, evaluate a
-   minimal preview integration before committing to a setup flow.
-2. **Configuration and comparison.** Extend `RawRule` in
-   `crates/core/src/project_config.rs` and regenerate the config schema. Add a
-   pure Rust comparator returning dimensions, category counts and a map of
-   unchanged, counted, ignored anti-aliasing and ignored colour pixels. Calibrate
-   with paired design and browser renders of text, curves and translucent icons.
-3. **Results and storage.** Extend the JS transport and Rust protocol together.
-   Send lossless PNGs separately from the scaled JPEG recording stream. Resolve
-   the comparison before publishing the final result. Store both original images
-   and versioned result metadata with the recorded attempt. Regenerate masks on demand
-   off the UI thread. Apply recording retention and cleanup; if images expire,
-   keep the verdict and label them unavailable. History must survive edits to
-   the source PNG. Index lossless renders by story identity and capture settings
-   for both the run picker and automatic baseline lookup.
-4. **Viewer and CLI.** Add the three modes to the story result, independent of
-   recording playback. Print the story ID and category breakdown or error in CLI
-   output. Check keyboard operation and capture screenshots of each mode.
+1. **Capture and identity.** `adapters/js/storybook*.mjs` run inside the
+   project's Vitest and Storybook environment. They capture lossless PNGs
+   independently of JPEG recording and await the worker's verdict before
+   publishing the test result. `examples/storybook-demo` exercises duplicate
+   display names, concurrent stories, a delayed `play` and retries.
+2. **Configuration and comparison.** `src/project.blood` merges project
+   rules. `src/pixels.blood` classifies each pixel and returns the dimensions,
+   category counts, verdict and difference mask. The editor schema lives in
+   `schemas/testudo-config.schema.json`.
+3. **Results and storage.** The Blood worker in `src/visual.blood` resolves
+   references and saves versioned snapshots per attempt. The recorder indexes
+   the `visualComparison` event in SQLite. The verdict survives changes to
+   the source PNG and expiration of the stored images.
+4. **Review.** `src/review.blood` generates a local page from the snapshots
+   and the embedded `src/review_html.blood` template. The desktop runs
+   generation in a separate process. `testudo-cli visuals <run-id>` prints
+   the paths to the same reviews.
 
 ## Acceptance checks
 

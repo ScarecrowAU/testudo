@@ -1,4 +1,6 @@
 /target
+/.blood/
+/testudo
 node_modules/
 /examples/storybook-demo/.smoke-*/
 test-results/

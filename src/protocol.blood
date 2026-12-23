@@ -1,0 +1,160 @@
+// Mirrors adapters/js/transport.mjs. Integers on the wire are big-endian:
+// u32 size | u8 kind | JSON event, or u32 header size | JSON header | JPEG.
+// Each runner has its own private listener, and every peer still introduces
+// itself with a hello for the matching run.
+namespace testudo
+
+pub struct Peer {
+    fd: std.os.Fd
+    bytes: std.bytes.Bytes
+    hello: bool = false
+}
+
+pub struct Ingest {
+    id: str
+    scratch: str
+    path: str
+    listener: std.os.Fd
+    peers: Vec<Peer>
+}
+
+priv fn scratch_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let base = env("XDG_RUNTIME_DIR", std.sys.temp_dir())
+    if !base.starts_with("/") || base.len() > 55 || !is_dir(base) { base = "/tmp" }
+    let (pid, nonce) = std.sys.Fs.temp_seed("testudo")
+    for counter in 0..64 {
+        let dir = join(base, "testudo-$pid-$nonce-$counter")
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), 448) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists { continue }
+                fail Error { message: "Creating $dir: ${kind.message()}" }
+            }
+        }
+        return dir
+    }
+    fail Error { message: "No temporary directory available in $base" }
+}
+
+pub fn Ingest.bind(id: str) -> Ingest needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { Error } {
+    let scratch = scratch_dir()?
+    errdefer cleanup(scratch)
+    let path = join(scratch, "events")
+    let listener = std.sys.Unix.listen(path, 128) catch { e => fail io_error(e) }
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { e => fail io_error(e) }
+    Ingest { id: id.clone(), scratch, path, listener: move listener, peers: Vec.new_linear() }
+}
+
+pub fn Peer.close(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Ingest.close(move server: Ingest) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let Ingest { peers, listener, scratch, .. } = move server
+    peers.drain_with { move p => p.close() }
+    std.sys.Net.close_quiet(move listener)
+    cleanup(scratch)
+}
+
+priv fn valid_event(obj: std.json.Value, kind: str) -> bool {
+    let test_id = !text(obj, "testId").is_empty()
+    let page = safe_id(text(obj, "pageId"))
+    match kind {
+        "hello" => !text(obj, "runId").is_empty() && uint(obj, "protocol", 1) == 1
+        "runBegin" | "adapterLog" => true
+        "runEnd" => field(obj, "status").is_str()
+        "testBegin" | "testQueued" => test_id && field(obj, "title").is_str()
+        "testEnd" => test_id && field(obj, "status").is_str()
+        "testOutput" | "stepBegin" | "stepEnd" => test_id
+        "visualComparison" => test_id && safe_id(text(obj, "artifact")) && field(obj, "identity").is_str() && field(obj, "summary").is_str()
+        "pageOpened" | "pageClosed" | "navigated" | "console" | "network" => page
+        // processExited, stdio and runStarted are exclusively host events.
+        _ => false
+    }
+}
+
+priv fn decode_body(id: str, at: f64, body: [u8]) -> Option<Message> {
+    if body.is_empty() { return .None }
+    let start: u64 = 1
+    let end = body.len()
+    if body[0] == 2 {
+        if end < 6 { return .None }
+        start = 5
+        end = 5 + std.bytes.load_u32_be(body, 1).to_u64()
+        if end >= body.len() { return .None }
+    } else if body[0] != 1 { return .None }
+    let raw = std.text.from_utf8_slice(body[start..end]) catch { std.Malformed { .. } => return .None }
+    let obj = json(raw) catch { Error { .. } => return .None }
+    let jpeg = std.bytes.Bytes.new()
+    if body[0] == 2 {
+        if !safe_id(text(obj, "pageId")) || !field(obj, "ts").is_number() { return .None }
+        jpeg.push_bytes(body[end..body.len()])
+    } else if !valid_event(obj, text(obj, "type")) { return .None }
+    .Some(Message { run: id.clone(), at, obj, raw, jpeg: jpeg.into_vec() })
+}
+
+// Consume malformed bodies as a unit; a bad length loses framing and closes
+// just that peer. Keep partial messages until the next nonblocking read.
+priv fn decode_messages(id: str, mut bytes: std.bytes.Bytes, mut hello: bool, mut batch: Vec<Message>) -> bool
+    needs { std.sys.Clock } {
+    let pos: u64 = 0
+    while pos + 4 <= bytes.len() {
+        let len = std.bytes.load_u32_be(bytes, pos).to_u64()
+        if len == 0 || len > MAX_MESSAGE { return false }
+        if pos + 4 + len > bytes.len() { break }
+        let start = pos + 4
+        pos = start + len
+        let .Some(msg) = decode_body(id, timestamp(), bytes.view_of()[start..pos]) else {
+            if !hello { return false }
+            continue
+        }
+        let intro = text(msg.obj, "type") == "hello"
+        if !hello {
+            if !intro || text(msg.obj, "runId") != id || !msg.jpeg.is_empty() { return false }
+            hello = true
+        } else if intro { return false }
+        batch.push(move msg)
+    }
+    if pos > 0 { bytes.consume(pos) }
+    true
+}
+
+priv fn read_peer(mut peer: Peer, id: str, mut batch: Vec<Message>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let received: u64 = 0
+    while received < 2097152 {
+        let n = std.sys.Net.recv(peer.fd, mut peer.bytes) catch {
+            std.sys.IoError { kind, .. } => return kind is .WouldBlock
+        }
+        if n == 0 { return false }
+        received += n
+        if !decode_messages(id, mut peer.bytes, mut peer.hello, mut batch) { return false }
+    }
+    true
+}
+
+pub fn Ingest.receive(mut s: Ingest, mut batch: Vec<Message>) needs { std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Error } {
+    while s.peers.len_linear() < 512 {
+        let fd = std.sys.Unix.accept(s.listener) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { break }
+                fail Error { message: "Adapter connection: ${kind.message()}" }
+            }
+        }
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+        }
+        s.peers.push_linear(Peer { fd: move fd, bytes: std.bytes.Bytes.new() })
+    }
+    let i = s.peers.len_linear()
+    while i > 0 {
+        i -= 1
+        if !read_peer(mut s.peers[i], s.id, mut batch) {
+            let peer = s.peers.swap_remove(i) catch { NotFound { .. } => continue }
+            peer.close()
+        }
+    }
+}

@@ -1,0 +1,300 @@
+// Checks and installations are shared by the CLI and the desktop's helper
+// process. Only an explicit request can proceed past the check.
+namespace testudo
+
+priv const REPO: str = "ScarecrowAU/testudo"
+priv const RELEASE_KEY: str = "RWSmCfcnTJgsZrV6+H0NIc6Fi9I+ydhUDLazPG5hFYvAXpZtkmNcOTeJ"
+priv const MAX_ARCHIVE: u64 = 512 * 1024 * 1024
+
+@derive(std.Json)
+pub struct Update {
+    channel: str
+    label: str
+    url: str
+    revision: str
+}
+
+priv fn channel_name(value: str) -> str fails { Error } {
+    if value == "stable" || value == "bleeding-edge" { return value.clone() }
+    fail Error { message: "Unknown channel $value. Expected stable or bleeding-edge." }
+}
+
+priv fn release_update(release: std.json.Value, current: str, target: str) -> Option<Update> fails { Error } {
+    let tag = text(release, "tag_name")
+    let value = tag.strip_prefix("v") ?? tag.clone()
+    let version = semver.Version.parse(value) catch { _ => fail Error { message: "Invalid release tag $tag" } }
+    let ours = semver.Version.parse(current) catch { _ => fail Error { message: "Invalid build version $current" } }
+    if version.cmp_precedence(ours) != .Greater { return .None }
+    let file = "testudo-$tag-$target.tar.gz"
+    let archive = false
+    let signature = false
+    for item in entries(field(release, "assets")) {
+        if text(item, "name") == file { archive = true }
+        if text(item, "name") == "$file.minisig" { signature = true }
+    }
+    if !archive || !signature { fail Error { message: "Testudo $value has no signed build for $target" } }
+    .Some(Update { channel: "stable", label: value, revision: tag.clone(), url: "https://github.com/$REPO/releases/tag/$tag" })
+}
+
+priv fn commit_update(head: str, current: str) -> Option<Update> fails { Error } {
+    if head.len() != 40 { fail Error { message: "Invalid commit returned for main" } }
+    for i in 0..head.len() {
+        let c = head.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { fail Error { message: "Invalid commit returned for main" } }
+    }
+    if head == current { return .None }
+    let path = if current.is_empty() { "commits/main" } else { "compare/$current...$head" }
+    .Some(Update { channel: "bleeding-edge", label: "main @ ${head[0..7]}", url: "https://github.com/$REPO/$path", revision: head.clone() })
+}
+
+priv fn tool_output(name: str, args: Vec<str>, secs: u64, dir: str = "", limit: u64 = 4194304) -> str
+    needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(name)
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = secs * 1000000000
+    let vars = host_vars()
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "MAKEFLAGS", "MFLAGS", "MAKEFILES"] {
+        let _ = vars.remove(key)
+    }
+    cmd.env = .Some(child_vars(vars))
+    let output = std.sys.run_bytes(cmd, limit) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "Running $name: ${kind.message()}. Check that $name is installed." }
+    }
+    if output.truncated { fail Error { message: "$name exceeded the output limit" } }
+    if output.timed_out { fail Error { message: "$name timed out" } }
+    if output.status != .Code(0) {
+        let problem = std.text.from_utf8_lossy(output.stderr).trim()
+        let start = if problem.len() > 2000 { problem.floor_char_boundary(problem.len() - 2000) } else { 0u64 }
+        fail Error { message: "$name failed: ${problem[start..problem.len()]}" }
+    }
+    std.text.from_utf8_lossy(output.stdout)
+}
+
+priv fn request(url: str, limit: u64, file: str = "", accept: str = "application/vnd.github+json") -> str
+    needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let args: Vec<str> = [
+        "-q", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https",
+        "--connect-timeout", "15", "--max-time", "180", "--user-agent", "testudo/$VERSION", "--max-filesize", "$limit"
+    ]
+    if file.is_empty() {
+        args.push("--header")
+        args.push("Accept: $accept")
+        args.push("--write-out")
+        args.push("\n%{http_code}")
+    } else {
+        args.push("--fail")
+        args.push("--output")
+        args.push(file.clone())
+    }
+    args.push(url.clone())
+    let response = tool_output("curl", args, 185, "", std.num.min(limit + 4, 4194308))?
+    if !file.is_empty() { return "" }
+    if response.ends_with("\n404") && url.ends_with("/releases/latest") { return "" }
+    if !response.ends_with("\n200") {
+        let lines = response.lines()
+        fail Error { message: "Checking GitHub for updates: HTTP ${lines.try_pop() ?? "error"}" }
+    }
+    response[0..response.len() - 4].trim()
+}
+
+priv fn check_update(channel: str) -> Option<Update> needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let base = "https://api.github.com/repos/$REPO"
+    if channel_name(channel)? == "bleeding-edge" {
+        return commit_update(request("$base/commits/main", 4096, "", "application/vnd.github.sha")?, COMMIT)?
+    }
+    let body = request("$base/releases/latest", 4194304)?
+    if body.is_empty() { return .None }
+    release_update(json(body)?, VERSION, build_target())?
+}
+
+// The names are relative to the bundle root. Only single-component adapter
+// file names and the two programs are eligible for installation.
+priv fn adapter_name(name: str) -> bool {
+    !name.contains("/") && !name.contains("\\") && !name.starts_with(".") &&
+        (name.ends_with(".mjs") || name == "package.json")
+}
+
+priv fn install_member(name: str) -> bool {
+    if name == "testudo" || name == "testudo-cli" { return true }
+    if name.starts_with("adapters/") { return adapter_name(name[9..name.len()].clone()) }
+    false
+}
+
+pub struct Bundle { files: Map<str, Vec<u8>> = Map.new() }
+
+pub fn Bundle.validate(b: Bundle) fails { Error } {
+    for name in ["testudo", "testudo-cli", "adapters/preload.mjs", "adapters/transport.mjs"] {
+        if !b.files.contains(name) { fail Error { message: "The update is missing $name" } }
+    }
+    for name in b.files.keys_view() {
+        if !install_member(name) { fail Error { message: "Unexpected update file: $name" } }
+    }
+}
+
+priv fn unpack(archive: [u8], top: str) -> Bundle fails { Error } {
+    let reader = tar.Reader.with_options(tar.Options { members: .Extract, max_entry_bytes: MAX_ARCHIVE })
+    reader.push(archive)
+    reader.finish()
+    let bundle = Bundle {}
+    let name = ""
+    let data = std.bytes.Bytes.new()
+    loop {
+        let step = reader.next() catch { _ => fail Error { message: "Invalid release archive" } }
+        match move step {
+            .Entry { header } => {
+                name = ""
+                if header.kind != .Regular { continue }
+                let path = header.path.strip_prefix("$top/") ?? ""
+                if install_member(path) { name = path }
+            }
+            .Data { at, len } => {
+                if !name.is_empty() { data.push_bytes(reader.buffer()[at..at + len]) }
+            }
+            .EntryEnd => {
+                if name.is_empty() { continue }
+                if data.is_empty() || bundle.files.contains(name) { fail Error { message: "Invalid update file: $name" } }
+                bundle.files.insert(name.clone(), std.bytes.Bytes.into_vec(move data))
+                data = std.bytes.Bytes.new()
+            }
+            .End => break
+            .NeedMore => fail Error { message: "Truncated release archive" }
+        }
+    }
+    bundle.validate()?
+    bundle
+}
+
+priv fn verify_release(path: str) needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let _ = tool_output("minisign", ["-V", "-q", "-P", RELEASE_KEY, "-m", path.clone(), "-x", "$path.minisig"], 90)?
+}
+
+priv fn fetch_release(tag: str) -> Bundle needs { std.sys.Host } fails { Error } {
+    let dir = scratch_dir()?
+    defer cleanup(dir)
+    let name = "testudo-$tag-${build_target()}"
+    let base = "https://github.com/$REPO/releases/download/$tag/$name.tar.gz"
+    let file = join(dir, "$name.tar.gz")
+    warn("Downloading $name")
+    let _ = request(base, MAX_ARCHIVE, file)?
+    let _ = request("$base.minisig", 65536, "$file.minisig")?
+    warn("Checking the release signature")
+    verify_release(file)?
+    let archive = std.compress.gzip.decompress(read_bytes(file)?, MAX_ARCHIVE) catch {
+        _ => fail Error { message: "Cannot decompress the signed archive" }
+    }
+    unpack(archive, name)?
+}
+
+priv fn collect_build(root: str) -> Bundle needs { std.sys.Fs } fails { Error } {
+    let b = Bundle {}
+    for name in ["testudo", "testudo-cli"] {
+        b.files.insert(name.clone(), read_bytes(join(root, "target/release/$name"))?)
+    }
+    let adapters = join(root, "adapters/js")
+    let files = std.sys.Fs.list(adapters) catch { e => fail io_error(e) }
+    for f in files {
+        if f.kind is .File && adapter_name(f.name) {
+            b.files.insert("adapters/${f.name}", read_bytes(join(adapters, f.name))?)
+        }
+    }
+    b.validate()?
+    b
+}
+
+priv fn build_source(sha: str) -> Bundle needs { std.sys.Host } fails { Error } {
+    let _ = commit_update(sha, "")?
+    let cache = env("XDG_CACHE_HOME", join(env("HOME"), ".cache"))
+    let dir = join(cache, "testudo/src")
+    let url = "https://github.com/$REPO.git"
+    if !is_dir(join(dir, ".git")) {
+        warn("Cloning Testudo")
+        mkdir(join(cache, "testudo"))?
+        let _ = tool_output("git", ["clone", "--filter=blob:none", "--no-checkout", url.clone(), dir.clone()], 300)?
+    }
+    warn("Fetching main")
+    let _ = tool_output("git", ["fetch", "--quiet", url, "main"], 300, dir)?
+    let _ = tool_output("git", ["checkout", "--quiet", "--force", "--detach", sha.clone()], 120, dir)?
+    if tool_output("git", ["rev-parse", "HEAD"], 15, dir)?.trim() != sha {
+        fail Error { message: "Checkout does not match the requested commit" }
+    }
+    warn("Building Testudo in $dir")
+    let _ = tool_output("make", ["toolchain", "build"], 3600, dir, 16777216)?
+    collect_build(dir)?
+}
+
+pub struct Install { bin: str, adapters: str }
+
+pub fn Install.at(bin: str) -> Install needs { std.sys.Fs } fails { Error } {
+    if exists(join(bin, "../../package.blood")) || exists(join(bin, "../package.blood")) {
+        fail Error { message: "This is a development build. Update its checkout instead." }
+    }
+    for path in ["adapters", "../lib/testudo/adapters"] {
+        let root = join(bin, path)
+        if !exists(join(root, "preload.mjs")) { continue }
+        let adapters = std.sys.Fs.resolve(root) catch { e => fail io_error(e) }
+        for dir in [bin.clone(), adapters.clone()] {
+            let probe = std.sys.AtomicFile.create(join(dir, ".testudo-write-test"), 384) catch {
+                std.sys.IoError { .. } => fail Error { message: "$dir is not writable. Update Testudo the way it was installed." }
+            }
+            probe.abort()
+        }
+        return Install { bin: bin.clone(), adapters }
+    }
+    fail Error { message: "Cannot find installed adapters. Update Testudo the way it was installed." }
+}
+
+pub fn Install.detect() -> Install needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    Install.at(std.path.parent(executable()?) ?? "/")?
+}
+
+// Stage the entire update beside its final destinations before any rename.
+// A failed write, including ENOSPC, aborts every outstanding temporary file.
+pub fn Install.replace(dest: Install, b: Bundle) needs { std.sys.Fs } fails { Error } {
+    b.validate()?
+    let staged = Vec.new_linear<std.sys.AtomicFile>()
+    defer staged.drain_with { move file => file.abort() }
+    for name in b.files.keys_view() {
+        let adapter = name.starts_with("adapters/")
+        let path = if adapter { join(dest.adapters, name[9..name.len()].clone()) } else { join(dest.bin, name) }
+        let .Some(bytes) = b.files.get_view(name) else { continue }
+        let file = std.sys.AtomicFile.create(path, if adapter { 420 } else { 493 }) catch { e => fail io_error(e) }
+        file.write_all(bytes.view_of()) catch { e => { file.abort(); fail io_error(e) } }
+        staged.push_linear(move file)
+    }
+    while !staged.is_empty_linear() {
+        let file = staged.pop_linear() catch { NotFound { .. } => break }
+        file.commit() catch { e => fail io_error(e) }
+    }
+}
+
+priv fn install_update(update: Update) needs { std.sys.Host } fails { Error } {
+    let dest = Install.detect()?
+    let bundle = if update.channel == "stable" { fetch_release(update.revision)? } else { build_source(update.revision)? }
+    warn("Installing")
+    dest.replace(bundle)?
+}
+
+priv fn cli_update(args: Vec<str>, default_channel: str) needs { std.sys.Host } fails { Error } {
+    let channel = default_channel.clone()
+    let check = false
+    let i: u64 = 1
+    while i < args.len() {
+        match args[i] {
+            "--check" => check = true
+            "--channel" => {
+                i += 1
+                channel = channel_name(args.get(i) ?? "")?
+            }
+            _ => fail Error { message: "Unknown update option ${args[i]}" }
+        }
+        i += 1
+    }
+    out("Testudo ${build_label()} on the $channel channel")
+    let .Some(update) = check_update(channel)? else { out("Up to date."); return }
+    out("${update.label} is available: ${update.url}")
+    if !check {
+        install_update(update)?
+        out("Updated to ${update.label}. Restart Testudo to use it.")
+    }
+}

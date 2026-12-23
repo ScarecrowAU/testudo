@@ -1,0 +1,188 @@
+// Compare straight, unscaled sRGB samples. Mask values identify categories;
+// the viewer applies its own colours and opacity without changing the verdict.
+namespace testudo
+
+@derive(Copy)
+pub struct Policy { aa: bool = false, threshold: f64 = 0.0, limit: f64 = 0.0 }
+pub struct Difference { mask: image.Image, passed: bool, summary: str }
+priv const MAX_PIXELS: u64 = 32000000
+priv const COUNTED: u8 = 1
+priv const SMOOTHED: u8 = 2
+priv const COLOUR: u8 = 3
+
+priv fn policy_for(comparison: std.json.Value, name: str) -> Policy fails { Error } {
+    if comparison.is_null() { return Policy {} }
+    only(comparison, ["design", "previous"])?
+    let .Some(p) = comparison.get_view(name) else { return Policy {} }
+    validate_policy(p)?
+    Policy { aa: flag(p, "ignoreAntialiasing"), threshold: number(p, "colourThreshold"), limit: number(p, "maxDiffPercent") }
+}
+
+priv fn compact(n: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, n)
+    s
+}
+
+// Compare the actual fraction to the shortest decimal limit one digit at a
+// time. The only product in the loop is a remainder (< 32 MP) times ten.
+// This keeps the boundary inclusive without binary rounding or a large scale.
+priv fn within(changed: u64, total: u64, limit: f64) -> bool {
+    if changed == 0 { return true }
+    if limit <= 0.0 || total == 0 { return false }
+    let parts = compact(limit).split("e")
+    let digits = parts[0].replace(".", "")
+    let exponent = if parts.len() > 1 { std.num.parse_i64(parts[1]) ?? 0 } else { 0i64 }
+    let dot = (parts[0].find(".") ?? parts[0].len()).to_i64() + exponent
+    if dot < -7 { return false }
+    let rem = changed * 100
+    let whole = rem / total
+    rem %= total
+    let allowed = if dot > 0 { std.num.parse_u64(digits[0..dot.to_u64()]) ?? 0 } else { 0u64 }
+    if whole != allowed { return whole < allowed }
+    let i = dot
+    while i < digits.len().to_i64() {
+        let digit = if i < 0 { 0u64 } else { (digits.byte(i.to_u64()) - '0').to_u64() }
+        rem *= 10
+        let actual = rem / total
+        if actual != digit { return actual < digit }
+        rem %= total
+        i += 1
+    }
+    rem == 0
+}
+
+priv fn png(bytes: [u8]) -> image.Image fails { Error } {
+    image.png_decode(bytes, image.Caps { max_pixels: MAX_PIXELS }, .Libpng) catch {
+        image.Error.PixelLimit { .. } => fail Error { message: "PNG exceeds 32 megapixels" }
+        _ => fail Error { message: "invalid PNG" }
+    }
+}
+
+priv fn png_bytes(img: image.Image) -> Vec<u8> fails { Error } {
+    image.png_encode(img) catch { _ => fail Error { message: "Could not encode PNG" } }
+}
+
+priv fn pixel(img: image.Image, x: u64, y: u64) -> u32 {
+    std.bytes.load_u32_le(img.pixels, 4 * (y * img.w.to_u64() + x))
+}
+
+priv fn brightness(p: u32) -> i64 {
+    let r = (p & 255).to_i64()
+    let g = ((p >> 8) & 255).to_i64()
+    let b = ((p >> 16) & 255).to_i64()
+    (299 * r + 587 * g + 114 * b - 255000) * (p >> 24).to_i64()
+}
+
+priv fn flat(img: image.Image, x: u64, y: u64) -> bool {
+    if x >= img.w.to_u64() || y >= img.h.to_u64() { return false }
+    let target = pixel(img, x, y)
+    let n: u64 = 0
+    for i in (if x == 0 { 0u64 } else { x - 1 })..std.num.min(x + 2, img.w.to_u64()) {
+        for j in (if y == 0 { 0u64 } else { y - 1 })..std.num.min(y + 2, img.h.to_u64()) {
+            if (i != x || j != y) && pixel(img, i, j) == target {
+                n += 1
+                if n == 3 { return true }
+            }
+        }
+    }
+    false
+}
+
+// Vyšniauskas intensity slope heuristic. A genuine intermediate edge must
+// have a nearby flat extreme in both renders, even at the canvas boundary.
+priv fn smoothed(a: image.Image, b: image.Image, x: u64, y: u64) -> bool {
+    let mid = brightness(pixel(a, x, y))
+    let low = mid
+    let high = mid
+    let lx = x
+    let ly = y
+    let hx = x
+    let hy = y
+    let equal: u64 = 0
+    let x0 = if x == 0 { 0u64 } else { x - 1 }
+    let y0 = if y == 0 { 0u64 } else { y - 1 }
+    for i in x0..std.num.min(x + 2, a.w.to_u64()) {
+        for j in y0..std.num.min(y + 2, a.h.to_u64()) {
+            if i == x && j == y { continue }
+            let value = brightness(pixel(a, i, j))
+            if value == mid { equal += 1; if equal > 2 { return false } }
+            if value < low { low = value; lx = i; ly = j }
+            if value > high { high = value; hx = i; hy = j }
+        }
+    }
+    low < mid && high > mid && ((flat(a, lx, ly) && flat(b, lx, ly)) || (flat(a, hx, hy) && flat(b, hx, hy)))
+}
+
+priv fn linear_channel(n: u32, alpha: f64, bg: f64) -> f64 {
+    let c = (n & 255).to_f64() / 255.0
+    let linear = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
+    linear * alpha + bg * (1.0 - alpha)
+}
+
+// Björn Ottosson's linear sRGB to OKLab transform. Keep the neutral axis
+// exact: black to white should be at the inclusive threshold of one.
+priv fn lab(pixel: u32, bg: f64) -> (f64, f64, f64) {
+    let alpha = (pixel >> 24).to_f64() / 255.0
+    let r = linear_channel(pixel, alpha, bg)
+    let g = linear_channel(pixel >> 8, alpha, bg)
+    let b = linear_channel(pixel >> 16, alpha, bg)
+    if r == g && g == b { return (r.cbrt(), 0.0, 0.0) }
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt()
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt()
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt()
+    (0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+     1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+     0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s)
+}
+
+priv fn hyab(p: u32, q: u32, bg: f64) -> f64 {
+    let (l, a, b) = lab(p, bg)
+    let (m, c, d) = lab(q, bg)
+    (l - m).abs() + (a - c).hypot(b - d)
+}
+
+priv fn colour_distance(p: u32, q: u32) -> f64 {
+    let black = hyab(p, q, 0.0)
+    if (p >> 24) == 255 && (q >> 24) == 255 { return black }
+    let white = hyab(p, q, 1.0)
+    if white > black { white } else { black }
+}
+
+priv fn compare_pixels(a: image.Image, b: image.Image, policy: Policy) -> Difference fails { Error } {
+    let w = std.num.max(a.w, b.w)
+    let h = std.num.max(a.h, b.h)
+    let area = w.to_u64() * h.to_u64()
+    if area > MAX_PIXELS || area == 0 { fail Error { message: "comparison canvas must be 1 to 32 million pixels" } }
+    let mask = image.Image { w, h, pixels: Vec.zeroed_u8(area * 4) }
+    let counts = [0u64; 4]
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let offset = 4 * (y * w.to_u64() + x)
+            mask.pixels[offset + 3] = 255
+            let left = x < a.w.to_u64() && y < a.h.to_u64()
+            let right = x < b.w.to_u64() && y < b.h.to_u64()
+            if !left && !right { continue }
+            let category = COUNTED
+            if left && right {
+                let p = pixel(a, x, y)
+                let q = pixel(b, x, y)
+                if p == q { category = 0 }
+                else if policy.aa && (smoothed(a, b, x, y) || smoothed(b, a, x, y)) { category = SMOOTHED }
+                else if policy.threshold > 0.0 && colour_distance(p, q) <= policy.threshold { category = COLOUR }
+            }
+            mask.pixels[offset] = category
+            mask.pixels[offset + 1] = category
+            mask.pixels[offset + 2] = category
+            counts[category.to_u64()] += 1
+        }
+    }
+    let changed = counts[1]
+    let raw = changed + counts[2] + counts[3]
+    let total = counts[0] + raw
+    let passed = a.w == b.w && a.h == b.h && within(changed, total, policy.limit)
+    let verdict = if !passed { "Fail" } else if raw > 0 { "Pass (within tolerance)" } else { "Pass" }
+    let percent = decimal(100.0 * changed.to_f64() / total.to_f64(), 4)
+    let summary = "$verdict · ${a.w}×${a.h} vs ${b.w}×${b.h} · raw $raw · ignored AA ${counts[2]}, colour ${counts[3]} · counted $changed/$total ($percent%, limit ${compact(policy.limit)}%)"
+    Difference { mask, passed, summary }
+}

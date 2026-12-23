@@ -1,0 +1,84 @@
+namespace testudo
+
+priv fn fixture(root: str, rel: str, body: str = "") needs { std.sys.Fs } fails { Error } {
+    let path = join(root, rel)
+    mkdir(std.path.parent(path) ?? root.clone())?
+    write_text(path, body)?
+}
+
+test "scan stops at checkout boundaries and Vitest workspaces but keeps Playwright variants" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        for rel in [".git/HEAD", "go.mod", "a/vitest.workspace.ts", "a/src/vitest.config.ts",
+                    "a/src/playwright.config.mjs", "a/src/playwright-ct.config.ts", "a/playwrightish.config.js",
+                    "worktree/.git", "worktree/playwright.config.js", "clone/.git/HEAD", "clone/vitest.config.ts",
+                    "node_modules/ignored/playwright.config.js", ".local/playwright.config.ts", "b/vite.config.ts",
+                    "node_modules/.bin/playwright", "node_modules/.bin/vitest"] {
+            fixture(root, rel)?
+        }
+        fixture(root, "node_modules/playwright/package.json", r#"{"version":"1.60"}"#)?
+        fixture(root, "c/vite.config.ts", "export default {test: {}}")?
+        let suites = discover(root)
+        assert suites.len() == 5
+        assert suites[0].label == "a/src · Playwright (ct)"
+        assert suites[1].version == "1.60"
+        assert suites[2].id == "a/vitest.workspace.ts"
+        assert suites[3].matches("VITE")
+        assert suites[4].problem.contains("planned")
+    }
+}
+
+test "suite settings load on launch and Chromium uses the selected cache" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        fixture(root, "web/playwright.config.ts")?
+        fixture(root, "node_modules/.bin/playwright")?
+        fixture(root, "node_modules/playwright/package.json", "{}")?
+        fixture(root, "node_modules/playwright-core/package.json", "{}")?
+        fixture(root, "node_modules/playwright-core/browsers.json", r#"{"browsers":[{"name":"chromium","revision":"1255"}]}"#)?
+        fixture(root, ".env", "OTHER=private\nPLAYWRIGHT_BROWSERS_PATH=cache")?
+        fixture(root, ".testudo/config.json", "{rules:[{env_file:'.env'}]}")?
+        let s = discover(root)[0].clone()
+        assert s.warning.contains("1255")
+        let base = std.path.parent(s.dir)?
+        assert s.install == "cd ${quote(s.dir)} && PLAYWRIGHT_BROWSERS_PATH=cache ${quote(join(base, "node_modules/.bin/playwright"))} install chromium"
+        fixture(root, "web/cache/chromium-1255/installed")?
+        assert discover(root)[0].warning.is_empty()
+        fixture(root, ".testudo/config.json", r#"{rules:[{env_file:'.env', env:{PLAYWRIGHT_BROWSERS_PATH:"reader's $cache"}}]}"#)?
+        assert s.config_now()?.vars.get("PLAYWRIGHT_BROWSERS_PATH")? == r"reader's $cache"
+        assert discover(root)[0].install.contains(quote(r"reader's $cache"))
+        fixture(root, ".testudo/config.json", "{rules:[{runner:'invalid'}]}")?
+        assert discover(root)[0].warning.contains("unknown runner")
+        assert (try s.config_now()).is_err()
+        fixture(root, ".testudo/config.json", "{}")?
+        assert s.config_now()?.args.is_empty()
+    }
+}
+
+test "nested git roots do not inherit the containing project's config" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        fixture(tmp.path(), ".testudo/config.json", "{rules:[{args:['--unexpected']}]}")?
+        fixture(tmp.path(), "repo/.git")?
+        assert Project.find(tmp.join("repo/apps"))?.is_none()
+    }
+}
+
+test "an empty config anchors story references while an absent config uses the suite directory" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        fixture(root, ".git/HEAD")?
+        fixture(root, "packages/ui/vitest.config.ts")?
+        let suite = discover(root)[0].clone()
+        assert suite.config_now()?.visuals == "{}"
+        fixture(root, ".testudo/config.json", "{}")?
+        assert text(json(suite.config_now()?.visuals)?, "root") == root
+    }
+}

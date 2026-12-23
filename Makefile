@@ -18,7 +18,6 @@
 
 PREFIX   ?= $(HOME)/.local
 DESTDIR  ?=
-CARGO    ?= cargo
 
 BINDIR      := $(DESTDIR)$(PREFIX)/bin
 LIBDIR      := $(DESTDIR)$(PREFIX)/lib/testudo
@@ -28,7 +27,7 @@ ICONDIR     := $(DESTDIR)$(PREFIX)/share/icons/hicolor
 ICON_SIZES  := 16 24 32 48 64 128 256 512
 
 UNAME_S    := $(shell uname -s)
-VERSION    := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+VERSION    := $(shell sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
 MACAPPDIR  ?= $(HOME)/Applications
 MACAPP     := $(DESTDIR)$(MACAPPDIR)/Testudo.app
 MACAPP_FILES := Contents/Info.plist Contents/MacOS/testudo Contents/Resources/Testudo.icns
@@ -40,13 +39,22 @@ LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/Launc
 BINS     := testudo testudo-cli
 ADAPTERS := $(wildcard adapters/js/*.mjs) adapters/js/package.json
 
-.PHONY: help build install uninstall test lint clean dev screenshots macos-app
+.PHONY: help toolchain deps build debug install uninstall test lint clean dev screenshots macos-app
 
 help: ## show targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
 
+toolchain: ## install the pinned Blood compiler and standard library under target/
+	scripts/install-blood
+
+deps: ## fetch and verify the locked Blood packages
+	scripts/blood --frozen pkg fetch
+
 build: ## release build of testudo and testudo-cli
-	$(CARGO) build --release --locked -p testudo-ui -p testudo-cli
+	scripts/build release
+
+debug: ## development build of both executables
+	scripts/build debug
 
 install: build ## build, then install to $(PREFIX) (default ~/.local)
 	install -d $(BINDIR) $(ADAPTERDIR) $(APPDIR)
@@ -82,17 +90,20 @@ macos-app: ## macOS: install Testudo.app into $(MACAPPDIR), running $(PREFIX)/bi
 	# Have Finder and the Dock pick up the new icon now, not after a re-login.
 	-[ -n "$(DESTDIR)" ] || [ ! -x $(LSREGISTER) ] || $(LSREGISTER) -f "$(MACAPP)"
 
-test: ## run all tests
-	$(CARGO) test --workspace
+test: deps ## run all Blood tests (TESTS="src/frames_tests.blood" to select)
+	scripts/blood test $(TESTS)
 
-lint: ## clippy with warnings as errors
-	$(CARGO) clippy --workspace --all-targets -- -D warnings
+lint: deps ## check types, ownership and lints
+	scripts/blood check
+	scripts/blood lint src/*.blood
 
 clean: ## remove build output
-	$(CARGO) clean
+	rm -rf target
 
-screenshots: ## retake the README screenshots from examples/acme-shop (Linux, KDE Plasma 6)
+screenshots: ## retake the README screenshots from examples/acme-shop
 	scripts/screenshots.sh
 
-dev: ## rebuild on change and restart the GUI when the build succeeds (ARGS="<project dir> ...")
-	$(CARGO) run -q -p testudo-dev -- $(ARGS)
+dev: deps ## rebuild on change and restart the GUI when the build succeeds (ARGS="<project dir> ...")
+	mkdir -p target/dev
+	scripts/blood build testudo.dev.main --dev -o target/dev/watch
+	target/dev/watch $(ARGS)

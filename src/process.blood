@@ -1,0 +1,197 @@
+// Runners get a private process group. Playwright's detached web servers
+// require an additional snapshot taken while the parent is still alive.
+namespace testudo
+
+priv extern service Posix {
+    fn signal(pid: i32, sig: i32) -> i32 = "kill"
+}
+
+@derive(Eq)
+pub struct ProcessInfo { pid: i32, parent: i32, group: i32, started: str }
+
+priv fn parse_pid(s: str) -> i32 {
+    let n = std.num.parse_u64(s) ?? 0
+    if n > 2147483647 { return 0 }
+    n.to_i32()
+}
+
+priv fn linux_info(pid: i32, line: str) -> Option<ProcessInfo> {
+    let end = line.rfind(")") catch { NotFound { .. } => return .None }
+    let fields = line[end + 1..line.len()].clone().split_whitespace()
+    if fields.len() < 20 || fields[0] == "Z" { return .None }
+    .Some(ProcessInfo { pid, parent: parse_pid(fields[1]), group: parse_pid(fields[2]), started: fields[19].clone() })
+}
+
+priv fn process_list() -> Vec<ProcessInfo> needs { std.sys.Fs, std.sys.Process } {
+    let all: Vec<ProcessInfo> = []
+    if std.os.linux() {
+        for e in std.sys.Fs.list("/proc") ?? [] {
+            let pid = parse_pid(e.name)
+            if pid <= 1 { continue }
+            if linux_info(pid, read_text("/proc/$pid/stat") ?? "") is .Some(p) { all.push(move p) }
+        }
+    } else {
+        let cmd = std.sys.command("/bin/ps")
+        cmd.args = ["-axo", "pid=,ppid=,pgid=,lstart="]
+        cmd.timeout_ns = 1500000000
+        let output = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return all }
+        for line in output.stdout.lines() {
+            let f = line.split_whitespace()
+            if f.len() < 8 { continue }
+            let pid = parse_pid(f[0])
+            if pid > 1 {
+                all.push(ProcessInfo { pid, parent: parse_pid(f[1]), group: parse_pid(f[2]), started: std.text.join(f.slice(3, f.len()), " ") })
+            }
+        }
+    }
+    all
+}
+
+priv fn descendants(root: i32, table: Vec<ProcessInfo>) -> Vec<ProcessInfo> {
+    let tree: Vec<ProcessInfo> = []
+    let parents: Vec<i32> = [root]
+    let i: u64 = 0
+    while i < parents.len() {
+        for p in table {
+            if p.parent == parents[i] && !parents.contains(p.pid) {
+                parents.push(p.pid)
+                tree.push(p.clone())
+            }
+        }
+        i += 1
+    }
+    tree
+}
+
+priv fn signal_group(group: i32, signal: i32) needs { Posix } {
+    if group > 1 { let _ = Posix.signal(-group, signal) }
+}
+
+priv fn stop_survivors(snapshot: Vec<ProcessInfo>, group: i32, signal: i32) -> bool needs { std.sys.Fs, std.sys.Process, Posix } {
+    if snapshot.is_empty() { return false }
+    let live = process_list()
+    let groups: Set<i32> = Set.new()
+    for child in snapshot {
+        if child.group <= 1 || child.group == group || groups.contains(child.group) { continue }
+        for p in live {
+            if p.pid == child.pid && p.started == child.started && p.group == child.group {
+                let _ = groups.insert(child.group)
+                signal_group(child.group, signal)
+                break
+            }
+        }
+    }
+    !groups.is_empty()
+}
+
+pub struct Process {
+    io: std.sys.IoChild
+    pid: i32
+    start: u64
+    interrupt: u64 = 0
+    signal: i32 = 0
+    snapshot: Vec<ProcessInfo> = []
+    exit: Option<std.sys.Exit> = .None
+    ended: u64 = 0
+    survivors: bool = false
+    stdout: std.bytes.Bytes
+    stderr: std.bytes.Bytes
+    out_eof: bool = false
+    err_eof: bool = false
+}
+
+pub fn Process.spawn(cmd: std.sys.Command) -> Process needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+    }) catch { std.sys.IoError { kind, .. } => fail Error { message: "Starting ${cmd.program}: ${kind.message()}" } }
+    let pid = child.pid().to_i32()
+    Process { io: move child, pid, start: now_ms(), stdout: std.bytes.Bytes.new(), stderr: std.bytes.Bytes.new() }
+}
+
+pub fn Process.stop(mut p: Process) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Posix } {
+    if p.signal != 0 || p.exit.is_some() { return }
+    p.snapshot = descendants(p.pid, process_list())
+    p.interrupt = now_ms()
+    p.signal = 2
+    signal_group(p.pid, 2)
+}
+
+priv fn pump_pipe(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, stderr: bool) -> bool fails { Error } {
+    let limit = buf.len() + 1048576
+    while buf.len() < limit {
+        let n = try {
+            if stderr { child.read_stderr_within(mut buf, 0)? } else { child.read_stdout_within(mut buf, 0)? }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut || kind is .WouldBlock { return false }
+                fail Error { message: "Reading runner output: ${kind.message()}" }
+            }
+        }
+        if n == 0 { return true }
+    }
+    false
+}
+
+pub fn Process.advance(mut p: Process) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, Posix } fails { Error } {
+    let now = now_ms()
+    if !p.out_eof { p.out_eof = pump_pipe(mut p.io, mut p.stdout, false)? }
+    if !p.err_eof { p.err_eof = pump_pipe(mut p.io, mut p.stderr, true)? }
+    if p.exit.is_none() {
+        p.exit = p.io.try_wait() catch { e => fail io_error(e) }
+        if p.exit.is_some() {
+            p.ended = now
+            signal_group(p.pid, 15)
+            p.survivors = stop_survivors(p.snapshot, p.pid, 15)
+        } else if p.signal == 2 && now >= p.interrupt + 5000 {
+            signal_group(p.pid, 15)
+            p.signal = 15
+        } else if p.signal == 15 && now >= p.interrupt + 7000 {
+            signal_group(p.pid, 9)
+            p.signal = 9
+        }
+    }
+    if p.exit.is_none() { return false }
+    if p.survivors {
+        if now < p.ended + 1000 { return false }
+        let _ = stop_survivors(p.snapshot, p.pid, 9)
+        p.survivors = false
+    }
+    (p.out_eof && p.err_eof) || now >= p.ended + 3000
+}
+
+pub fn Process.close(move p: Process) needs { std.sys.Fs, std.sys.Process, Posix } {
+    let Process { io, pid, exit, snapshot, survivors, .. } = move p
+    if exit.is_none() {
+        let tree = descendants(pid, process_list())
+        let _ = stop_survivors(tree, pid, 9)
+    }
+    if survivors || exit.is_none() { let _ = stop_survivors(snapshot, pid, 9) }
+    io.abort()
+}
+
+priv fn exit_code(exit: Option<std.sys.Exit>) -> u8 {
+    if exit is .Some(.Code(n)) { return n }
+    1
+}
+
+priv fn strip_ansi(line: str) -> str {
+    if !line.contains("\x1b") { return line.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        i += 1
+        if b != 27 { out.push_byte(b); continue }
+        if i == line.len() { break }
+        let csi = line.byte(i) == '['
+        i += 1
+        if csi {
+            while i < line.len() {
+                let c = line.byte(i)
+                i += 1
+                if c >= '@' && c <= '~' { break }
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}

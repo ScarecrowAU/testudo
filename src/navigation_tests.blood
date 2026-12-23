@@ -1,0 +1,61 @@
+namespace testudo
+
+test "desktop startup distinguishes Testudo flags from runner options and preserves quoted argv" {
+    let a = startup(["~/demo", "--run", "all", "--", "--timeout", "40", "file with spaces.ts"])?
+    assert a.dir == "~/demo" && a.filter == "all" && a.args == ["--timeout", "40", "file with spaces.ts"]
+    assert short_path(expand_home(a.dir, "/Users/me"), "/Users/me") == a.dir
+    assert short_path("/Users/me-too", "/Users/me") == "/Users/me-too"
+    let b = startup(["--replay", "r", "--at", "2.5", "--focus", "p", "--headless-render", "file.png", "--frames", "3"])?
+    assert b.replay == "r" && b.page == "p" && b.seconds == 2.5 && b.headless && b.dir.is_empty()
+    assert (try startup(["--run"])).is_err()
+}
+
+test "suite queue snapshots edits, respects defaults on run all and clears on project switch" {
+    let p = ProjectView { defaults: ["--timeout=40"] }
+    let a = command_suite("/app", "a")
+    let b = command_suite("/app", "b")
+    p.replace("/app", [a.clone(), b.clone()])
+    p.drafts[1].edit("playwright", "--workers", "2")?
+    p.enqueue(1, p.drafts[1].args("playwright")?)
+    p.drafts[1].edit("playwright", "--workers", "8")?
+    p.enqueue_all("all")
+    assert p.queue.len() == 2 && p.queue[0].args == ["--timeout=40", "--workers=2"]
+    assert p.queue[1].id == a.id && p.queue[1].args == p.defaults
+    p.replace("/app", [a.clone(), b.clone()])
+    assert p.queue.len() == 2 && p.drafts[1].raw == "--timeout=40"
+    p.replace("/other", [move a, move b])
+    assert p.queue.is_empty()
+}
+
+test "draft checklist keeps hidden selections and protects custom grep and incomplete input" {
+    let d = Draft { tags: ["@A", "@b"] }
+    d.check_tag("@A")?
+    d.search = "b"
+    d.check_tag("@b")?
+    d.edit("playwright", "--workers", "50%")?
+    let args = d.args("playwright")?
+    assert args[0] == "--workers=50%" && args[1].contains("@A|@b")
+    d.check_tag("")?
+    assert d.raw == "--workers=50%"
+    d.raw = "-g custom"
+    assert (try d.check_tag("@A")).is_err() && d.raw == "-g custom"
+    d.raw = "--project 'one"
+    assert (try d.edit("playwright", "--retries", "1")).is_err()
+    assert d.raw == "--project 'one"
+}
+
+test "live focus follows the clock until paused or closed; recorded focus uses the run playhead" {
+    let m = Model {}
+    model_event(mut m, 100.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
+    let f = Focus.open(m.pages[0], 102.0, true)
+    f.advance(m, 120.0, 1.0)
+    assert f.player.at == 120.0 && f.player.follow
+    f.player.toggle()
+    f.advance(m, 125.0, 5.0)
+    assert f.player.at == 120.0 && !f.player.follow
+    f.player.follow = true
+    model_event(mut m, 130.0, r#"{"type":"pageClosed","pageId":"p"}"#)?
+    f.advance(m, 150.0, 10.0)
+    assert f.player.at == 130.0 && !f.player.follow
+    assert Focus.open(m.pages[0], 105.0, false).player.at == 105.0
+}

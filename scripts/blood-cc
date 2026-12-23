@@ -1,0 +1,22 @@
+#!/bin/sh
+# Blood 0.0.19's Linux UI emits optional .deplibs records using GNU inline
+# assembly. External Blood packages cannot use inline assembly. Select the
+# portable (no autolinking) branch and link the libraries in package.blood.
+# Installed in the build-local toolchain prefix beside include/ and lib/.
+set -eu
+prefix=${0%/bin/*}
+for arg do
+    case "$arg" in
+        */linux/*_linux.c)
+            set -- -I"$prefix/include" -U__ELF__ "$@"
+            break
+            ;;
+        -Wl,--gc-sections|-lwgpu_native)
+            # GNU ld rejects TLS references in the prebuilt dev std library.
+            # Link only libraries used by this root so the CLI stays headless.
+            set -- -fuse-ld=mold -L"$prefix/lib" -Wl,--as-needed "$@"
+            break
+            ;;
+    esac
+done
+exec "${CLANG:-clang}" "$@"
