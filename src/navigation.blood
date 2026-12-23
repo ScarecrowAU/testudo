@@ -117,6 +117,13 @@ pub fn ProjectView.enqueue_all(mut p: ProjectView, filter: str) {
 
 pub fn ProjectView.replace(mut p: ProjectView, root: str, move suites: Vec<Suite>) {
     if p.root != root { p.queue.clear() }
+    else if !p.queue.is_empty() {
+        let runnable: Set<str> = Set.new()
+        for s in suites {
+            if s.problem.is_empty() { let _ = runnable.insert(s.id.clone()) }
+        }
+        p.queue.retain { q => runnable.contains(q.id) }
+    }
     p.revision += 1
     p.root = root.clone()
     p.suites = move suites

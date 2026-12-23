@@ -10,7 +10,6 @@ case "$arch" in
     aarch64) sha=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;;
     *) echo "Unsupported Linux architecture: $arch" >&2; exit 1 ;;
 esac
-command -v mold >/dev/null || { echo 'Install mold to link Blood on Linux.' >&2; exit 1; }
 mkdir -p "$prefix/bin"
 wrapper=$(dirname "$0")/blood-cc
 if ! cmp -s "$wrapper" "$prefix/bin/blood-clang"; then

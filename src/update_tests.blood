@@ -75,6 +75,77 @@ test "install detects portable and prefix layouts, refuses development and incom
     }
 }
 
+// Fault the last publication, after both binaries, an existing adapter
+// and a new adapter have changed. Optionally refuse one restoration too.
+priv layer RefusePublication(root: str, restore: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to == join(root, "adapters/package.json") {
+            assert std.sys.Fs.read(join(root, "bin/testudo"))? == std.bytes.of_str("testudo")
+            assert std.sys.Fs.exists(join(root, "adapters/transport.mjs"))?
+            fail std.sys.IoError { kind: .Denied, path: to.clone() }
+        }
+        if !restore && from == join(root, "bin/.testudo-update/testudo-cli") {
+            fail std.sys.IoError { kind: .Denied, path: to.clone() }
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+test "a late update failure restores replaced files and removes newly installed files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let dest = Install { bin: tmp.join("bin")?, adapters: tmp.join("adapters")? }
+        let bundle = unpack(test_bundle()?, "testudo-v1")?
+        for file in ["bin/testudo", "bin/testudo-cli", "adapters/preload.mjs", "adapters/package.json"] {
+            fixture(root, file, "old $file")?
+        }
+        provide { RefusePublication(root, true) } {
+            let .Err(e) = try dest.replace(bundle) else { assert false; return }
+            assert e.message.contains("Installing ${dest.adapters}/package.json")
+        }
+        assert read_text(tmp.join("bin/testudo")?)? == "old bin/testudo"
+        assert read_text(tmp.join("bin/testudo-cli")?)? == "old bin/testudo-cli"
+        assert read_text(tmp.join("adapters/preload.mjs")?)? == "old adapters/preload.mjs"
+        assert read_text(tmp.join("adapters/package.json")?)? == "old adapters/package.json"
+        assert !exists(tmp.join("adapters/transport.mjs")?)
+        assert std.sys.Fs.list(dest.bin)?.len() == 2 && std.sys.Fs.list(dest.adapters)?.len() == 2
+        provide { RefusePublication(root, false) } {
+            let .Err(e) = try dest.replace(bundle) else { assert false; return }
+            assert e.message.contains("Could not restore ${dest.bin}/testudo-cli") && e.message.contains("Previous files kept")
+        }
+        let backup = tmp.join("bin/.testudo-update/testudo-cli")?
+        assert read_text(tmp.join("bin/testudo")?)? == "old bin/testudo"
+        assert read_text(backup)? == "old bin/testudo-cli"
+        assert (try dest.replace(bundle)).is_err()
+        assert read_text(backup)? == "old bin/testudo-cli"
+    }
+}
+
+test "closing the desktop lets an install helper finish cleanup on interrupt" {
+    provide { std.sys.Host, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let cmd = std.sys.command("/bin/sh")
+        cmd.cwd = tmp.path().clone()
+        cmd.args = ["-c", "trap 'echo done > finished; exit 0' INT; echo ready; while :; do sleep 1; done"]
+        {
+            let h = Helpers.new()
+            defer h.close()
+            h.items.push_linear(Helper { process: Process.spawn(cmd)?, task: .Install(1) })
+            let deadline = now_ms() + 6000
+            while h.items[0].process.stdout.is_empty() && now_ms() < deadline {
+                assert !h.items[0].process.advance()?
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert h.items[0].process.stdout.to_str()? == "ready\n"
+        }
+        assert read_text(tmp.join("finished")?)? == "done\n"
+    }
+}
+
 // Set TESTUDO_SIGNED_ARCHIVE to an unmodified published .tar.gz with its
 // .minisig sibling to exercise the embedded release key without network I/O.
 test "the published release key accepts a signed archive and rejects a different payload" {

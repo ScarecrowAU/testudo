@@ -108,4 +108,30 @@ test "Vitest reporter injection respects overrides and preserves the subcommand"
     assert runner_args(suite, [], "/adapters") == ["run", "--config=/a/vitest.config.ts", "--reporter=default", "--reporter=/adapters/vitest-reporter.mjs", "--includeTaskLocation"]
     assert runner_args(suite, ["watch", "--config=other.ts", "--includeTaskLocation=false"], "/a") ==
         ["watch", "--reporter=default", "--reporter=/a/vitest-reporter.mjs", "--config=other.ts", "--includeTaskLocation=false"]
+    suite.config = "/a/vitest.workspace.ts"
+    assert runner_args(suite, [], "/a") == ["run", "--reporter=default", "--reporter=/a/vitest-reporter.mjs", "--includeTaskLocation"]
+    assert runner_args(suite, ["--workspace", "other.ts"], "/a") ==
+        ["run", "--reporter=default", "--reporter=/a/vitest-reporter.mjs", "--includeTaskLocation", "--workspace", "other.ts"]
+}
+
+test "Vitest can load a portable install whose path contains URL delimiters" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = join(tmp.path(), "Testudo #1?/adapters")
+        let scratch = join(tmp.path(), "private")
+        mkdir(scratch)?
+        for file in ["vitest-reporter.mjs", "transport.mjs", "storybook.mjs", "storybook-setup.mjs", "preload.mjs", "notes.txt"] {
+            fixture(dir, file, file)?
+        }
+        assert run_adapters("playwright", dir, scratch)? == dir
+        assert run_adapters("vitest", "/my apps/adapters", scratch)? == "/my apps/adapters"
+        assert std.sys.Fs.list(scratch)?.is_empty()
+        let copy = run_adapters("vitest", dir, scratch)?
+        assert under(scratch, copy) && !copy.contains("#") && !copy.contains("?")
+        for file in ["vitest-reporter.mjs", "transport.mjs", "storybook.mjs", "storybook-setup.mjs", "preload.mjs"] {
+            assert read_text(join(copy, file))? == file
+        }
+        assert !exists(join(copy, "notes.txt"))
+    }
 }

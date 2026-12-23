@@ -23,6 +23,14 @@ test "suite queue snapshots edits, respects defaults on run all and clears on pr
     assert p.queue[1].id == a.id && p.queue[1].args == p.defaults
     p.replace("/app", [a.clone(), b.clone()])
     assert p.queue.len() == 2 && p.drafts[1].raw == "--timeout=40"
+    p.replace("/app", [b.clone()])
+    assert p.queue.len() == 1 && p.queue[0].id == b.id
+    assert p.queue[0].args == ["--timeout=40", "--workers=2"]
+    b.problem = "Runner removed"
+    p.replace("/app", [a.clone(), b.clone()])
+    assert p.queue.is_empty()
+    p.enqueue_all("all")
+    assert p.queue.len() == 1
     p.replace("/other", [move a, move b])
     assert p.queue.is_empty()
 }

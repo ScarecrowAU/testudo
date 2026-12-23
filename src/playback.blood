@@ -37,8 +37,8 @@ pub fn Player.advance(mut p: Player, dt: f64) -> bool {
 
 pub fn Player.step(mut p: Player, recording: Recording, delta: i64) {
     if recording.frames.is_empty() { return }
-    let cur = recording.index_at(p.at) ?? 0
-    let next = std.num.clamp(cur.to_i64() + delta, 0, recording.frames.len().to_i64() - 1)
+    let cur = if recording.index_at(p.at) is .Some(i) { i.to_i64() } else { -1 }
+    let next = std.num.clamp(cur + delta, 0, recording.frames.len().to_i64() - 1)
     p.playing = false
     p.seek(recording.frames[next.to_u64()].at)
 }

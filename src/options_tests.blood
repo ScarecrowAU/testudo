@@ -12,6 +12,15 @@ test "merge runner arguments without consuming another source or positional filt
     assert merge_args("command", [], ["--grep", "--", "-g"])? == ["--grep", "--", "-g"]
 }
 
+test "single-test selection drops old name filters without eating other flags or their values" {
+    assert without_selectors("playwright", ["--grep", "@shop", "-Gslow", "-g=buy", "--grep-invert=skip",
+        "--project=firefox", "--output", "--grep", "-j2", "old.ts", "--", "-g"])?
+        == ["--output", "--grep", "-j2"]
+    assert without_selectors("vitest", ["--testNamePattern=old", "--test-name-pattern", "abc", "-t", "test",
+        "--workspace", "a.ts", "--retry=1", "other.ts"])?
+        == ["--workspace", "a.ts", "--retry=1"]
+}
+
 test "argument editor preserves unicode, shell escapes, empty words and incomplete input" {
     let args: Vec<str> = ["--workers=4", "a b", "can't", r"$ref", "", "🧪", "--grep=^a b$", "\\", "line\nbreak"]
     assert words(format_args(args))? == args

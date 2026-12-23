@@ -36,7 +36,7 @@ priv fn takes_value(kind: str, name: str) -> bool {
         return vitest_scalar(name) || match name {
             "-c" | "--config" | "-t" | "--testNamePattern" | "--test-name-pattern" | "--project" | "--reporter" |
             "--root" | "-r" | "--dir" | "--mode" | "--environment" | "--pool" | "--shard" | "--outputFile" |
-            "--exclude" | "--configLoader" | "--teardownTimeout" | "--slowTestThreshold" | "--sequence.seed" => true
+            "--exclude" | "--workspace" | "--configLoader" | "--teardownTimeout" | "--slowTestThreshold" | "--sequence.seed" => true
             _ => false
         }
     }
@@ -119,6 +119,7 @@ priv fn without_selectors(kind: str, args: Vec<str>) -> Vec<str> fails { Error }
     for opt in opts {
         if !opt.name.starts_with("-") { continue }
         match opt.name {
+            "--grep" | "-G" | "--grep-invert" | "-t" | "--testNamePattern" | "--test-name-pattern" => continue
             "--project" | "--shard" | "--last-failed" | "--test-list" | "--test-list-invert" |
             "--only-changed" | "--changed" | "--related" | "--repeat-each" => continue
             _ => extend_args(mut result, args, opt.start, opt.end)

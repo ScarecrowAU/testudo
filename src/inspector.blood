@@ -159,14 +159,14 @@ priv fn column(mut v: ui.View<Action>, t: Table, name: str, width: ui.Sizing) {
 }
 
 priv fn trace_header(mut v: ui.View<Action>, t: Table, wide: bool) {
-    let header = v.open_row("columns", ui.Box { align: .Center, h: fixed(22.0), gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) })
-    column(mut v, t, "Time", fixed(57.0))
-    let source = match t.tab { "Network" => "Method", "Steps" => "Type", "Console" => "Level", _ => "Source" }
-    column(mut v, t, source, fixed(if t.tab == "Network" { 64.0 } else { 52.0 }))
-    if t.tab == "Network" { column(mut v, t, "Code", fixed(41.0)) }
-    column(mut v, t, match t.tab { "Network" => "URL", "Steps" => "Step", _ => "Message" }, .Fill)
-    if t.tab == "Steps" || (t.tab == "Network" && wide) { column(mut v, t, "Duration", fixed(65.0)) }
-    v.end(move header)
+    v.row("columns", ui.Box { align: .Center, h: fixed(22.0), gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        column(mut v, t, "Time", fixed(57.0))
+        let source = match t.tab { "Network" => "Method", "Steps" => "Type", "Console" => "Level", _ => "Source" }
+        column(mut v, t, source, fixed(if t.tab == "Network" { 64.0 } else { 52.0 }))
+        if t.tab == "Network" { column(mut v, t, "Code", fixed(41.0)) }
+        column(mut v, t, match t.tab { "Network" => "URL", "Steps" => "Step", _ => "Message" }, .Fill)
+        if t.tab == "Steps" || (t.tab == "Network" && wide) { column(mut v, t, "Duration", fixed(65.0)) }
+    }
 }
 
 priv fn cell(mut v: ui.View<Action>, key: str, value: str, width: f32, color: u32) {
@@ -174,7 +174,7 @@ priv fn cell(mut v: ui.View<Action>, key: str, value: str, width: f32, color: u3
     v.text_box(key, content, fixed(width), fixed(18.0), ink(mut v, color, 11.0, ui.FACE_MONO))
 }
 
-priv fn trace_view(mut v: ui.View<Action>, t: Table, line: Trace, w: f32, start: f64, at: f64, current: bool, move action: Inspect) {
+priv fn trace_view(mut v: ui.View<Action>, t: Table, line: Trace, w: f32, start: f64, at: f64, current: bool, page: u64, list: ui.Id) {
     let future = at < line.at
     let network = t.tab == "Network"
     let timing = t.tab == "Steps" || (network && w > 535.0)
@@ -183,26 +183,26 @@ priv fn trace_view(mut v: ui.View<Action>, t: Table, line: Trace, w: f32, start:
     let fg = trace_color(line, t.tab, active, future)
     let secondary = if future { DIM } else { MUTED }
     let item = v.open_col_ix(line.index, ui.Box { gap: 3.0 })
-    let row = v.open_row("entry", ui.Box {
+    v.row("entry", ui.Box {
         gap: 6.0, h: fixed(23.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0)
         style: surface(mut v, if expanded || active { ACTIVE } else { SIDE }, 3.0, 0, true)
-    })
-    v.on_click(.Table(move action))
-    cell(mut v, "time", "${decimal((line.at - start) / 1000.0, 3)}s", 57.0, if active { BLUE } else { secondary })
-    let color = if future { DIM } else if line.source == "stderr" { GOLD } else { status_color(line.source) }
-    cell(mut v, "kind", line.source, if network { 64.0 } else { 52.0 }, color)
-    if network {
-        let value = if line.code == 0 { if line.error.is_empty() { "…" } else { "ERR" } } else { "${line.code}" }
-        cell(mut v, "code", value, 41.0, if !future && line.code >= 200 && line.code < 300 { GREEN } else { fg })
+    }) { mut v =>
+        v.on_click(.Table(.Details { index: line.index, at: line.at, page, list }))
+        cell(mut v, "time", "${decimal((line.at - start) / 1000.0, 3)}s", 57.0, if active { BLUE } else { secondary })
+        let color = if future { DIM } else if line.source == "stderr" { GOLD } else { status_color(line.source) }
+        cell(mut v, "kind", line.source, if network { 64.0 } else { 52.0 }, color)
+        if network {
+            let value = if line.code != 0 { "${line.code}" } else if line.error.is_empty() { "…" } else { "ERR" }
+            cell(mut v, "code", value, 41.0, if !future && line.code >= 200 && line.code < 300 { GREEN } else { fg })
+        }
+        let available = w - (if network { 225.0 } else { 166.0 }) - (if timing { 71.0 } else { 0.0 })
+        if line.repeats > 1 {
+            badge(mut v, "repeat", "×${line.repeats}", GOLD)
+            available -= 56.0
+        }
+        flex(mut v, "message", line.message, available, fg, 11.5, if t.tab == "Output" { ui.FACE_MONO } else { ui.FACE_REGULAR })
+        if timing { cell(mut v, "duration", if line.end > 0.0 { duration(line.end - line.at) } else { "…" }, 65.0, secondary) }
     }
-    let available = w - (if network { 225.0 } else { 166.0 }) - (if timing { 71.0 } else { 0.0 })
-    if line.repeats > 1 {
-        badge(mut v, "repeat", "×${line.repeats}", GOLD)
-        available -= 56.0
-    }
-    flex(mut v, "message", line.message, available, fg, 11.5, if t.tab == "Output" { ui.FACE_MONO } else { ui.FACE_REGULAR })
-    if timing { cell(mut v, "duration", if line.end > 0.0 { duration(line.end - line.at) } else { "…" }, 65.0, secondary) }
-    v.end(move row)
     if expanded {
         let detail = v.open_col("detail", ui.Box { gap: 5.0, pad: ui.Insets.all(8.0), style: surface(mut v, CARD, 5.0) })
         if !line.info.is_empty() { label(mut v, line.info, MUTED, 11.0) }
@@ -319,10 +319,8 @@ priv fn inspector(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32, h: f32, 
         let list = v.open_scroll("$key-${t.page}", ui.Box { h: .Fill })
         for i in first..std.num.min(total, first + limit) {
             let page_no = i / TRACE_PAGE
-            let action = Inspect.Details {
-                index: data.rows[i].index, at: data.rows[i].at, page: page_no, list: parent.child("$key-$page_no")
-            }
-            trace_view(mut v, t, data.rows[i], w, start, at, focus && i == current && !t.desc && t.sort == "Time", move action)
+            let highlight = focus && i == current && !t.desc && t.sort == "Time"
+            trace_view(mut v, t, data.rows[i], w, start, at, highlight, page_no, parent.child("$key-$page_no"))
         }
         v.end(move list)
     }

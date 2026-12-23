@@ -248,23 +248,80 @@ pub fn Install.detect() -> Install needs { std.sys.Fs, std.sys.Process } fails {
     Install.at(std.path.parent(executable()?) ?? "/")?
 }
 
-// Stage the entire update beside its final destinations before any rename.
-// A failed write, including ENOSPC, aborts every outstanding temporary file.
-pub fn Install.replace(dest: Install, b: Bundle) needs { std.sys.Fs } fails { Error } {
-    b.validate()?
-    let staged = Vec.new_linear<std.sys.AtomicFile>()
-    defer staged.drain_with { move file => file.abort() }
-    for name in b.files.keys_view() {
-        let adapter = name.starts_with("adapters/")
-        let path = if adapter { join(dest.adapters, name[9..name.len()].clone()) } else { join(dest.bin, name) }
-        let .Some(bytes) = b.files.get_view(name) else { continue }
-        let file = std.sys.AtomicFile.create(path, if adapter { 420 } else { 493 }) catch { e => fail io_error(e) }
-        file.write_all(bytes.view_of()) catch { e => { file.abort(); fail io_error(e) } }
-        staged.push_linear(move file)
+// A prefix install can span two filesystems. Keep both the staged files
+// and links to the originals on the same volume as their final names.
+priv struct Replacement { path: str, staged: str, original: str }
+
+priv fn update_dir(parent: str) -> str needs { std.sys.Fs } fails { Error } {
+    let dir = join(parent, ".testudo-update")
+    std.sys.Fs.create_dir_mode(dir, 448) catch {
+        e => {
+            if e.kind is .Exists {
+                fail Error { message: "An update is in progress or was interrupted. Check $dir for previous files before retrying." }
+            }
+            fail io_error(e)
+        }
     }
-    while !staged.is_empty_linear() {
-        let file = staged.pop_linear() catch { NotFound { .. } => break }
-        file.commit() catch { e => fail io_error(e) }
+    dir
+}
+
+priv fn stage_update(path: str, backup: str, bytes: [u8], mode: u32) -> Replacement needs { std.sys.Fs } fails { Error } {
+    let original = ""
+    if (std.sys.Fs.exists(path) catch { e => fail io_error(e) }) {
+        let info = std.sys.Fs.stat(path) catch { e => fail io_error(e) }
+        if !(info.kind is .File) { fail Error { message: "Expected a regular file at $path" } }
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(backup)) catch { e => fail io_error(e) }
+        original = backup.clone()
+    }
+    let staged = "$backup.new"
+    let file = std.sys.AtomicFile.create(staged, mode) catch { e => fail io_error(e) }
+    file.write_all(bytes) catch { e => { file.abort(); fail io_error(e) } }
+    file.commit_durable(.Ordered) catch { e => fail io_error(e) }
+    Replacement { path: path.clone(), staged, original }
+}
+
+priv fn Replacement.restore(r: Replacement) needs { std.sys.Fs } fails { Error } {
+    if r.original.is_empty() { remove_file(r.path)?; return }
+    std.sys.Fs.rename(r.original, r.path) catch { e => fail io_error(e) }
+}
+
+pub fn Install.replace(dest: Install, b: Bundle) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    b.validate()?
+    let preserve = false
+    let bin = update_dir(dest.bin)?
+    defer { if !preserve { cleanup(bin) } }
+    let adapters = update_dir(dest.adapters)?
+    defer { if !preserve { cleanup(adapters) } }
+    let files: Vec<Replacement> = []
+    for name in b.files.keys_view() {
+        let .Some(bytes) = b.files.get_view(name) else { continue }
+        if name.starts_with("adapters/") {
+            let leaf = name[9..name.len()].clone()
+            files.push(stage_update(join(dest.adapters, leaf), join(adapters, leaf), bytes.view_of(), 420)?)
+        } else {
+            files.push(stage_update(join(dest.bin, name), join(bin, name), bytes.view_of(), 493)?)
+        }
+    }
+    // Only publish after every write has succeeded. A later rename can
+    // still fail, so unwind the replacements in reverse order.
+    for i in 0..files.len() {
+        std.sys.Fs.rename(files[i].staged, files[i].path) catch {
+            e => {
+                let message = "Installing ${files[i].path}: ${e.kind.message()}"
+                let n = i
+                while n > 0 {
+                    n -= 1
+                    files[n].restore() catch {
+                        Error { message: detail } => {
+                            preserve = true
+                            message.push(". Could not restore ${files[n].path}: $detail")
+                        }
+                    }
+                }
+                if preserve { message.push(". Previous files kept in $bin and $adapters") }
+                fail Error { message }
+            }
+        }
     }
 }
 
@@ -272,6 +329,10 @@ priv fn install_update(update: Update) needs { std.sys.Host } fails { Error } {
     let dest = Install.detect()?
     let bundle = if update.channel == "stable" { fetch_release(update.revision)? } else { build_source(update.revision)? }
     warn("Installing")
+    // Downloads and builds are cancellable. Let a replacement or rollback
+    // finish if the window closes or the CLI receives Ctrl-C during it.
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail io_error(e) }
+    defer { let _ = try signals.close() }
     dest.replace(bundle)?
 }
 

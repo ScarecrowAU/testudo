@@ -16,7 +16,7 @@ test "old runs use startup defaults; recorded empty argv and option boundaries s
         assert empty.is_empty()
         model_event(mut m, 2.0, r#"{"type":"testBegin","testId":"t","file":"checkout.ts","line":42,"project":"desktop"}"#)?
         model_event(mut m, 3.0, r#"{"type":"pageOpened","testId":"t","pageId":"p"}"#)?
-        m.user = .Some(["--workers=2", "--project", "mobile", "cart.ts", "--project=desktop", "--trace", "on", "--", "shipping.ts"])
+        m.user = .Some(["--workers=2", "--project", "mobile", "cart.ts", "--project=desktop", "--trace", "on", "-g", "@shop", "--", "shipping.ts"])
         let (_, single, selected) = rerun_target(m, project, "p")?
         assert single == ["--workers=2", "--trace", "on", "--project=desktop", r"(^|/)checkout\.ts$:42"]
         assert selected == "t"
@@ -30,7 +30,7 @@ test "single-test reruns replace project selectors and follow the requested test
         let dir = std.sys.Fs.resolve(tmp.path())?
         fixture(dir, "playwright.config.ts")?
         fixture(dir, "node_modules/.bin/playwright")?
-        fixture(dir, ".testudo/config.json", "{rules:[{args:['--project=other','--workers','2','cart.ts','--','checkout.ts']}]}")?
+        fixture(dir, ".testudo/config.json", "{rules:[{args:['--project=other','--workers','2','--grep-invert','buy','cart.ts','--','checkout.ts']}]}")?
         let s = discover(dir)[0]
         let launch = Launch.prepare(s, ["--project=desktop", "chosen.ts:42"], "/adapter", true)?
         assert launch.args == ["--workers", "2", "--project=desktop", "chosen.ts:42"]
@@ -73,6 +73,24 @@ test "history resolves recorded configuration paths and refuses ambiguous legacy
     }
 }
 
+test "automatic and manual starts preserve the queue during an update installation" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let runs = Runs.new("/app", false)
+        defer runs.close()
+        let d = Desktop {}
+        d.project.replace("/app", [command_suite("/app", "/bin/echo")])
+        d.project.enqueue(0, ["one"])
+        d.prefs.updates.installing = true
+        assert !d.can_dequeue()
+        d.next_run(mut runs)
+        d.dequeue(mut runs, 0)?
+        assert d.project.queue.len() == 1 && d.project.queue[0].args == ["one"]
+        assert runs.jobs.is_empty_linear()
+        d.prefs.updates.installing = false
+        assert d.can_dequeue()
+    }
+}
+
 test "same-root scans and invalid paths preserve a run; project switches cancel it without blocking the new queue" {
     provide { std.sys.Host, SQLite, Posix } {
         let tmp = std.r#test.TempDir.new()?
@@ -106,7 +124,7 @@ test "same-root scans and invalid paths preserve a run; project switches cancel 
             d.scan(mut runs)?
             assert d.live.is_empty() && d.pane.focus.page.is_empty() && d.project.queue.is_empty()
             assert !d.busy() && runs.jobs[0].process.signal == 2
-            d.project.replace(other, [command_suite(other, "/bin/true")])
+            d.project.replace(other, [command_suite(other, "/bin/echo")])
             d.project.enqueue_all("all")
             d.next_run(mut runs)
             assert d.busy() && runs.jobs.len_linear() == 2 && d.live.len() == 1
@@ -417,6 +435,64 @@ test "expanded details stay in view on the correct filtered page and narrow insp
         let .Some(viewport) = scene.rect_of(list) else { assert false; return }
         let .Some(detail) = scene.rect_of(list.index(299).child("detail")) else { assert false; return }
         assert detail.y >= viewport.y && detail.y < viewport.y + viewport.h
+    }
+}
+
+test "unavailable history keeps live runs, browser previews and storage settings accessible" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let bad = join(root, "broken")
+        let next = join(root, "new")
+        fixture(bad, "testudo.db", "This is not a SQLite database")?
+        let patch = std.sys.EnvPatch.new().unset("TESTUDO_DATA_DIR")
+            .set("TESTUDO_CONFIG_DIR", join(root, "config"))?.set("TESTUDO_ADAPTERS_DIR", root)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let runs = Runs.new(bad)
+            defer runs.close()
+            let store = desktop_store(mut runs)?
+            defer store.close()
+            assert !runs.record && runs.recorder.problem.contains("SQLite")
+            let settings = Settings { recordings_dir: .Some(bad.clone()) }
+            let d = start_desktop(Startup { dir: root.clone(), replay: "missing" }, store, settings, mut runs)?
+            assert !d.replay && d.storage_error.contains("Recording disabled")
+            let h = Helpers.new()
+            defer h.close()
+            let scene = ui.Scene.open<Action>(1024, 760.0, 560.0)
+            paint(mut scene, mut d)
+            assert scene.rect_of(ui.key("main").child("message")).is_some()
+            hit(mut scene, mut d, ui.key("main").child("bar").child("settings"))?
+            d.handle(d.actions.pop()?, store, mut runs, mut h)?
+            assert d.prefs.visible && d.prefs.path == bad
+            d.edit("storage", next)?
+            d.preferences(.Save, store, runs, mut h)?
+            assert Settings.load().data_dir() == next && !runs.record
+            d.launch(mut runs, command_suite(root, "/bin/echo"), ["live output"])?
+            let id = d.model().id.clone()
+            let frame = Message.event(id, 2.0, r#"{"pageId":"p"}"#)?
+            frame.jpeg = [1, 2, 3]
+            d.receive(store, [Message.event(id, 1.0, r#"{"type":"pageOpened","pageId":"p"}"#)?, move frame])
+            assert d.previews.latest.get("$id/p")? == [1, 2, 3]
+            let deadline = now_ms() + 6000
+            while !runs.jobs.is_empty_linear() && now_ms() < deadline {
+                let _ = runs.advance(store)?
+                d.receive(store, runs.batch)
+                runs.batch.clear()
+                std.sys.Clock.sleep(std.time.millis(3))
+            }
+            assert d.model().status == "passed" && d.model().lines[0].value == "live output"
+            paint(mut scene, mut d)
+            let buttons = ui.key("main").child("body").child("sidebar").child("runs").child(id).child("buttons")
+            assert scene.rect_of(buttons.child("again")).is_some() && scene.rect_of(buttons.child("replay")).is_none()
+            assert store.runs()?.is_empty() && !exists(join(bad, "runs"))
+            assert read_text(join(bad, "testudo.db"))? == "This is not a SQLite database"
+            let restarted = Runs.new(Settings.load().data_dir())
+            defer restarted.close()
+            let fresh = desktop_store(mut restarted)?
+            defer fresh.close()
+            assert restarted.record && fresh.data == next && exists(join(next, "testudo.db"))
+        }
     }
 }
 

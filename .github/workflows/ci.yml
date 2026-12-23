@@ -79,9 +79,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang mold libsqlite3-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev \
+            clang-20 lld-20 libsqlite3-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev \
             libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
             libvulkan1 mesa-vulkan-drivers fonts-dejavu-core python3-jsonschema
+
+      - name: Select Clang for the embedded Metal shaders
+        if: runner.os == 'macOS'
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          /usr/bin/clang --version
+          printf '#ifndef __has_embed\n#error C23 embed support required\n#endif\n' | /usr/bin/clang -std=c23 -x objective-c -E - >/dev/null
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
       - name: Check the editor schema against the parser fixtures and README
         if: runner.os == 'Linux'

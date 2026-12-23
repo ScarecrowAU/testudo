@@ -88,6 +88,47 @@ test "a missing process exit finalizes interrupted tests at recovery and in lega
     }
 }
 
+test "crash recovery counts completed tests alongside interrupted work" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention {} }
+        let batch = sample_recording("r", 100.0, "passed")?.slice(0, 7)
+        batch.push(Message.event("r", 108.0, r#"{"type":"testBegin","testId":"u","title":"slow"}"#)?)
+        batch.push(Message.event("r", 109.0, r#"{"type":"testEnd","testId":"u","status":"timedOut"}"#)?)
+        batch.push(Message.event("r", 110.0, r#"{"type":"testBegin","testId":"v","title":"unfinished"}"#)?)
+        r.save(s, batch)?
+        s.recover()?
+        let run = s.run("r")?
+        assert run.status == "interrupted" && run.end == 110.0
+        assert run.passed == 1 && run.failed == 1 && run.skipped == 0
+        assert s.db.scalar("SELECT status FROM tests WHERE test_id='v'")? == "interrupted"
+    }
+}
+
+test "frame pruning removes older recordings before a larger recent one" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let sizes: Vec<u64> = [300000, 500000, 600000]
+        for i in 0..sizes.len() {
+            s.db.exec("INSERT INTO runs(id,started_at,status) VALUES(?,?,'passed')", ["r$i", "$i"])?
+            mkdir(frames_folder(s.data, "r$i"))?
+            let f = std.sys.Fs.open(frame_path(s.data, "r$i", "p"), .CreateNew)?
+            defer std.sys.Fs.close_quiet(move f)
+            std.sys.Fs.truncate(f, sizes[i])?
+        }
+        let report = s.prune(Retention { frame_mb: 1 })?
+        assert report.recordings == 2 && report.bytes == 600000 && s.runs()?.len() == 3
+        assert !exists(frames_folder(s.data, "r0")) && !exists(frames_folder(s.data, "r1"))
+        assert exists(frame_path(s.data, "r2", "p"))
+    }
+}
+
 test "delete by age skips running jobs and missing frame folders; stale owners recover" {
     provide { std.sys.Host, SQLite, Posix } {
         let tmp = std.r#test.TempDir.new()?

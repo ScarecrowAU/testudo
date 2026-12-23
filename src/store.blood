@@ -128,12 +128,18 @@ pub fn Store.recover(s: Store) needs { SQLite, std.sys.Process, Posix } fails { 
     for row in s.db.rows("SELECT id,owner_pid FROM runs WHERE status='running'")? {
         let owner = std.num.parse_i64(row[1]) ?? 0
         if owner > 0 && owner <= 2147483647 && owner != me.to_i64() && Posix.signal(owner.to_i32(), 0) == 0 { continue }
+        // Publish the terminal status and the results that arrived before
+        // the crash together, just as the recorder does on a normal exit.
+        s.db.exec("BEGIN IMMEDIATE")?
+        errdefer { let _ = try s.db.exec("ROLLBACK") }
         s.db.exec("""
             UPDATE runs SET status='interrupted',
               ended_at=coalesce(ended_at,(SELECT max(at) FROM events WHERE run_id=?1),started_at)
             WHERE id=?1 AND status='running'
             """, [row[0].clone()])?
         s.interrupt_unfinished(row[0])?
+        update_counts(s.db, row[0])?
+        s.db.exec("COMMIT")?
     }
 }
 
@@ -255,13 +261,20 @@ pub fn Store.prune(s: Store, policy: Retention) -> Pruned needs { SQLite, std.sy
     let report = s.delete(finished.slice(keep, finished.len()))?
     report.bytes = 0
     let max_bytes = std.num.min(policy.frame_mb, std.u64.MAX / 1048576) * 1048576
+    let sizes: Vec<u64> = []
     for i in 0..keep {
-        let path = frames_folder(s.data, finished[i])
-        let size = directory_size(path)
-        if size > max_bytes - report.bytes {
-            remove_dir(path)?
-            report.recordings += 1
-        } else { report.bytes += size }
+        let size = directory_size(frames_folder(s.data, finished[i]))
+        sizes.push(size)
+        report.bytes += size
+    }
+    // finished is newest first. Remove the oldest recordings first even
+    // when skipping a larger, more recent one would fit the budget.
+    while report.bytes > max_bytes {
+        let .Some(size) = sizes.try_pop() else { break }
+        if size == 0 { continue }
+        remove_dir(frames_folder(s.data, finished[sizes.len()]))?
+        report.bytes -= size
+        report.recordings += 1
     }
     report
 }

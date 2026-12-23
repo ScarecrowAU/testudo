@@ -130,12 +130,12 @@ priv fn check_button(mut v: ui.View<Action>, key: str, title: str, checked: bool
     let group = v.open_row(key, ui.Box { w: .Hug, h: fixed(26.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) })
     v.on_click(move action)
     v.describe_switch(checked)
-    let box = v.open_col("box", ui.Box {
+    v.col("box", ui.Box {
         w: fixed(15.0), h: fixed(15.0), align: .Center, justify: .Center
         style: surface(mut v, if checked { GREEN } else { BACK }, 4.0, if checked { GREEN } else { DIM })
-    })
-    if checked { tick(mut v, BACK) }
-    v.end(move box)
+    }) { mut v =>
+        if checked { tick(mut v, BACK) }
+    }
     label(mut v, title, if checked { INK } else { BODY }, 12.0)
     v.end(move group)
 }
@@ -175,12 +175,12 @@ priv fn status_label(status: str) -> str {
 }
 
 priv fn badge(mut v: ui.View<Action>, key: str, title: str, color: u32) {
-    let badge = v.open_row(key, ui.Box {
+    v.row(key, ui.Box {
         w: .Hug, h: fixed(20.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0)
         style: v.style(ui.Style { bg: .Some(rgb(color).with_alpha(0.12)), radius: 5.0 })
-    })
-    label(mut v, title, color, 11.0, ui.FACE_MEDIUM)
-    v.end(move badge)
+    }) { mut v =>
+        label(mut v, title, color, 11.0, ui.FACE_MEDIUM)
+    }
 }
 
 priv fn status_badge(mut v: ui.View<Action>, status: str) {
@@ -234,6 +234,7 @@ priv fn play_button(mut v: ui.View<Action>, key: str, description: str, playing:
             pressed_bg: .Some(rgb(if primary { 0x45b87d } else { HOVER })), radius: 6.0
         })
     })
+    defer v.end(move group)
     v.on_click(move action)
     v.describe(0, description)
     v.canvas("symbol", ui.Size { w: 12.0, h: 12.0 }) { mut c, _ =>
@@ -248,7 +249,6 @@ priv fn play_button(mut v: ui.View<Action>, key: str, description: str, playing:
             }
         }
     }
-    v.end(move group)
 }
 
 priv fn pages(mut v: ui.View<Action>, current: u64, total: u64, grid: bool) {

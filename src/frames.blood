@@ -40,9 +40,18 @@ pub fn Recording.append(mut r: Recording, at: f64, jpeg: [u8]) needs { std.sys.F
 priv fn write_frame(mut r: Recording, at: f64, jpeg: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let how = if r.end == 0 { std.sys.OpenHow.ReadWriteCreateNew } else { std.sys.OpenHow.ReadWriteNoFollow }
     let fd = std.sys.Fs.open(r.path, how)?
-    let written = try append_payload(mut r, fd, at, jpeg)
+    append_payload(mut r, fd, at, jpeg) catch {
+        e => {
+            // The index advances only after a complete write. Remove a torn
+            // first frame so the next exclusive create can succeed, or roll
+            // back to the last valid record before a possibly shorter retry.
+            defer std.sys.Fs.close_quiet(move fd)
+            if r.end == 0 { std.sys.Fs.remove(r.path)? }
+            else { std.sys.Fs.truncate(fd, r.end)? }
+            fail e
+        }
+    }
     std.sys.Fs.close(move fd)?
-    written?
 }
 
 priv fn append_payload(mut r: Recording, fd: std.os.Fd, at: f64, jpeg: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {

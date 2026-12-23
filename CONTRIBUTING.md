@@ -6,18 +6,18 @@ Bug reports, runner requests and pull requests are welcome. For anything bigger 
 
 You need:
 
-- Git, Make, curl, tar, Clang with C23 support, and SQLite 3.42 or newer. `make toolchain` downloads the pinned [Blood](https://github.com/anomalyco/blood) compiler and standard library into `target/` and verifies the archive's SHA-256. You can also set `BLOOD` to the absolute path of a matching compiler.
+- Git, Make, curl, tar, Clang with C23 `#embed` support, and SQLite 3.42 or newer. `make toolchain` downloads the pinned [Blood](https://github.com/anomalyco/blood) compiler and standard library into `target/` and verifies the archive's SHA-256. You can also set `BLOOD` to the absolute path of a matching compiler.
 - Node 24 for the example projects. Testudo runs each project's own Node tools.
-- On Apple silicon, macOS 15 or newer and the Xcode command line tools.
+- On Apple silicon, macOS 15 or newer and the Xcode command line tools. CI uses Xcode 26.3 for C23 `#embed` in the Metal shaders.
 - On Linux, an x86-64-v3 or ARM64 system, a Vulkan driver and the desktop development libraries. For example, on Ubuntu 24.04:
 
   ```sh
-  sudo apt install git make curl unzip clang mold libsqlite3-dev \
+  sudo apt install git make curl unzip clang-20 lld-20 libsqlite3-dev \
     libfontconfig-dev libfreetype-dev libharfbuzz-dev libwayland-dev \
     libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libvulkan1 mesa-vulkan-drivers
   ```
 
-- The first Linux build fetches and verifies wgpu-native in `target/wgpu`. `scripts/blood` configures Clang and mold for the pinned UI package. Set `CLANG` to select a non-default Linux compiler.
+- The first Linux build fetches and verifies wgpu-native in `target/wgpu`. `scripts/blood` configures Clang for the pinned UI package and uses Blood's LLD selection, with mold 3 as a fallback. Set `CLANG` to select a non-default Linux compiler.
 - Optionally `ffmpeg` for MP4 export and `minisign` for installing signed releases.
 
 Then:

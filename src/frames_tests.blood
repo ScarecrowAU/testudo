@@ -25,6 +25,27 @@ test "recording deduplicates nonadjacent frames and supports time lookup during 
     }
 }
 
+test "a short write leaves the next frame free to start or extend the recording" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let r = Recording { path: "/frames/one.tfr" }
+        std.sim.Disk.faults(std.sim.SimFsFaults { short_write_at: 1, eio_at: 0, space: 0 })
+        assert (try r.append(1.0, "incomplete initial frame")).is_err()
+        assert !exists(r.path) && r.frames.is_empty()
+        r.append(2.0, "first")?
+        let before = read_bytes(r.path)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { short_write_at: 3, eio_at: 0, space: 0 })
+        assert (try r.append(3.0, "incomplete frame with a payload longer than the next append")).is_err()
+        assert read_bytes(r.path)? == before && r.frames.len() == 1
+        r.append(4.0, "next")?
+        let reader = Recording.open(r.path)?
+        assert reader.frames == r.frames && reader.read(1)? == std.bytes.of_str("next")
+        // A failed exclusive open must leave someone else's recording alone.
+        let other = Recording { path: r.path.clone() }
+        assert (try other.append(5.0, "unrelated")).is_err()
+        assert Recording.open(r.path)?.frames == reader.frames
+    }
+}
+
 test "v1 playback, torn final records and invalid v2 references" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?

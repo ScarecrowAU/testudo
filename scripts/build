@@ -31,6 +31,6 @@ case "$1" in
         ;;
     *) echo "Usage: scripts/build debug|release" >&2; exit 2 ;;
 esac
-"$repo/scripts/blood" --frozen pkg fetch
+"$repo/scripts/blood" pkg fetch
 "$repo/scripts/blood" build testudo.main "$@" -o "$out/testudo"
 "$repo/scripts/blood" build testudo.cli.main "$@" -o "$out/testudo-cli"

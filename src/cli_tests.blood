@@ -11,3 +11,24 @@ test "CLI isolates Testudo flags from suite filters and runner switches" {
     assert (try numeric_arg(["--keep", "-4"], "--keep", 0)).is_err()
     assert (try numeric_arg(["--keep"], "--keep", 0)).is_err()
 }
+
+test "a closed output pipe interrupts the active runner and finishes its history once" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", tmp.path())?
+            .unset("TESTUDO_KEEP_RUNS")
+        let opts = invocation(["cmd:/bin/sleep", tmp.path().clone(), "--", "30"])?
+        provide { std.sys.Env.Overlay(move patch), std.sys.Stdio.BrokenPipe } {
+            assert cli_run(opts, tmp.path(), Settings {})? == 141
+        }
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = store.runs()?
+        assert runs.len() == 1 && runs[0].status == "interrupted"
+        let events = store.events(runs[0].id)?
+        assert events.len() == 3
+        assert text(json(events[0][1])?, "type") == "runStarted"
+        assert text(json(events[2][1])?, "type") == "processExited"
+    }
+}

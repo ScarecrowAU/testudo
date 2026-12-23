@@ -15,6 +15,19 @@ pub struct Launch {
     visuals: str
 }
 
+// Vite treats # and ? in a reporter path as URL delimiters, even after
+// resolving a symlink or file: URL. Keep relative imports together in the
+// run's private directory for installations with those characters.
+priv fn run_adapters(kind: str, dir: str, scratch: str) -> str needs { std.sys.Fs } fails { Error } {
+    if kind != "vitest" || (!dir.contains("#") && !dir.contains("?")) { return dir.clone() }
+    let copy = join(scratch, "adapters")
+    mkdir(copy)?
+    for name in ["vitest-reporter.mjs", "transport.mjs", "storybook.mjs", "storybook-setup.mjs", "preload.mjs"] {
+        let _ = std.sys.Fs.copy_file(join(dir, name), join(copy, name)) catch { e => fail io_error(e) }
+    }
+    copy
+}
+
 priv fn runner_args(s: Suite, args: Vec<str>, adapters: str) -> Vec<str> {
     if s.kind == "command" { return args.clone() }
     let opts = options(s.kind, args)
@@ -30,7 +43,10 @@ priv fn runner_args(s: Suite, args: Vec<str>, adapters: str) -> Vec<str> {
             result.push(args[0].clone())
             skip = 1
         } else { result.push("run") }
-        if config { result.push("--config=${s.config}") }
+        // Vitest 3 finds its workspace in the suite directory. Passing the
+        // project's array to Vite as a config object prevents startup.
+        let workspace = (std.path.file_name(s.config) ?? "").starts_with("vitest.workspace.")
+        if config && !workspace { result.push("--config=${s.config}") }
         result.push("--reporter=default")
         result.push("--reporter=$adapters/vitest-reporter.mjs")
         if !has_option(opts, "--includeTaskLocation") { result.push("--includeTaskLocation") }

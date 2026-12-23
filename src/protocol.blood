@@ -20,7 +20,8 @@ pub struct Ingest {
 
 priv fn scratch_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let base = env("XDG_RUNTIME_DIR", std.sys.temp_dir())
-    if !base.starts_with("/") || base.len() > 55 || !is_dir(base) { base = "/tmp" }
+    // This path can also host Vitest reporter modules, so it must work as a Vite URL.
+    if !base.starts_with("/") || base.len() > 55 || base.contains("#") || base.contains("?") || !is_dir(base) { base = "/tmp" }
     let (pid, nonce) = std.sys.Fs.temp_seed("testudo")
     for counter in 0..64 {
         let dir = join(base, "testudo-$pid-$nonce-$counter")

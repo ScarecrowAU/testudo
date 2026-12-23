@@ -53,16 +53,17 @@ priv fn grid_view(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32, h: f32) 
         blank(mut v, "Run history", "Choose a run to replay its tests, browser pages and output.")
     } else {
         let output_h = px(h * 0.30, 164.0, 340.0)
-        let header = v.open_row("head", ui.Box { gap: 9.0, pad: ui.Insets.xy(12.0, 6.0), align: .Center, h: fixed(41.0) })
-        if d.replay { transport(mut v, d.history.player.player, d.pane.focus, false, w - 190.0) }
-        else {
-            flex(mut v, "suite", m.label, w - 330.0, INK, 14.0, ui.FACE_SEMIBOLD)
-            status_badge(mut v, m.status)
+        v.row("head", ui.Box { gap: 9.0, pad: ui.Insets.xy(12.0, 6.0), align: .Center, h: fixed(41.0) }) { mut v =>
+            if d.replay {
+                transport(mut v, d.history.player.player, d.pane.focus, false, w - 190.0)
+                v.space()
+            } else {
+                flex(mut v, "suite", m.label, w - 330.0, INK, 14.0, ui.FACE_SEMIBOLD)
+                status_badge(mut v, m.status)
+            }
+            pages(mut v, d.pane.grid_page, (d.tiles.len() + GRID_LIMIT - 1) / GRID_LIMIT, true)
+            check_button(mut v, "hide", if w > 510.0 { "Hide completed" } else { "Hide done" }, d.pane.hide, .Hide)
         }
-        if d.replay { v.space() }
-        pages(mut v, d.pane.grid_page, (d.tiles.len() + GRID_LIMIT - 1) / GRID_LIMIT, true)
-        check_button(mut v, "hide", if w > 510.0 { "Hide completed" } else { "Hide done" }, d.pane.hide, .Hide)
-        v.end(move header)
         if d.replay { run_timeline(mut v, d.history.player, w) }
         let height = h - output_h - (if d.replay { 99.0 } else { 42.0 })
         if d.tiles.is_empty() {
@@ -86,15 +87,15 @@ priv fn tile_grid(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32, h: f32) 
     let rows = (n + columns - 1) / columns
     let cell_w = (usable + 8.0) / columns.to_f32() - 8.0
     let cell_h = px((h - 12.0) / rows.to_f32() - 8.0, 178.0, cell_w * 0.68 + 60.0)
-    let list = v.open_scroll("pages-${m.id}-$start", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(10.0, 8.0) })
-    for r in 0..rows {
-        let row = v.open_row_ix(r, ui.Box { gap: 8.0, h: fixed(cell_h) })
-        for i in start + r * columns..start + std.num.min(n, (r + 1) * columns) {
-            grid_cell(mut v, d, m, d.tiles[i], i, cell_w, cell_h)
+    v.scroll("pages-${m.id}-$start", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        for r in 0..rows {
+            v.row_ix(r, ui.Box { gap: 8.0, h: fixed(cell_h) }) { mut v =>
+                for i in start + r * columns..start + std.num.min(n, (r + 1) * columns) {
+                    grid_cell(mut v, d, m, d.tiles[i], i, cell_w, cell_h)
+                }
+            }
         }
-        v.end(move row)
     }
-    v.end(move list)
 }
 
 priv fn grid_cell(mut v: ui.View<Action>, d: Desktop, m: Model, tile: Tile, i: u64, w: f32, h: f32) {
@@ -109,22 +110,22 @@ priv fn grid_cell(mut v: ui.View<Action>, d: Desktop, m: Model, tile: Tile, i: u
         let page = m.pages[j]
         let at = if d.replay { d.history.player.player.at } else { d.now }
         path = page.url_at(at)
-        let stack = v.open_stack("preview", ui.Box.fill())
-        picture(mut v, d, m.id, tile.page, w - 12.0, h - 58.0)
-        let tag = v.open_row("badge", ui.Box { w: .Hug, gap: 4.0, pad: ui.Insets.all(3.0), style: surface(mut v, BACK, 5.0) })
-        status_badge(mut v, tile.status)
-        if !d.replay && page.closed == 0.0 { badge(mut v, "live", "● LIVE", RED) }
-        v.end(move tag)
-        v.end(move stack)
+        v.stack("preview", ui.Box.fill()) { mut v =>
+            picture(mut v, d, m.id, tile.page, w - 12.0, h - 58.0)
+            v.row("badge", ui.Box { w: .Hug, gap: 4.0, pad: ui.Insets.all(3.0), style: surface(mut v, BACK, 5.0) }) { mut v =>
+                status_badge(mut v, tile.status)
+                if !d.replay && page.closed == 0.0 { badge(mut v, "live", "● LIVE", RED) }
+            }
+        }
         if m.test_no(page.test_id) is .Some(t) && !m.tests[t].note.is_empty() { path = m.tests[t].note.clone() }
     } else {
         let top = row(mut v, "kind", 8.0)
         status_badge(mut v, tile.status)
         mono(mut v, if tile.file.is_empty() { "test" } else { "file" })
         v.end(move top)
-        let body = v.open_col("terminal", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.all(4.0), style: surface(mut v, BACK, 5.0) })
-        terminal(mut v, m, tile, w - 24.0, (px(h - 90.0, 20.0, 1800.0) / 18.0).to_u64())
-        v.end(move body)
+        v.col("terminal", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.all(4.0), style: surface(mut v, BACK, 5.0) }) { mut v =>
+            terminal(mut v, m, tile, w - 24.0, (px(h - 90.0, 20.0, 1800.0) / 18.0).to_u64())
+        }
         let ms = 0.0
         for j in tile.tests { ms += m.tests[j].duration }
         path = if !tile.file.is_empty() { "${tile.tests.len()} tests  ·  ${duration(ms)}" }
@@ -190,7 +191,7 @@ priv fn log_view(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32) {
         status_badge(mut v, t.status)
         flex(mut v, "name", t.title, w - 290.0, INK, 13.5, ui.FACE_MEDIUM)
         if t.end > 0.0 { mono(mut v, duration(t.duration)) }
-        if !t.visuals.is_empty() { small(mut v, "review", "Visual", .Visual { run: m.id.clone(), id: t.id.clone() }, .Active) }
+        if d.storage_error.is_empty() && !t.visuals.is_empty() { small(mut v, "review", "Visual", .Visual { run: m.id.clone(), id: t.id.clone() }, .Active) }
         v.end(move header)
         if !t.file.is_empty() { mono(mut v, "${t.file}:${t.line}") }
         if !t.note.is_empty() { label(mut v, t.note, GOLD) }

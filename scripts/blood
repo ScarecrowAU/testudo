@@ -12,9 +12,22 @@ if ! command -v "${BLOOD:-blood}" >/dev/null; then
     exit 1
 fi
 if [ "$(uname -s)" = Linux ]; then
+    # Ubuntu 24.04's unversioned clang lacks C23 #embed, used by ui's shaders.
+    if [ -z "${CLANG:-}" ]; then
+        for cc in clang clang-20; do
+            if printf '#ifndef __has_embed\n#error\n#endif\n' | "$cc" -E -x c - >/dev/null 2>&1; then
+                export CLANG=$cc
+                break
+            fi
+        done
+        if [ -z "${CLANG:-}" ]; then
+            echo "Install clang-20 or set CLANG to a compiler with C23 #embed support." >&2
+            exit 1
+        fi
+    fi
     prefix=$repo/target/wgpu
     "$repo/scripts/linux-toolchain" "$prefix"
     export BLOOD_CC="$prefix/bin/blood-clang"
-    export BLOOD_NO_LLD=1 BLOOD_DIRECT_LD=0
+    export BLOOD_DIRECT_LD=0
 fi
 exec "${BLOOD:-blood}" "$@"

@@ -192,7 +192,9 @@ priv fn player_column(mut v: ui.View<Action>, d: Desktop, m: Model, p: Page, w: 
         flex(mut v, "source", source, w - (if w > 465.0 { 336.0 } else { 265.0 }), if t.note.is_empty() { MUTED } else { GOLD }, 11.0)
         if !d.pane.follow_run.is_empty() { label(mut v, "Re-running…", BLUE, 11.5) }
         else if t.line > 0 && !t.file.is_empty() { small(mut v, "retry", "Re-run test", .RerunTest, .Normal) }
-        small(mut v, "compare", if compare { "End comparison" } else { "Compare" }, .Player(.Compare), if compare { .Active } else { .Normal })
+        if d.storage_error.is_empty() {
+            small(mut v, "compare", if compare { "End comparison" } else { "Compare" }, .Player(.Compare), if compare { .Active } else { .Normal })
+        }
     }
     v.end(move meta)
     let url = p.url_at(f.player.at)
@@ -206,6 +208,7 @@ priv fn player_column(mut v: ui.View<Action>, d: Desktop, m: Model, p: Page, w: 
     let frame_h = px(h - (if compare { 251.0 } else { 218.0 }), 36.0, 8192.0)
     if compare { comparison_grid(mut v, d, m, p, w, frame_h) }
     else { picture(mut v, d, m.id, p.id, w, frame_h) }
+    if !d.storage_error.is_empty() { v.end(move group); return }
     v.on_input { move event =>
         if event.kind is .Wheel { dx, dy, precise } {
             let distance = if dx.abs() > dy.abs() { dx } else { dy }
@@ -225,20 +228,20 @@ priv fn player_column(mut v: ui.View<Action>, d: Desktop, m: Model, p: Page, w: 
 priv fn focus_view(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32, h: f32) {
     let .Some(i) = m.page_no(d.pane.focus.page) else { blank(mut v, "Page unavailable", "Press Escape to return to the grid."); return }
     if w < 810.0 {
-        let stack = v.open_col("stacked", ui.Box.fill())
-        let inspector_h = px(h * 0.35, 168.0, 326.0)
-        player_column(mut v, d, m, m.pages[i], w - 24.0, h - inspector_h - 1.0)
-        rule(mut v, "edge")
-        inspector(mut v, d, m, w, inspector_h, true)
-        v.end(move stack)
+        v.col("stacked", ui.Box.fill()) { mut v =>
+            let inspector_h = px(h * 0.35, 168.0, 326.0)
+            player_column(mut v, d, m, m.pages[i], w - 24.0, h - inspector_h - 1.0)
+            rule(mut v, "edge")
+            inspector(mut v, d, m, w, inspector_h, true)
+        }
     } else {
-        let split = v.open_row("split", ui.Box.fill())
-        let inspector_w = px(w * 0.38, 376.0, 560.0)
-        player_column(mut v, d, m, m.pages[i], w - inspector_w - 25.0, h)
-        rule(mut v, "edge", true)
-        let right = v.open_col("right", ui.Box { w: fixed(inspector_w), h: .Fill })
-        inspector(mut v, d, m, inspector_w, h, true)
-        v.end(move right)
-        v.end(move split)
+        v.row("split", ui.Box.fill()) { mut v =>
+            let inspector_w = px(w * 0.38, 376.0, 560.0)
+            player_column(mut v, d, m, m.pages[i], w - inspector_w - 25.0, h)
+            rule(mut v, "edge", true)
+            v.col("right", ui.Box { w: fixed(inspector_w), h: .Fill }) { mut v =>
+                inspector(mut v, d, m, inspector_w, h, true)
+            }
+        }
     }
 }

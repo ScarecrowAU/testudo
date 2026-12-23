@@ -48,13 +48,13 @@ priv fn output_lines(mut batch: Vec<Message>, run: str, stream: str, mut bytes: 
 
 pub fn Job.start(s: Suite, user: Vec<str>, selected: str, settings: Settings, data: str, record: bool, seq: u64, mut batch: Vec<Message>) -> Job
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio, SQLite, Posix } fails { Error } {
-    let adapters = adapters_dir()?
-    let launch = Launch.prepare(s, user, adapters, !selected.is_empty())?
     // Include the process number so two Testudo instances starting in the
     // same millisecond cannot select the same history directory.
     let id = "${wall_ms()}-${std.sys.Process.pid()}${seq}"
     let socket = Ingest.bind(id)?
     errdefer socket.close()
+    let adapters = run_adapters(s.kind, adapters_dir()?, socket.scratch)?
+    let launch = Launch.prepare(s, user, adapters, !selected.is_empty())?
     launch.instrument(s.kind, settings, socket, data, record)?
     let process = Process.spawn(launch.cmd)?
     errdefer process.close()
@@ -151,6 +151,15 @@ pub fn Runs.advance(mut runs: Runs, store: Store) -> Vec<Completed>
         }
     }
     completed
+}
+
+priv fn stop_and_drain(mut runs: Runs, store: Store) needs { std.sys.Host, Posix, SQLite } {
+    runs.stop()
+    while !runs.jobs.is_empty_linear() {
+        let _ = runs.advance(store) catch { Error { message } => { warn(message); break } }
+        runs.batch.clear()
+        if !runs.jobs.is_empty_linear() { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
 }
 
 pub fn Runs.close(move runs: Runs) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio, Posix } {

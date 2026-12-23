@@ -6,9 +6,9 @@ priv fn sidebar(mut v: ui.View<Action>, d: Desktop, w: f32, h: f32) {
         history_list(mut v, d, w, h)
         if !d.history.player.full.id.is_empty() {
             rule(mut v, "history-run")
-            let g = v.open_scroll("tests", ui.Box { h: .Fill, pad: ui.Insets.all(10.0) })
-            run_view(mut v, d, d.model(), 0, w - 20.0)
-            v.end(move g)
+            v.scroll("tests", ui.Box { h: .Fill, pad: ui.Insets.all(10.0) }) { mut v =>
+                run_view(mut v, d, d.model(), 0, w - 20.0)
+            }
         }
     } else {
         suite_list(mut v, d.project, w, h)
@@ -40,9 +40,9 @@ priv fn suite_list(mut v: ui.View<Action>, p: ProjectView, w: f32, h: f32) {
     if p.suites.is_empty() {
         label(mut v, if p.root.is_empty() { "Choose a project to scan for tests." } else { "No Playwright or Vitest configs found." }, MUTED, 12.5)
     } else {
-        let list = v.open_scroll("list", ui.Box { gap: 4.0, max_h: px(h * 0.32, 72.0, 340.0) })
-        for i in 0..p.suites.len() { suite_row(mut v, p, p.suites[i], i, w - 24.0) }
-        v.end(move list)
+        v.scroll("list", ui.Box { gap: 4.0, max_h: px(h * 0.32, 72.0, 340.0) }) { mut v =>
+            for i in 0..p.suites.len() { suite_row(mut v, p, p.suites[i], i, w - 24.0) }
+        }
     }
     if !p.queue.is_empty() {
         let waiting = row(mut v, "queue")
@@ -115,7 +115,7 @@ priv fn run_view(mut v: ui.View<Action>, d: Desktop, m: Model, index: u64, w: f3
         if m.end == 0.0 { small(mut v, "stop", "Stop", .Stop(m.id.clone()), .Danger) }
         else {
             small(mut v, "again", "Re-run", .Rerun(m.id.clone()), .Normal)
-            if !d.replay { small(mut v, "replay", "Replay", .Replay(m.id.clone()), .Normal) }
+            if !d.replay && d.storage_error.is_empty() { small(mut v, "replay", "Replay", .Replay(m.id.clone()), .Normal) }
             v.space()
             mono(mut v, duration(later(m.end - m.start, 0.0)))
         }
@@ -141,13 +141,12 @@ priv fn test_rows(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32) {
         let state = d.pane.blocks.lookup(v.scope_id().index(b).bits)
         let visible = if state is .Some(block) { block.visible } else { b < 2 }
         if visible || rows.len() <= TEST_BLOCK * 2 || end - start < TEST_BLOCK {
-            let body = v.open_col_ix(b, ui.Box { gap: 5.0 })
-            for i in start..end { test_row(mut v, d, m, m.tests[rows[i].index], w) }
-            v.end(move body)
+            v.col_ix(b, ui.Box { gap: 5.0 }) { mut v =>
+                for i in start..end { test_row(mut v, d, m, m.tests[rows[i].index], w) }
+            }
         } else {
             let height = if state is .Some(block) { block.height } else { TEST_BLOCK.to_f32() * 27.0 - 5.0 }
-            let padding = v.open_col_ix(b, ui.Box { h: fixed(height) })
-            v.end(move padding)
+            v.col_ix(b, ui.Box { h: fixed(height) }) { mut _v => () }
         }
     }
 }
@@ -240,7 +239,7 @@ priv fn test_row(mut v: ui.View<Action>, d: Desktop, m: Model, t: Case, w: f32) 
     }
     if !t.visuals.is_empty() {
         let visual = row(mut v, "visual")
-        small(mut v, "review", "Visual", .Visual { run: m.id.clone(), id: t.id.clone() }, .Active)
+        if d.storage_error.is_empty() { small(mut v, "review", "Visual", .Visual { run: m.id.clone(), id: t.id.clone() }, .Active) }
         flex(mut v, "summary", t.visuals[t.visuals.len() - 1].summary, w - 75.0, MUTED, 11.0)
         v.end(move visual)
     }

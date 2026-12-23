@@ -27,6 +27,19 @@ test "seek in both directions replays events, steps to exact frame, clamps and s
     }
 }
 
+test "a step from before the first frame lands on that frame" {
+    let r = Recording { path: "", frames: [
+        Frame { at: 5.0, offset: 20, len: 1 }, Frame { at: 7.0, offset: 33, len: 1 }
+    ] }
+    let p = Player { end: 10.0, playing: true }
+    p.step(r, 1)
+    assert p.at == 5.0 && !p.playing
+    p.step(r, 1)
+    assert p.at == 7.0
+    p.step(r, -1)
+    assert p.at == 5.0
+}
+
 test "step alignment uses title and occurrence, clamps before next step, falls back to time" {
     let a: Vec<Step> = [Step { id: "1", at: 5.0, title: "Click" }, Step { id: "2", at: 15.0, title: "Click" }]
     let b: Vec<Step> = [Step { id: "3", at: 20.0, title: "Click" }, Step { id: "4", at: 25.0, title: "Click" }]

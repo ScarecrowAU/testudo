@@ -109,6 +109,8 @@ pub struct Desktop {
     exe: str = ""
     home: str = ""
     data: str = ""
+    storage_error: str = ""
+    previews: Previews = Previews {}
     headless: bool = false
     history: History = History {}
     replay: bool = false
@@ -173,6 +175,7 @@ pub fn Desktop.scan(mut d: Desktop, mut runs: Runs, keep_tree: bool = true) need
         // their late events to the new project's live view.
         runs.stop()
         d.live.clear()
+        d.previews = Previews {}
         d.selected = 0
         d.pane = Pane {}
         d.other.follow_run = ""
@@ -231,6 +234,7 @@ pub fn Desktop.launch(mut d: Desktop, mut runs: Runs, s: Suite, args: Vec<str>, 
 }
 
 pub fn Desktop.dequeue(mut d: Desktop, mut runs: Runs, at: u64) needs { std.sys.Host, SQLite, Posix } fails { Error } {
+    if d.prefs.updates.installing { return }
     let .Some(q) = d.project.queue.try_remove(at) else { return }
     for i in 0..d.project.suites.len() {
         if d.project.suites[i].id == q.id {
@@ -246,8 +250,12 @@ pub fn Desktop.busy(d: Desktop) -> bool {
     false
 }
 
+pub fn Desktop.can_dequeue(d: Desktop) -> bool {
+    !d.prefs.updates.installing && !d.project.queue.is_empty() && !d.busy()
+}
+
 pub fn Desktop.next_run(mut d: Desktop, mut runs: Runs) needs { std.sys.Host, SQLite, Posix } {
-    while !d.project.queue.is_empty() && !d.busy() {
+    while d.can_dequeue() {
         d.dequeue(mut runs, 0) catch { Error { message } => d.message = message }
     }
 }
@@ -285,6 +293,9 @@ pub fn Desktop.receive(mut d: Desktop, store: Store, batch: Vec<Message>) needs 
             i -= 1
             if d.live[i].id != event.run { continue }
             d.live[i].apply(event)
+            if !d.storage_error.is_empty() && !event.jpeg.is_empty() {
+                d.previews.remember(event.run, text(event.obj, "pageId"), event.jpeg)
+            }
             if d.pane.follow_run == event.run && text(event.obj, "type") == "pageOpened" &&
                 text(event.obj, "testId") == d.live[i].selected_test {
                 d.follow(store, i, text(event.obj, "pageId")) catch { Error { message } => d.message = message }
@@ -348,6 +359,7 @@ priv fn control_player(mut p: Player, action: Transport) {
 }
 
 pub fn Desktop.transport(mut d: Desktop, store: Store, action: Transport) needs { std.sys.Fs, SQLite } fails { Error } {
+    if !d.storage_error.is_empty() { return }
     if d.pane.focus.page.is_empty() {
         if d.replay { control_player(mut d.history.player.player, action); d.history.player.sync() }
         return
@@ -416,6 +428,7 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
         .Dismiss => d.message = ""
         .Copy(value) => d.clipboard = value
         .Switch(history) => {
+            if history && !d.storage_error.is_empty() { return }
             d.switch(history)
             if history { d.history.refresh(store)? }
         }
@@ -548,8 +561,10 @@ pub fn Desktop.preferences(mut d: Desktop, cmd: Preference, store: Store, runs: 
             d.prefs.draft = d.settings.clone()
             d.prefs.path = d.settings.recordings_dir.clone() ?? ""
             d.prefs.override_dir = std.sys.Env.var("TESTUDO_DATA_DIR").is_some()
-            d.prefs.bytes = directory_size(join(d.data, "runs"))
-            d.prefs.runs = store.finished()?.len()
+            if runs.record {
+                d.prefs.bytes = directory_size(join(d.data, "runs"))
+                d.prefs.runs = store.finished()?.len()
+            }
         }
         .Save => {
             let path = expand_home(d.prefs.path.trim(), d.home)

@@ -48,7 +48,7 @@ toolchain: ## install the pinned Blood compiler and standard library under targe
 	scripts/install-blood
 
 deps: ## fetch and verify the locked Blood packages
-	scripts/blood --frozen pkg fetch
+	scripts/blood pkg fetch
 
 build: ## release build of testudo and testudo-cli
 	scripts/build release
@@ -94,6 +94,8 @@ test: deps ## run all Blood tests (TESTS="src/frames_tests.blood" to select)
 	scripts/blood test $(TESTS)
 
 lint: deps ## check types, ownership and lints
+	# --frozen requires a populated cache. Verify the graph after fetching the packages.
+	scripts/blood --frozen pkg lock
 	scripts/blood check
 	scripts/blood lint src/*.blood
 

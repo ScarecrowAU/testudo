@@ -15,6 +15,23 @@ priv fn on_action(mut d: Desktop, move action: Action, mut _effects: ui.Cmds<Act
     d.actions.push(move action)
 }
 
+// A missing volume or damaged history must not lock people out of Settings.
+// The empty database satisfies read-only UI queries. Never record into it.
+priv fn desktop_store(mut runs: Runs) -> Store needs { std.sys.Fs, SQLite } fails { Error } {
+    let store = Store.open(runs.data) catch {
+        Error { message } => {
+            runs.record = false
+            runs.recorder.problem = message
+            return Store.open(runs.data, false)?
+        }
+    }
+    if !store.db.readonly() { return move store }
+    store.close()
+    runs.record = false
+    runs.recorder.problem = "The history database is read-only."
+    Store.open(runs.data, false)?
+}
+
 priv fn start_desktop(dirs: Startup, store: Store, settings: Settings, mut runs: Runs) -> Desktop
     needs { std.sys.Host, SQLite, Posix } fails { Error } {
     let home = env("HOME")
@@ -41,7 +58,11 @@ priv fn start_desktop(dirs: Startup, store: Store, settings: Settings, mut runs:
         d.project.enqueue_all(dirs.filter)
         if d.project.queue.is_empty() { d.message = "No runnable suites matched ${dirs.filter}." }
     }
-    if !dirs.replay.is_empty() {
+    if !runs.record {
+        d.storage_error = "Recording disabled. Check Settings → Storage and restart. ${runs.recorder.problem}"
+        if dirs.headless && !dirs.replay.is_empty() { fail Error { message: d.storage_error.clone() } }
+        warn(d.storage_error)
+    } else if !dirs.replay.is_empty() {
         d.load(store, dirs.replay, dirs.seconds)?
         if !dirs.page.is_empty() {
             d.open(dirs.page)?
@@ -56,15 +77,6 @@ priv fn start_desktop(dirs: Startup, store: Store, settings: Settings, mut runs:
         let _ = Install.detect() catch { Error { message } => { d.prefs.updates.reason = message; return d } }
     }
     d
-}
-
-priv fn stop_and_drain(mut runs: Runs, store: Store) needs { std.sys.Host, Posix, SQLite } {
-    runs.stop()
-    while !runs.jobs.is_empty_linear() {
-        let _ = runs.advance(store) catch { Error { message } => { warn(message); break } }
-        runs.batch.clear()
-        if !runs.jobs.is_empty_linear() { std.sys.Clock.sleep(std.time.millis(5)) }
-    }
 }
 
 priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, mut helpers: Helpers, options: Startup)
@@ -117,13 +129,13 @@ priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, mut helpers: H
                 d.history.refresh(store) catch { Error { message } => d.message = message }
             }
         }
-        if runs.recorder.problem != reported {
+        if runs.record && runs.recorder.problem != reported {
             reported = runs.recorder.problem.clone()
             d.message = "Recording may be incomplete. $reported"
             warn(d.message)
             dirty = true
         }
-        if !d.project.queue.is_empty() && !d.busy() {
+        if d.can_dequeue() {
             let launch = std.Log.span("launch")
             d.next_run(mut runs)
             if !d.busy() { launch.mark_error() }
@@ -179,12 +191,12 @@ priv fn desktop(options: Startup) needs { std.sys.Host, SQLite, Posix, ui.Window
     defer std.Log.info("Closing Testudo")
     let startup_span = std.Log.span("startup")
     let settings = Settings.load()
-    let store = Store.open(settings.data_dir()) catch {
+    let runs = Runs.new(settings.data_dir())
+    defer runs.close()
+    let store = desktop_store(mut runs) catch {
         Error { message } => { startup_span.end_with(.Error, []); fail Error { message } }
     }
     defer store.close()
-    let runs = Runs.new(store.data)
-    defer runs.close()
     let d = try {
         runs.prepare(store)
         start_desktop(options, store, settings, mut runs)?

@@ -2,6 +2,25 @@
 // frames refer to the same offset, and need neither decoding nor uploading.
 namespace testudo
 
+// When the recording folder cannot open, live pages still get a preview.
+// Keep only the latest JPEG per page, with a bound across all runs.
+pub struct Previews {
+    latest: Map<str, Vec<u8>> = Map.new()
+    bytes: u64 = 0
+}
+
+pub fn Previews.remember(mut p: Previews, run: str, page: str, jpeg: Vec<u8>) {
+    if jpeg.is_empty() || jpeg.len() > MAX_MESSAGE { return }
+    let key = "$run/$page"
+    if p.latest.shift_remove(key) is .Some(old) { p.bytes -= old.len() }
+    while p.latest.len() >= GRID_LIMIT * 2 || p.bytes + jpeg.len() > MAX_MESSAGE {
+        let first = p.latest.keys_view()[0].clone()
+        if p.latest.shift_remove(first) is .Some(old) { p.bytes -= old.len() }
+    }
+    p.latest.insert(move key, jpeg.clone())
+    p.bytes += jpeg.len()
+}
+
 priv struct Wanted {
     run: str
     page: str
@@ -66,6 +85,11 @@ pub fn Picture.refresh(mut pic: Picture, mut window: ui.Window, req: Wanted, mut
     let offset = pic.recording.frames[i].offset
     if pic.offset == offset && pic.scale == scale { pic.problem = ""; return }
     let bytes = pic.recording.read(i) catch { Error { .. } => { pic.problem = "Recording unavailable"; return } }
+    pic.display(mut window, bytes, scale, offset, mut pixels)
+}
+
+priv fn Picture.display(mut pic: Picture, mut window: ui.Window, bytes: [u8], scale: u32, offset: u64, mut pixels: Vec<u8>)
+    needs { ui.WindowHost } {
     let (w, h) = decode_frame(bytes, scale, mut pixels) catch {
         image.Error.PixelLimit { .. } => { pic.problem = "Frame exceeds pixel limit"; return }
         image.Error.Malformed | image.Error.Unsupported => { pic.problem = "Could not decode this frame"; return }
@@ -94,7 +118,14 @@ priv fn sync_pictures(mut d: Desktop, mut window: ui.Window, mut pixels: Vec<u8>
         let pic = move found ?? Picture {
             run: req.run.clone(), page: req.page.clone(), recording: Recording { path: frame_path(d.data, req.run, req.page) }
         }
-        pic.refresh(mut window, req, mut pixels)
+        if d.storage_error.is_empty() {
+            pic.refresh(mut window, req, mut pixels)
+        } else if d.previews.latest.get_view("${req.run}/${req.page}") is .Some(bytes) {
+            let scale: u32 = if req.small { 4 } else { 8 }
+            if pic.offset != req.count || pic.scale != scale {
+                pic.display(mut window, bytes.view_of(), scale, req.count, mut pixels)
+            }
+        } else if pic.texture.is_none() && req.count > 0 { pic.problem = "Preview unavailable" }
         visible.push(move pic)
     }
     for old in d.pictures { if !old.texture.is_none() { window.release_image(old.texture) } }

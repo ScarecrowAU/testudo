@@ -81,12 +81,16 @@ Testudo checks GitHub for a newer version at startup and once a day, and offers 
 | `stable` (default) | GitHub releases | The release archive for your platform, after checking its signature against the key built into Testudo. |
 | `bleeding-edge` | Every commit on `main` | A build of that commit in `~/.cache/testudo/src`. Needs Git and the [build dependencies](CONTRIBUTING.md#setting-up). The updater fetches the pinned Blood toolchain. |
 
+**Upgrading from the Rust version?** Its `bleeding-edge` updater calls Cargo. For the first upgrade to Blood, follow the [source install steps](#install) or install a signed Blood release. Your settings and recordings carry over.
+
 ```sh
 testudo-cli update --check   # report whether there's a newer version
 testudo-cli update           # install it
 ```
 
 Development builds, and installs that Testudo can't write to such as `/usr/local` without sudo, only report updates.
+
+Testudo stages both programs and the adapters before replacing any files. If a replacement fails, it rolls back the changes. If the rollback itself fails, the error points to the `.testudo-update` folders containing the previous files. Restore those files or reinstall before trying another update.
 
 ## Usage
 
@@ -114,7 +118,7 @@ Suites run one at a time. **Run all** queues them, and so does ▶ while a run i
 
 In the live view, the sidebar lists each run with its counts and the tests running right now; click a run to show its results in the grid. Tests that open no browser page get a tile with their output and error instead. API tests and setup projects get a tile per test, and plain Vitest gets a tile per test file. Click such a tile to read its whole log. **Hide completed** leaves completed tests out of the grid, except failures. Untick it to bring them back.
 
-Click a test in the sidebar to open its page or log and see its last 20 results, oldest first. A finished run's **Re-run** button runs its suite again. The focus view's **Re-run test** button runs that one test in place. When the new run's page opens, it replaces the current one and keeps any comparison. Both buttons reuse the original runner arguments.
+Click a test in the sidebar to open its page or log and see its last 20 results, oldest first. A finished run's **Re-run** button runs its suite again with the original arguments. The focus view's **Re-run test** button keeps the runner options and replaces file, project and name filters with the selected test’s location and project. When the new run's page opens, it replaces the current one and keeps any comparison.
 
 In the focus view, the mouse wheel scrubs, Shift+wheel or the ← and → keys step one frame, Space plays or pauses, and Esc returns to the grid. When you stop a run with its Stop button, by closing the window or with Ctrl+C, the runner gets time to shut down cleanly before Testudo kills anything.
 
@@ -148,6 +152,8 @@ include project-level mappings for suites where you cannot edit the stories.
 ## Configuration
 
 Open **Settings** at the top right to set the recording resolution, frame rate and storage folder, delete old recordings or check for updates. Testudo saves settings to `~/.config/testudo/settings.json`, and `testudo-cli` uses them too.
+
+If the desktop can't open your history, you can still run tests and watch live previews. Testudo shows the storage error and disables recording for that session. Check the folder in **Settings → Storage** and restart to resume recording.
 
 | Environment variable | Default | Effect |
 |---|---|---|

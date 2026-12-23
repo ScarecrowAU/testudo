@@ -121,16 +121,17 @@ priv fn invocation(args: Vec<str>) -> Invocation fails { Error } {
     Invocation { dir, filters, runner, quiet: ours.contains("--quiet"), record: !ours.contains("--no-record") }
 }
 
-priv fn print_batch(batch: Vec<Message>, labels: Map<str, str>, quiet: bool) needs { std.sys.Stdio, std.sys.Process } {
+priv fn print_batch(batch: Vec<Message>, labels: Map<str, str>, quiet: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     for m in batch {
         if !m.jpeg.is_empty() { continue }
         let tag = if labels.len() > 1 { "[${labels.get(m.run) ?? "?"}] " } else { "" }
-        match text(m.obj, "type") {
-            "visualComparison" => out("$tag${text(m.obj, "summary")}")
-            "stdio" => out("$tag| ${text(m.obj, "line")}")
-            "processExited" => ()
-            _ => { if !quiet { out("$tag${m.raw}") } }
+        let line = match text(m.obj, "type") {
+            "visualComparison" => text(m.obj, "summary")
+            "stdio" => "| ${text(m.obj, "line")}"
+            "processExited" => continue
+            _ => { if quiet { continue }; m.raw.clone() }
         }
+        std.sys.Stdio.write_out("$tag$line\n")?
     }
 }
 
@@ -158,12 +159,17 @@ priv fn cli_run(options: Invocation, data: str, settings: Settings) -> u8 needs 
         print_suites(suites)
         return 2
     }
+    // A consumer such as `head` can close stdout while the runner is still
+    // alive. Observe EPIPE here so we can interrupt and finish its recording.
+    let pipe = std.sys.ignore_sigpipe_scoped() catch { _ => fail Error { message: "Could not handle SIGPIPE" } }
+    defer pipe.restore()
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail io_error(e) }
     defer { let _ = try signals.close() }
     let store = Store.open(data, options.record)?
     defer store.close()
     let runs = Runs.new(data, options.record)
     defer runs.close()
+    defer stop_and_drain(mut runs, store)
     runs.prepare(store)
     let labels: Map<str, str> = Map.new()
     let code: u8 = 0
@@ -184,8 +190,12 @@ priv fn cli_run(options: Invocation, data: str, settings: Settings) -> u8 needs 
             runs.stop()
         }
         let results = runs.advance(store)?
-        print_batch(runs.batch, labels, options.quiet)
+        let output = try print_batch(runs.batch, labels, options.quiet)
         runs.batch.clear()
+        if output is .Err(e) {
+            if e.kind is .BrokenPipe { return 141 }
+            fail io_error(e)
+        }
         for done in results {
             let status = if done.stopped { "stopped" } else if done.code == 0 { "passed" } else { "failed (exit ${done.code})" }
             warn("${pad(status, 8)} ${done.label}  ${done.id}")

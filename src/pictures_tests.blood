@@ -1,5 +1,15 @@
 namespace testudo
 
+test "live previews replace each page's JPEG and evict the least recently updated pages" {
+    let cache = Previews {}
+    for i in 0..GRID_LIMIT * 2 { cache.remember("run", "$i", [1, 2]) }
+    cache.remember("run", "0", [3])
+    cache.remember("another", "0", [4, 5, 6])
+    assert cache.latest.len() == GRID_LIMIT * 2 && cache.bytes == GRID_LIMIT * 4
+    assert cache.latest.get("run/0")? == [3] && cache.latest.get("another/0")? == [4, 5, 6]
+    assert !cache.latest.contains("run/1")
+}
+
 test "grid tiles and playback replace the previous JPEG in the shared pixel buffer" {
     let pixels: Vec<u8> = []
     let white = image.jpeg_encode(solid(32, 16, 0xffffffff), 95)?

@@ -40,7 +40,7 @@ priv fn top_bar(mut v: ui.View<Action>, d: Desktop, w: f32) {
         button(mut v, "back", "Back", .Back)
     } else {
         choice(mut v, "live", "Live", !d.replay, .Switch(false))
-        choice(mut v, "history", "History", d.replay, .Switch(true))
+        if d.storage_error.is_empty() { choice(mut v, "history", "History", d.replay, .Switch(true)) }
         if w > 850.0 { rule(mut v, "split", true) }
         if w > 600.0 {
             button(mut v, "open", "Open…", .Browse { path: d.project.path.clone(), storage: false })
@@ -62,13 +62,14 @@ priv fn top_bar(mut v: ui.View<Action>, d: Desktop, w: f32) {
 
 priv fn notices(mut v: ui.View<Action>, d: Desktop, w: f32) -> f32 {
     let height: f32 = 0.0
-    if !d.message.is_empty() {
+    if !d.message.is_empty() || !d.storage_error.is_empty() {
+        let message = if d.message.is_empty() { d.storage_error.clone() } else { d.message.clone() }
         let group = v.open_row("message", ui.Box {
             h: fixed(38.0), pad: ui.Insets.xy(14.0, 4.0), gap: 6.0, align: .Center, style: surface(mut v, 0x34281c)
         })
-        flex(mut v, "info", d.message, w - 200.0, GOLD)
-        small(mut v, "copy", "Copy", .Copy(d.message.clone()))
-        small(mut v, "close", "Dismiss", .Dismiss)
+        flex(mut v, "info", message, w - 200.0, GOLD)
+        small(mut v, "copy", "Copy", .Copy(message))
+        if !d.message.is_empty() { small(mut v, "close", "Dismiss", .Dismiss) }
         v.end(move group)
         height += 38.0
     }
@@ -89,30 +90,28 @@ priv fn notices(mut v: ui.View<Action>, d: Desktop, w: f32) -> f32 {
 priv fn draw(_id: ui.app.Main, d: Desktop, mut v: ui.View<Action>) {
     let w = v.width()
     let h = v.height()
-    let root = v.open_col("main", ui.Box { h: .Fill, style: surface(mut v, BACK) })
-    v.key(.Escape, ui.Mods {}, .Back)
-    v.key(.Char { ch: 'q' }, ui.Mods { cmd: true }, .Exit)
-    top_bar(mut v, d, w)
-    let height = h - 55.0 - notices(mut v, d, w)
-    if d.picker is .Some(folder) { folder_view(mut v, d, folder, w) }
-    else if d.prefs.visible { settings_view(mut v, d, w) }
-    else if d.trees { tree_view(mut v, d, w) }
-    else {
-        let body = v.open_row("body", ui.Box.fill())
-        let side = if d.sidebar { px(w * 0.247, 268.0, 365.0) } else { 0.0 }
-        let narrow = w < 680.0 && side > 0.0
-        if side > 0.0 {
-            sidebar(mut v, d, if narrow { w } else { side }, height)
-            rule(mut v, "divider", true)
-        }
-        if !narrow {
-            let width = px(w - side - 1.0, 100.0, w)
-            if d.project.configuring is .Some(i) { config_view(mut v, d.project, i, width) }
-            else if !d.pane.focus.page.is_empty() { focus_view(mut v, d, d.model(), width, height) }
-            else if !d.pane.log_file.is_empty() || !d.pane.log_test.is_empty() { log_view(mut v, d, d.model(), width) }
-            else { grid_view(mut v, d, d.model(), width, height) }
-        }
-        v.end(move body)
+    v.col("main", ui.Box { h: .Fill, style: surface(mut v, BACK) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Back)
+        v.key(.Char { ch: 'q' }, ui.Mods { cmd: true }, .Exit)
+        top_bar(mut v, d, w)
+        let height = h - 55.0 - notices(mut v, d, w)
+        if d.picker is .Some(folder) { folder_view(mut v, d, folder, w) }
+        else if d.prefs.visible { settings_view(mut v, d, w) }
+        else if d.trees { tree_view(mut v, d, w) }
+        else { v.row("body", ui.Box.fill()) { mut v => body_view(mut v, d, w, height) } }
     }
-    v.end(move root)
+}
+
+priv fn body_view(mut v: ui.View<Action>, d: Desktop, w: f32, height: f32) {
+    let side = if d.sidebar { px(w * 0.247, 268.0, 365.0) } else { 0.0 }
+    if side > 0.0 {
+        if w < 680.0 { sidebar(mut v, d, w, height); return }
+        sidebar(mut v, d, side, height)
+        rule(mut v, "divider", true)
+    }
+    let width = px(w - side - 1.0, 100.0, w)
+    if d.project.configuring is .Some(i) { config_view(mut v, d.project, i, width) }
+    else if !d.pane.focus.page.is_empty() { focus_view(mut v, d, d.model(), width, height) }
+    else if !d.pane.log_file.is_empty() || !d.pane.log_test.is_empty() { log_view(mut v, d, d.model(), width) }
+    else { grid_view(mut v, d, d.model(), width, height) }
 }
