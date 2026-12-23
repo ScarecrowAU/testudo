@@ -329,6 +329,9 @@ fn print_suites(suites: &[Suite]) {
         for w in &s.warnings {
             println!("         ⚠ {w}");
         }
+        if let Some(command) = &s.browser_install {
+            println!("           {command}");
+        }
     }
 }
 

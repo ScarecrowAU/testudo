@@ -27,6 +27,8 @@ Point Testudo at any directory, including a monorepo root, and it finds `playwri
 
 In a git repository with linked worktrees, the directory box shows the main worktree and a selector beside it picks which worktree to scan and run; opening Testudo inside a linked worktree preselects it. Scans skip any folder below the root that has its own `.git`, such as linked worktrees in `.claude/worktrees/*`, nested clones and submodules. One worktree never lists another's suites.
 
+If Testudo warns about missing Chromium, open the Playwright suite and click **Copy command**. Run it in a terminal, then click **Scan**. The command uses the suite's own Playwright version, which can require a different Chromium revision from the one `pnpx` installs. `testudo-cli suites <dir>` prints the same command.
+
 Runs on Linux and macOS.
 
 ## Screenshots

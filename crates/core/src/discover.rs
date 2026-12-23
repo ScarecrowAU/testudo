@@ -89,6 +89,8 @@ pub struct Suite {
     pub problems: Vec<String>,
     /// Things likely to make it fail (e.g. browsers not installed).
     pub warnings: Vec<String>,
+    /// Copyable shell command for the browser pinned by this suite's runner.
+    pub browser_install: Option<String>,
     /// The directory that was scanned; the project config is looked up from
     /// here, as discovery did.
     pub project_root: PathBuf,
@@ -190,6 +192,7 @@ pub fn discover(root: &Path) -> Vec<Suite> {
                 tool: None,
                 problems: vec!["Go test runner support is planned".into()],
                 warnings: vec![],
+                browser_install: None,
                 project_root: root.clone(),
             });
         }
@@ -243,11 +246,17 @@ fn node_suite(root: &Path, config: &Path, dir: &Path, kind: SuiteKind, variant: 
             rel_dir(root, dir)
         ));
     }
+    let mut browser_install = None;
     if kind == SuiteKind::Playwright
-        && tool.is_some()
-        && let Some(w) = missing_chromium(dir)
+        && let Some(tool) = &tool
+        && let Some(revision) = missing_chromium(dir)
     {
-        warnings.push(w);
+        let version = tool.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
+        warnings.push(format!(
+            "Playwright{version} needs Chromium revision {revision}, which is missing. \
+             Use this suite’s Playwright to install it. pnpx can fetch a different version."
+        ));
+        browser_install = chromium_install_command(dir, &tool.bin);
     }
 
     Suite {
@@ -259,6 +268,7 @@ fn node_suite(root: &Path, config: &Path, dir: &Path, kind: SuiteKind, variant: 
         tool,
         problems,
         warnings,
+        browser_install,
         project_root: root.to_owned(),
     }
 }
@@ -286,7 +296,18 @@ pub fn package_version(from: &Path, name: &str) -> Option<String> {
     json.get("version")?.as_str().map(str::to_owned)
 }
 
-/// Warn when neither Chromium build that this Playwright version expects is in
+/// Use the same binary as the runner, including hoisted workspace binaries.
+fn chromium_install_command(dir: &Path, bin: &Path) -> Option<String> {
+    let executable = bin
+        .strip_prefix(dir)
+        .map(|p| Path::new(".").join(p))
+        .unwrap_or_else(|_| bin.to_owned());
+    let dir = shlex::try_quote(dir.to_str()?).ok()?;
+    let executable = shlex::try_quote(executable.to_str()?).ok()?;
+    Some(format!("cd {dir} && {executable} install chromium"))
+}
+
+/// Return the required revision when neither Chromium build that this Playwright version expects is in
 /// the browser cache. Each Playwright version pins its own browser revisions.
 fn missing_chromium(dir: &Path) -> Option<String> {
     let test_pkg = resolve_pkg(dir, "@playwright/test").or_else(|| resolve_pkg(dir, "playwright"))?;
@@ -306,20 +327,18 @@ fn missing_chromium(dir: &Path) -> Option<String> {
             .and_then(|b| b.get("revision")?.as_str().map(str::to_owned))
     };
 
-    let cache = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH")
-        .filter(|p| p != "0")
-        .map(PathBuf::from)
-        .or_else(default_browsers_path)?;
+    let cache = match std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
+        Some(p) if p == "0" => core.join(".local-browsers"),
+        Some(p) if !p.is_empty() => dir.join(p),
+        _ => default_browsers_path()?,
+    };
     let installed = ["chromium", "chromium-headless-shell"]
         .iter()
         .any(|name| revision(name).is_some_and(|rev| cache.join(format!("{}-{rev}", name.replace('-', "_"))).exists()));
     if installed {
         return None;
     }
-    let version = package_version(dir, "@playwright/test").unwrap_or_default();
-    Some(format!(
-        "Chromium for Playwright {version} is not installed; run `playwright install chromium` in this directory"
-    ))
+    revision("chromium").or_else(|| revision("chromium-headless-shell"))
 }
 
 /// Playwright's default browser cache for this platform (its registry's
@@ -419,6 +438,28 @@ mod tests {
             &format!(r#"{{"name":"{name}","version":"{version}"}}"#),
         );
         touch(root, &format!("{at}/node_modules/.bin/{bin}"), "");
+    }
+
+    #[test]
+    fn chromium_install_uses_the_suite_binary_even_when_hoisted() {
+        let root = Path::new("/workspace/reader's $app");
+        let dir = root.join("web/app");
+        for (bin, expected) in [
+            (
+                dir.join("node_modules/.bin/playwright"),
+                "./node_modules/.bin/playwright",
+            ),
+            (
+                root.join("node_modules/.bin/playwright"),
+                "/workspace/reader's $app/node_modules/.bin/playwright",
+            ),
+        ] {
+            let command = chromium_install_command(&dir, &bin).unwrap();
+            assert_eq!(
+                shlex::split(&command).unwrap(),
+                ["cd", dir.to_str().unwrap(), "&&", expected, "install", "chromium"]
+            );
+        }
     }
 
     #[test]
