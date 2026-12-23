@@ -27,6 +27,7 @@ const USAGE: &str = "usage:
   testudo-cli run cmd:PROGRAM <dir> [-- args...]
   testudo-cli history [--limit N]
   testudo-cli show <run-id>
+  testudo-cli visuals <run-id>             generate local visual review pages
   testudo-cli export <run-id> <page-id> <out.mp4> [--fps N]
   testudo-cli prune [--keep N] [--max-frames-mb N]
   testudo-cli update [--check] [--channel stable|bleeding-edge]
@@ -37,6 +38,9 @@ data dir: $TESTUDO_DATA_DIR, else $XDG_DATA_HOME/testudo, else ~/.local/share/te
 retention: TESTUDO_KEEP_RUNS (200), TESTUDO_MAX_FRAMES_MB (5120), TESTUDO_KEEP_FRAMES=all|failed";
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--visual-worker") {
+        return testudo_store::visual::worker();
+    }
     exit_quietly_on_closed_stdout();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -57,6 +61,39 @@ fn main() -> Result<()> {
         }
         Some("history") => history(&args[1..], &data),
         Some("show") => show(args.get(1).context(USAGE)?, &data),
+        Some("visuals") => {
+            let id = args.get(1).context(USAGE)?;
+            let store = Store::open(&data)?;
+            let mut groups = std::collections::BTreeMap::<String, Vec<_>>::new();
+            for (_, event) in store.run_events(id)? {
+                if let Event::VisualComparison {
+                    test_id,
+                    artifact,
+                    summary,
+                    ..
+                } = event
+                {
+                    groups.entry(test_id).or_default().push((artifact, summary));
+                }
+            }
+            if groups.is_empty() {
+                bail!("No lossless Storybook captures available for {id}");
+            }
+            let mut generated = false;
+            for (test, artifacts) in groups {
+                match testudo_store::visual::report(&data, id, &artifacts) {
+                    Ok(path) => {
+                        println!("{}", path.display());
+                        generated = true;
+                    }
+                    Err(e) => eprintln!("{test}: {e:#}"),
+                }
+            }
+            if !generated {
+                bail!("No retained visual comparisons for {id}");
+            }
+            Ok(())
+        }
         Some("export") => export(&args[1..], &data),
         Some("update") => update(&args[1..]),
         Some("prune") => {
@@ -162,6 +199,9 @@ async fn run(args: &[String], data: &std::path::Path) -> Result<i32> {
             config: None,
             args: runner_args.clone(),
             user_args: runner_args,
+            visual_config: None,
+            visual_data: None,
+            record_visuals: false,
             env: vec![],
         }],
         None => {
@@ -205,7 +245,9 @@ async fn run(args: &[String], data: &std::path::Path) -> Result<i32> {
     orch.set_recording(&testudo_core::settings::Settings::load());
 
     let mut labels: HashMap<String, String> = HashMap::new();
-    for spec in specs {
+    for mut spec in specs {
+        spec.record_visuals = record;
+        spec.visual_data = Some(data.to_owned());
         let label = spec.label.clone();
         match orch.start(spec) {
             Ok(run) => {
@@ -232,6 +274,7 @@ async fn run(args: &[String], data: &std::path::Path) -> Result<i32> {
                 let tag = if many { format!("[{}] ", labels.get(&msg.run_id).map_or("?", |s| s)) } else { String::new() };
                 match msg.message {
                     Message::Frame { .. } => {}
+                    Message::Event(Event::VisualComparison { summary,.. }) => println!("{tag}{summary}"),
                     Message::Event(Event::Stdio { line, .. }) => println!("{tag}| {line}"),
                     Message::Event(Event::ProcessExited { code }) => {
                         results.push((msg.run_id.clone(), code));
@@ -348,6 +391,7 @@ fn show(run_id: &str, data: &std::path::Path) -> Result<()> {
     let mut results: Vec<(String, String)> = Vec::new();
     for (_, ev) in &events {
         match ev {
+            Event::VisualComparison { summary, .. } => println!("  {summary}"),
             Event::TestBegin { test_id, title, .. } => {
                 results.retain(|(id, _)| id != test_id);
                 results.push((test_id.clone(), format!("…  {title}")));

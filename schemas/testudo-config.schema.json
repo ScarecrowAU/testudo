@@ -3,6 +3,51 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "definitions": {
+    "Comparison": {
+      "additionalProperties": false,
+      "properties": {
+        "design": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Policy"
+            }
+          ],
+          "default": {}
+        },
+        "previous": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Policy"
+            }
+          ],
+          "default": {}
+        }
+      },
+      "type": "object"
+    },
+    "Policy": {
+      "additionalProperties": false,
+      "properties": {
+        "colourThreshold": {
+          "description": "Per-pixel OKLab HyAB distance. Zero disables filtering.",
+          "format": "double",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "ignoreAntialiasing": {
+          "type": "boolean"
+        },
+        "maxDiffPercent": {
+          "description": "Maximum percentage of all pixels still different after filtering.",
+          "format": "double",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "Rule": {
       "additionalProperties": false,
       "description": "One rule. Every field is optional.",
@@ -53,6 +98,18 @@
             }
           ],
           "description": "The runners this rule applies to. Without it, the rule applies to all\nrunners."
+        },
+        "storybook": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Storybook"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Storybook visual checks for Vitest browser projects."
         }
       },
       "type": "object"
@@ -95,6 +152,37 @@
         }
       ],
       "description": "An env value: strings as they are, numbers and booleans as written."
+    },
+    "Storybook": {
+      "additionalProperties": false,
+      "properties": {
+        "compareToPrevious": {
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "comparison": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Comparison"
+            }
+          ],
+          "default": {
+            "design": {},
+            "previous": {}
+          }
+        },
+        "references": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        }
+      },
+      "type": "object"
     }
   },
   "description": "Testudo project config in `.testudo/config.json`, written in JSON5. Its\nrules give test runs extra environment variables and arguments.",

@@ -31,6 +31,11 @@ The projects in `examples/` are for pointing Testudo at:
 - `acme-shop`: a small shop with a Playwright end-to-end suite and a Vitest unit suite. Playwright serves the shop's pages at `https://acme.shop/`, so the tests need no server or network. The README screenshots come from it.
 - `playwright-demo`: three bare Playwright tests, one of them failing on purpose.
 - `vitest-browser-demo`: Vitest browser mode, the setup Storybook's addon-vitest uses.
+- `storybook-demo`: run `cargo build -p testudo-cli` at the repository root,
+  then `npm install`, `npx playwright install chromium` and `npm test` in the
+  example. The test creates an isolated project and recording store, checks
+  visual verdicts and retries, and drives the review page in Chromium. Set
+  `VISUAL_SCREENSHOTS` to a directory to save screenshots of the three modes.
 
 ```sh
 (cd examples/acme-shop && npm install && npx playwright install chromium-headless-shell)

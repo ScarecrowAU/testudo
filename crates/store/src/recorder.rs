@@ -198,6 +198,17 @@ impl Writer {
                     ],
                 )?;
             }
+            Event::VisualComparison {
+                test_id,
+                identity,
+                artifact,
+                ..
+            } => {
+                c.execute(
+                    "INSERT INTO visuals(run_id,test_id,identity,artifact) VALUES (?,?,?,?)",
+                    params![run_id, test_id, identity, artifact],
+                )?;
+            }
             Event::TestEnd {
                 test_id,
                 status,
@@ -300,6 +311,13 @@ impl Writer {
     }
 
     fn drop_passing_frames(&mut self, run_id: &str, run_status: &str) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT artifact FROM visuals JOIN tests USING(run_id,test_id)
+            WHERE run_id=? AND status='passed'",
+        )?;
+        for artifact in stmt.query_map([run_id], |r| r.get::<_, String>(0))? {
+            let _ = std::fs::remove_dir_all(crate::visual::folder(&self.dir, run_id, &artifact?));
+        }
         let pages: Vec<(String, Option<String>)> = {
             let mut stmt = self.conn.prepare(
                 "SELECT p.page_id, t.status FROM pages p

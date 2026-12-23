@@ -101,6 +101,7 @@ pub struct OutputLine {
 }
 
 pub struct Test {
+    pub visuals: Vec<(String, String)>,
     pub id: String,
     pub title: String,
     pub title_path: Vec<String>,
@@ -359,6 +360,7 @@ fn apply_run_event(run: &mut Run, at: f64, event: Event) {
                 t.started_at = Some(at);
             } else {
                 run.tests.push(Test {
+                    visuals: Vec::new(),
                     id: test_id,
                     title,
                     title_path,
@@ -387,6 +389,7 @@ fn apply_run_event(run: &mut Run, at: f64, event: Event) {
         } => {
             if run.test(&test_id).is_none() {
                 run.tests.push(Test {
+                    visuals: Vec::new(),
                     id: test_id,
                     title,
                     title_path,
@@ -463,6 +466,16 @@ fn apply_run_event(run: &mut Run, at: f64, event: Event) {
             }
         }
         Event::RunEnd { status } => run.run_end = Some(status),
+        Event::VisualComparison {
+            test_id,
+            artifact,
+            summary,
+            ..
+        } => {
+            if let Some(t) = run.test_mut(&test_id) {
+                t.visuals.push((artifact, summary));
+            }
+        }
         Event::TestOutput { test_id, stream, text } => {
             if let Some(t) = run.test_mut(&test_id) {
                 let source = match stream {

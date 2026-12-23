@@ -3,6 +3,7 @@
 
 import { stripVTControlCharacters as plain } from 'node:util';
 import { connect } from './transport.mjs';
+import { installVisuals } from './storybook.mjs';
 
 const STATUS = { passed: 'passed', failed: 'failed', skipped: 'skipped', pending: 'skipped' };
 
@@ -16,8 +17,13 @@ export default class TestudoVitestReporter {
     this.begun = new Set();
   }
 
+  onInit(ctx) {
+    if (process.env.TESTUDO_VISUAL_EXE) this.visual = installVisuals(ctx);
+  }
+
   onTestRunStart() {
     this.begun.clear(); // watch mode: each run starts fresh
+    this.visual?.reset();
     this.t.send({ type: 'runBegin' });
   }
 
@@ -54,6 +60,7 @@ export default class TestudoVitestReporter {
   onTestCaseResult(testCase) {
     if (!this.begun.has(testCase.id)) this.onTestCaseReady(testCase);
     const result = testCase.result();
+    this.visual?.report(testCase, this.t);
     this.t.send({
       type: 'testEnd',
       testId: testCase.id,
@@ -76,6 +83,10 @@ export default class TestudoVitestReporter {
   }
 
   async onTestRunEnd(_modules, _errors, reason) {
+    if ((reason === 'passed' || reason === 'failed') && this.visual?.unmatched()) {
+      reason = 'failed';
+      process.exitCode = 1;
+    }
     this.t.send({ type: 'runEnd', status: reason });
     // Flush, don't close: in watch mode another run follows on the same connection.
     await this.t.flush();

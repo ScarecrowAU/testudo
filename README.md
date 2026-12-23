@@ -4,7 +4,7 @@
 
 <p align="center"><em>Watch your tests, not your terminal.</em></p>
 
-Testudo is a native GUI test runner. It runs your test suites, shows live views of the headless browsers they drive, and reports their results. Every run is recorded so you can scrub through it, compare it with earlier runs and spot flaky tests. Nothing is installed into or written to your project.
+Testudo is a native GUI test runner. It runs your test suites, shows live views of the headless browsers they drive, and reports their results. Every run is recorded so you can scrub through it, compare it with earlier runs and spot flaky tests. It uses your project's existing runners and requires no changes to your tests.
 
 ![Testudo running a Playwright suite: three tests running in live browser pages, finished pages beside them, the running tests in the sidebar, a Vitest suite queued behind it and runner output below](docs/screenshots/live.png)
 
@@ -38,6 +38,10 @@ Runs on Linux and macOS.
 **Compare with up to 5 earlier runs** of the same test, played side by side and aligned by step:
 
 ![Comparison: this run and three earlier runs of the same test in a grid, aligned by step](docs/screenshots/compare.png)
+
+**[Compare Storybook renders](#storybook-visual-comparisons)** against a design PNG or a previous run. Here the highlighted checkout label changed within the configured tolerance:
+
+![Storybook comparison: the reference says Checkout and the current story says Continue to checkout, with changed pixels highlighted](docs/screenshots/storybook.png)
 
 **Unit tests without a browser** get a tile per test file, with each test's result and what it printed; click one to read its whole log:
 
@@ -105,6 +109,33 @@ In the live view, the sidebar lists each run with its counts and the tests runni
 A finished run's ↻ button runs its suite again. The focus view's ↻ button re-runs that one test in place. When the new run's page opens, it replaces the current one in the same tab and keeps any comparison. Both buttons reuse the runner arguments the run was started with.
 
 In the focus view, the mouse wheel scrubs, Shift+wheel or the ← and → keys step one frame, Space plays or pauses, and Esc returns to the grid. When you stop a run with its Stop button, by closing the window or with Ctrl+C, the runner gets time to shut down cleanly before Testudo kills anything.
+
+### Storybook visual comparisons
+
+With Storybook 10.6, addon-vitest, Vitest 4.1 and the Playwright Chromium
+provider, opt in from a story:
+
+```ts
+export const Primary = {
+  parameters: {
+    testudo: {
+      reference: 'designs/primary.png',
+      compareToPrevious: true,
+      comparison: { design: { ignoreAntialiasing: true, maxDiffPercent: 0.1 } },
+    },
+  },
+};
+```
+
+Use either source or both. The reference is a local 1× sRGB PNG relative to the
+project config root (otherwise the suite directory). The first recorded pass
+seeds history. Future runs check the latest compatible passing story, even
+with `--no-record`. Exact matching is the default. A failed check fails the test.
+
+Click **Visual** on a test row in Live or History to open a local browser
+review, or run `testudo-cli visuals <run-id>` to print the review file paths.
+Keep the files with their recordings. [Configuration, tolerances and viewer controls](docs/storybook-comparisons.md)
+include project-level mappings for suites where you cannot edit the stories.
 
 ## Configuration
 

@@ -1,5 +1,6 @@
 /target
 node_modules/
+/examples/storybook-demo/.smoke-*/
 test-results/
 playwright-report/
 __screenshots__/

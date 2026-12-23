@@ -60,6 +60,10 @@ pub struct RunSpec {
     pub args: Vec<String>,
     /// The part of `args` the user gave (after the project config's).
     pub user_args: Vec<String>,
+    pub visual_config: Option<String>,
+    /// Use the store selected at startup even if the runner changes cwd or HOME.
+    pub visual_data: Option<PathBuf>,
+    pub record_visuals: bool,
     /// Extra environment for the runner (project config rules). Testudo's own
     /// variables still win; `NODE_OPTIONS` and `PATH` are combined with them.
     pub env: Vec<(String, String)>,
@@ -88,6 +92,9 @@ impl RunSpec {
             config: suite.config.clone(),
             args: combined,
             user_args: args,
+            visual_config: rc.visual_config,
+            visual_data: None,
+            record_visuals: true,
             env: rc.env,
         })
     }
@@ -284,6 +291,24 @@ impl Orchestrator {
             .env("FORCE_COLOR", "0")
             .env("PATH", &path_env)
             .envs(envs);
+        let mut visual_temp = None;
+        if matches!(spec.kind, RunnerKind::Vitest) {
+            // Keep mappings out of the environment size limit. The coordinator
+            // and its short-lived workers share frozen inputs until Vitest exits.
+            let scratch = tempfile::Builder::new().prefix("testudo-visual-").tempdir()?;
+            std::fs::write(
+                scratch.path().join("config.json"),
+                spec.visual_config.as_deref().unwrap_or("{}"),
+            )?;
+            cmd.env("TESTUDO_VISUAL_TEMP", std::path::absolute(scratch.path())?);
+            visual_temp = Some(scratch);
+            if let Some(dir) = &spec.visual_data {
+                cmd.env("TESTUDO_VISUAL_DATA", std::path::absolute(dir)?);
+            }
+            cmd.env("TESTUDO_VISUAL_EXE", std::env::current_exe()?)
+                .env("TESTUDO_VISUAL_RECORD", if spec.record_visuals { "1" } else { "0" })
+                .env("TESTUDO_VISUAL_SUITE", spec.config.as_deref().unwrap_or(&cwd));
+        }
         prepare_child(&mut cmd);
 
         let mut child = cmd
@@ -322,6 +347,7 @@ impl Orchestrator {
         tokio::spawn(
             async move {
                 let pgid = child.id().map(|p| p as i32);
+                let _visual_temp = visual_temp;
                 let mut snapshot = Vec::new();
                 let status = tokio::select! {
                     s = child.wait() => s,
