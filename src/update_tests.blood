@@ -149,6 +149,53 @@ test "a late update failure restores replaced files and removes newly installed 
     }
 }
 
+// Group-writable installations can allow replacement while the OS refuses
+// hard links to files owned by a different user.
+priv layer NoBackupLinks(allow_copy: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, to.display_safe())
+    }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        if !allow_copy { fail std.sys.io(.Denied, to) }
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    ..
+}
+
+test "shared installations can back up by copy, roll back with executable modes and refuse a missing backup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let dest = Install { bin: tmp.join("bin")?, adapters: tmp.join("adapters")? }
+        let old = unpack(test_bundle()?, "testudo-v1")?
+        old.files.insert("testudo-cli", std.bytes.of_str("old cli"))
+        old.files.insert("adapters/preload.mjs", std.bytes.of_str("old preload"))
+        mkdir(dest.bin)?
+        mkdir(dest.adapters)?
+        dest.replace(old)?
+        let bundle = unpack(test_bundle()?, "testudo-v1")?
+        provide { NoBackupLinks(false) } {
+            assert (try dest.replace(bundle)).is_err()
+        }
+        assert read_text(tmp.join("bin/testudo-cli")?)? == "old cli"
+        assert !exists(tmp.join("bin/.testudo-update")?) && !exists(tmp.join("adapters/.testudo-update")?)
+        provide { NoBackupLinks(true) } {
+            provide { RefusePublication(dir, true) } {
+                let .Err(e) = try dest.replace(bundle) else { assert false; return }
+                assert e.message.contains("Installing ${dest.adapters}/package.json")
+            }
+            assert read_text(tmp.join("bin/testudo-cli")?)? == "old cli"
+            assert read_text(tmp.join("adapters/preload.mjs")?)? == "old preload"
+            assert std.sys.Fs.stat(tmp.join("bin/testudo-cli")?)?.mode & 64 != 0
+            assert std.sys.Fs.stat(tmp.join("adapters/preload.mjs")?)?.mode & 64 == 0
+            dest.replace(bundle)?
+            assert read_text(tmp.join("bin/testudo-cli")?)? == "testudo-cli"
+            assert read_text(tmp.join("adapters/preload.mjs")?)? == "adapters/preload.mjs"
+        }
+    }
+}
+
 test "closing the desktop lets an install helper finish cleanup on interrupt" {
     provide { std.sys.Host, Posix } {
         let tmp = std.r#test.TempDir.new()?
@@ -185,7 +232,8 @@ test "the published release key accepts a signed archive and rejects a different
         if !file.is_empty() {
             verify_release(file)?
             write_text("$changed.minisig", read_text("$file.minisig")?)?
-            assert (try verify_release(changed)).is_err()
+            let .Err(e) = try verify_release(changed) else { assert false; return }
+            assert std.text.ascii_lower_str(e.message).contains("signature")
         }
     }
 }

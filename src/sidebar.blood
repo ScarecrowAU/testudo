@@ -91,6 +91,7 @@ priv fn summary_counts(mut v: ui.View<Action>, m: Model, i: u64, replay: bool) {
     if c.failed > 0 { badge(mut v, "failed", "${c.failed} fail", RED) }
     if c.running > 0 { badge(mut v, "running", "${c.running} live", BLUE) }
     if c.skipped > 0 { badge(mut v, "skipped", "${c.skipped} skip", GOLD) }
+    if c.interrupted > 0 { badge(mut v, "interrupted", "${c.interrupted} stopped", GOLD) }
     let n = std.num.max(m.total, m.tests.len())
     if n > 0 { label(mut v, test_count(n), MUTED, 11.5) }
     v.end(move g)
@@ -195,8 +196,9 @@ priv fn test_icon(status: str) -> str {
 // playhead is moving or new events are arriving.
 priv fn recent_results(store: Store, m: Model, id: str) -> Vec<str> needs { SQLite } fails { Error } {
     let .Some(i) = m.test_no(id) else { return [] }
-    if m.tests[i].file.is_empty() || m.tests[i].path.is_empty() { return [] }
-    let rows = store.results(m.tests[i].file, m.tests[i].path, 20)?
+    let t = m.tests[i]
+    if t.file.is_empty() || t.path.is_empty() { return [] }
+    let rows = store.results(t.file, t.path, t.project, 20)?
     let result: Vec<str> = []
     for j in 0..rows.len() { result.push(rows[rows.len() - j - 1][1].clone()) }
     result
@@ -239,8 +241,9 @@ priv fn test_row(mut v: ui.View<Action>, d: Desktop, m: Model, t: Case, w: f32) 
     }
     if !t.visuals.is_empty() {
         let visual = row(mut v, "visual")
-        if d.storage_error.is_empty() { small(mut v, "review", "Visual", .Visual { run: m.id.clone(), id: t.id.clone() }, .Active) }
-        flex(mut v, "summary", t.visuals[t.visuals.len() - 1].summary, w - 75.0, MUTED, 11.0)
+        let last = t.visuals[t.visuals.len() - 1]
+        if d.storage_error.is_empty() { small(mut v, "review", "Visual", .Visual { run: m.id.clone(), artifact: last.id.clone() }, .Active) }
+        flex(mut v, "summary", last.summary, w - 75.0, MUTED, 11.0)
         v.end(move visual)
     }
     v.end(move group)
@@ -264,7 +267,8 @@ priv fn history_list(mut v: ui.View<Action>, d: Desktop, w: f32, h: f32) {
             for i in 0..d.history.flaky.len() {
                 let item = d.history.flaky[i]
                 let box = v.open_col_ix(i, ui.Box { gap: 4.0, pad: ui.Insets.all(8.0), style: surface(mut v, CARD, 6.0) })
-                label(mut v, item[0], INK)
+                let title = if item[4].is_empty() { item[0].clone() } else { "${item[4]} · ${item[0]}" }
+                label(mut v, title, INK)
                 label(mut v, "${std.path.file_name(item[1]) ?? ""}  ·  ${item[2]} passed  ·  ${item[3]} failed", GOLD, 11.5)
                 v.end(move box)
             }

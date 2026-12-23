@@ -41,14 +41,14 @@ test "v2 history persists events, summaries, pages, flakiness and prior recordin
         assert other.pages("r1")?[0][5] == "1"
         assert other.events("r2")?.len() == 8
         assert other.flaky(1)?.is_empty()
-        assert other.flaky(2)?[0] == ["login", "a.ts", "1", "1"]
-        assert other.results("a.ts", ["account", "login"])?[0][1] == "failed"
-        let pages = other.prior("a.ts", ["account", "login"], "r2")?
+        assert other.flaky(2)?[0] == ["login", "a.ts", "1", "1", ""]
+        assert other.results("a.ts", ["account", "login"], "")?[0][1] == "failed"
+        let pages = other.prior("a.ts", ["account", "login"], "", "r2")?
         assert pages.len() == 1 && pages[0].run == "r1" && pages[0].opened == 13.0
-        assert other.prior("a.ts", ["account", "login"], "r1")?.is_empty()
+        assert other.prior("a.ts", ["account", "login"], "", "r1")?.is_empty()
         assert Recording.open(frame_path(tmp.path(), "r1", "p"))?.read(0)? == std.bytes.of_str("fake jpeg")
         assert other.prune(Retention { frame_mb: 0 })?.recordings == 2
-        assert other.prior("a.ts", ["account", "login"], "r2")?.is_empty()
+        assert other.prior("a.ts", ["account", "login"], "", "r2")?.is_empty()
         assert other.run("r2")?.status == "failed"
         assert other.prune(Retention { runs: 1 })?.runs == 1
         assert other.events("r1")?.is_empty()
@@ -69,6 +69,129 @@ test "a failed frame write does not discard test outcomes or other recordings" {
         r.save(s, batch)?
         assert r.problem.contains("broken") && s.run("broken")?.failed == 1
         assert s.run("ok")?.passed == 1 && exists(frame_path(tmp.path(), "ok", "p"))
+    }
+}
+
+test "identical Vitest titles in different projects have independent histories and recordings" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let recorder = Recorder { policy: Retention {} }
+        for i in 1..=2 {
+            let id = "run-$i"
+            let batch = sample_recording(id, (10 * i).to_f64(), "passed")?
+            batch[0] = Message.event(id, batch[0].at, r#"{"type":"runStarted","label":"Example","runner":"vitest","cwd":"/a"}"#)?
+            batch[2] = Message.event(id, batch[2].at, r#"{"type":"testBegin","testId":"t","title":"login","titlePath":["login"],"file":"a.ts","project":"web"}"#)?
+            batch.insert(7, Message.event(id, batch[6].at, r#"{"type":"testBegin","testId":"u","title":"login","titlePath":["login"],"file":"a.ts","project":"node"}"#)?)?
+            batch.insert(8, Message.event(id, batch[6].at, r#"{"type":"testEnd","testId":"u","status":"failed"}"#)?)?
+            recorder.save(s, batch)?
+        }
+        assert s.flaky()?.is_empty()
+        assert s.results("a.ts", ["login"], "web")?.len() == 2
+        assert s.results("a.ts", ["login"], "node", 1)?[0][1] == "failed"
+        assert s.prior("a.ts", ["login"], "node", "run-2")?.is_empty()
+        assert s.prior("a.ts", ["login"], "web", "run-2")?[0].run == "run-1"
+        s.db.exec("UPDATE tests SET status='passed' WHERE run_id='run-2' AND project='node'")?
+        assert s.flaky()?[0] == ["login", "a.ts", "1", "1", "node"]
+    }
+}
+
+test "normal cancellation and crash recovery distinguish queued, interrupted and finished tests" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention {} }
+        for id in ["stopped", "crashed"] {
+            let batch: Vec<Message> = []
+            let events: Vec<str> = [
+                r#"{"type":"runStarted","label":"queue","runner":"playwright","cwd":"/app"}"#
+                r#"{"type":"runBegin","totalTests":3}"#
+                r#"{"type":"testQueued","testId":"a","title":"done"}"#
+                r#"{"type":"testQueued","testId":"b","title":"active"}"#
+                r#"{"type":"testQueued","testId":"c","title":"waiting","titlePath":["cart","waiting"],"file":"a.ts","line":7,"project":"web"}"#
+                r#"{"type":"testBegin","testId":"a","title":"done"}"#
+                r#"{"type":"testEnd","testId":"a","status":"passed"}"#
+                r#"{"type":"testBegin","testId":"b","title":"active"}"#
+                r#"{"type":"testQueued","testId":"a","title":"late duplicate"}"#
+                r#"{"type":"runEnd","status":"interrupted"}"#
+            ]
+            for i in 0..events.len() { batch.push(Message.event(id, 100.0 + i.to_f64(), events[i])?) }
+            r.save(s, batch)?
+            assert s.db.scalar("SELECT count(*) FROM tests WHERE run_id=? AND status IS NULL", [id.clone()])? == "2"
+            if id == "stopped" { r.save(s, [Message.event(id, 110.0, r#"{"type":"processExited","code":130}"#)?])? }
+            else { s.recover()? }
+            let row = s.run(id)?
+            assert row.status == "interrupted" && row.total == 3 && row.passed == 1 && row.skipped == 1 && row.failed == 0
+            let cases = s.db.rows("SELECT title,status,started_at,ended_at FROM tests WHERE run_id=? ORDER BY test_id", [id.clone()])?
+            assert cases[0][0] == "done" && cases[0][1] == "passed"
+            assert cases[1][1] == "interrupted" && row_time(cases[1], 2) == 107.0 && row_time(cases[1], 3) == row.end
+            assert cases[2][1] == "skipped" && cases[2][2].is_empty() && row_time(cases[2], 3) == row.end
+            assert s.results("a.ts", ["cart","waiting"], "web")?[0][1] == "skipped"
+            let replay = Replay.load(s, id, 1.0)?
+            assert replay.spans.len() == 2 && replay.spans[1].status == "interrupted" && replay.spans[1].end == row.end
+            let counts = replay.current.counts()
+            assert counts.passed == 1 && counts.skipped == 1 && counts.interrupted == 1 && counts.pending == 0
+        }
+    }
+}
+
+test "watch cycles replace summaries and logs while the timeline keeps earlier results" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention {} }
+        let m = Model {}
+        let events: Vec<str> = [
+            r#"{"type":"runStarted","runner":"vitest","label":"watch","cwd":"/app"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testBegin","testId":"t","title":"before"}"#
+            r#"{"type":"testOutput","testId":"t","text":"old line"}"#
+            r#"{"type":"testEnd","testId":"t","status":"passed"}"#
+            r#"{"type":"testBegin","testId":"removed","title":"deleted"}"#
+            r#"{"type":"testEnd","testId":"removed","status":"passed"}"#
+            r#"{"type":"runEnd","status":"passed"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testQueued","testId":"t","title":"after"}"#
+            r#"{"type":"testBegin","testId":"t","title":"after"}"#
+            r#"{"type":"testOutput","testId":"t","text":"new line"}"#
+            r#"{"type":"testEnd","testId":"t","status":"failed"}"#
+            r#"{"type":"processExited","code":1}"#
+        ]
+        for i in 0..events.len() {
+            let event = Message.event("watch", 10.0 + i.to_f64(), events[i])?
+            m.apply(event)
+            r.save(s, [move event])?
+            if i == 7 { assert m.status == "passed" && m.total == 2 }
+            if i == 8 {
+                assert m.status == "running" && m.total == 0 && m.tests.is_empty()
+                assert s.db.scalar("SELECT count(*) FROM tests")? == "0"
+            }
+        }
+        assert m.status == "failed" && m.tests.len() == 1 && m.test_no("removed").is_none()
+        assert m.tests[0].title == "after" && m.tests[0].earlier.is_empty()
+        m.tests[0].lines.clear()
+        let transcript = Transcript.load(s, "watch", m.tests[0])?
+        assert transcript.lines.len() == 1 && transcript.lines[0].value == "new line"
+        let row = s.run("watch")?
+        assert row.status == "failed" && row.total == 1 && row.failed == 1 && row.passed == 0
+        let replay = Replay.load(s, "watch", 0.007)?
+        assert replay.current.status == "passed" && replay.current.counts().passed == 2
+        replay.current.tests[0].lines.clear()
+        let earlier = Transcript.load(s, "watch", replay.current.tests[0])?
+        assert earlier.lines.len() == 1 && earlier.lines[0].value == "old line"
+        assert !earlier.matches(m.tests[0])
+        replay.player.seek(18.0)
+        replay.sync()
+        assert replay.current.status == "running" && replay.current.tests.is_empty()
+        replay.player.seek(23.0)
+        replay.sync()
+        assert replay.current.counts().failed == 1 && replay.current.total == 1
     }
 }
 

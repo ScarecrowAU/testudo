@@ -12,17 +12,22 @@ priv const LOG_PAGE: u64 = 200
 
 pub struct Transcript {
     id: str = ""
+    first_seq: u64 = 0
     page: u64 = 0
     lines: Vec<Line> = []
 }
 
+pub fn Transcript.matches(log: Transcript, t: Case) -> bool {
+    !log.id.is_empty() && log.id == t.id && log.first_seq == t.first_seq
+}
+
 pub fn Transcript.load(s: Store, run: str, t: Case) -> Transcript needs { SQLite } fails { Error } {
-    if t.lines.len() == t.output_count { return Transcript { id: t.id.clone(), lines: t.lines.clone() } }
-    let log = Transcript { id: t.id.clone() }
+    let log = Transcript { id: t.id.clone(), first_seq: t.first_seq }
+    if t.lines.len() == t.output_count { log.lines = t.lines.clone(); return log }
     let rows = s.db.rows("""
         SELECT seq,at,json FROM events WHERE run_id=?1 AND json_extract(json,'$.type')='testOutput'
-          AND json_extract(json,'$.testId')=?2 ORDER BY seq
-        """, [run.clone(), t.id.clone()])?
+          AND json_extract(json,'$.testId')=?2 AND seq BETWEEN ?3 AND ?4 ORDER BY seq
+        """, [run.clone(), t.id.clone(), "${t.first_seq}", "${t.last_output_seq}"])?
     for row in rows {
         let obj = json(row[2])?
         let source = text(obj, "stream")
@@ -113,7 +118,10 @@ pub fn Replay.load(s: Store, id: str, seconds: f64 = 0.0) -> Replay needs { SQLi
         r.full.apply(message)
         r.messages.push(move message)
     }
-    for span in mut r.spans { span.end = earlier(span.end, end) }
+    for span in mut r.spans {
+        if span.status == "running" && row.status != "running" { span.status = "interrupted" }
+        span.end = earlier(span.end, end)
+    }
     r.lanes = std.num.max(1, lanes.len())
     r.full.status = row.status.clone()
     if row.status != "running" { r.full.finish(end) }
@@ -135,6 +143,19 @@ pub fn Replay.sync(mut r: Replay) {
     if r.player.at >= r.player.end {
         r.current.status = r.full.status.clone()
         if r.full.status != "running" { r.current.finish(r.full.end) }
+    }
+}
+
+// The full model contains only the latest watch cycle. While reading an
+// older log, project the rest of that cycle without moving the playhead.
+// Returning to the grid calls sync() to restore the playhead's exact state.
+pub fn Replay.open_log(mut r: Replay) {
+    r.player.playing = false
+    if r.current.cycle == r.full.cycle { return }
+    while r.cursor < r.messages.len() {
+        if text(r.messages[r.cursor].obj, "type") == "runBegin" { break }
+        r.current.apply(r.messages[r.cursor])
+        r.cursor += 1
     }
 }
 
@@ -216,6 +237,22 @@ pub fn Comparison.position(c: Comparison) -> str {
     "${high + 1 - c.lanes.len()}–$high of ${c.available.len()}"
 }
 
+priv fn playwright_pattern(t: Case) -> str {
+    if !t.grep_title.is_empty() { return "^${regex_literal(t.grep_title)}$" }
+    // Legacy events lack explicit tags. Allow Playwright's tag tokens after
+    // each component while anchoring the full name, including an empty project.
+    let tags = r"(?: @\S+)*"
+    if t.path.is_empty() { return "(?:^| )${regex_literal(t.title)}$tags$" }
+    let pattern = if t.project.is_empty() { "^ " } else { "^" }
+    for i in 0..t.path.len() {
+        if i != 0 { pattern.push(" ") }
+        pattern.push(regex_literal(t.path[i]))
+        pattern.push(tags)
+    }
+    pattern.push("$")
+    pattern
+}
+
 priv fn rerun_args(kind: str, dir: str, t: Case) -> Vec<str> {
     if t.file.is_empty() || t.line == 0 || (kind != "playwright" && kind != "vitest") { return [] }
     let file = if under(dir, t.file) { std.path.relative(dir, t.file) } else { t.file.clone() }
@@ -226,9 +263,15 @@ priv fn rerun_args(kind: str, dir: str, t: Case) -> Vec<str> {
     if kind == "playwright" {
         let prefix = if file.starts_with("/") { "^" } else { "(^|/)" }
         args.push("--repeat-each=1")
+        // Only the /pattern/ form is case-sensitive. A source line can
+        // generate multiple tests whose titles differ only by case.
+        let pattern = playwright_pattern(t).replace("\n", r"\n").replace("\r", r"\r")
+        args.push("--grep=/$pattern/")
         args.push("$prefix${regex_literal(file)}$:${t.line}")
     } else {
         let prefix = if file.starts_with("-") { "./" } else { "" }
+        let name = if t.path.is_empty() { t.title.clone() } else { std.text.join(t.path, " ") }
+        args.push("--testNamePattern=^${regex_literal(name)}$")
         args.push("$prefix$file:${t.line}")
     }
     args

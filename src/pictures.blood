@@ -46,7 +46,7 @@ pub struct Picture {
 priv fn wanted(d: Desktop, m: Model) -> Vec<Wanted> {
     let frames: Vec<Wanted> = []
     if d.project.configuring.is_some() || d.prefs.visible || d.trees || d.picker.is_some() { return frames }
-    if !d.pane.log_file.is_empty() || !d.pane.log_test.is_empty() { return frames }
+    if d.pane.reading_log() { return frames }
     if m.page_no(d.pane.focus.page) is .Some(i) {
         frames.push(Wanted { run: m.id.clone(), page: m.pages[i].id.clone(), at: d.pane.focus.player.at, count: m.pages[i].count })
         for lane in d.pane.focus.compare.lanes {

@@ -7,6 +7,23 @@ import { installVisuals } from './storybook.mjs';
 
 const STATUS = { passed: 'passed', failed: 'failed', skipped: 'skipped', pending: 'skipped' };
 
+function details(testCase) {
+  // A literal " > " in a suite or test name is indistinguishable from the
+  // separator in fullName. The runner matches the actual names joined by spaces.
+  const titlePath = [testCase.name];
+  for (let parent = testCase.parent; parent?.type === 'suite'; parent = parent.parent)
+    titlePath.unshift(parent.name);
+  return {
+    testId: testCase.id,
+    title: testCase.name,
+    titlePath,
+    file: testCase.module.moduleId,
+    line: testCase.location?.line,
+    project: testCase.project?.name || undefined,
+    browserMode: testCase.project?.config?.browser?.enabled,
+  };
+}
+
 export default class TestudoVitestReporter {
   constructor() {
     this.t = connect({ role: 'reporter', runner: 'vitest' });
@@ -31,32 +48,14 @@ export default class TestudoVitestReporter {
   onTestModuleCollected(testModule) {
     for (const testCase of testModule.children.allTests()) {
       if (this.begun.has(testCase.id)) continue;
-      this.t.send({
-        type: 'testQueued',
-        testId: testCase.id,
-        title: testCase.name,
-        titlePath: testCase.fullName.split(' > '),
-        file: testCase.module.moduleId,
-        line: testCase.location?.line,
-        project: testCase.project?.name || undefined,
-        browserMode: testCase.project?.config?.browser?.enabled,
-      });
+      this.t.send({ type: 'testQueued', ...details(testCase) });
     }
   }
 
   onTestCaseReady(testCase) {
     if (this.begun.has(testCase.id)) return;
     this.begun.add(testCase.id);
-    this.t.send({
-      type: 'testBegin',
-      testId: testCase.id,
-      title: testCase.name,
-      titlePath: testCase.fullName.split(' > '),
-      file: testCase.module.moduleId,
-      line: testCase.location?.line,
-      project: testCase.project?.name || undefined,
-      browserMode: testCase.project?.config?.browser?.enabled,
-    });
+    this.t.send({ type: 'testBegin', ...details(testCase) });
   }
 
   onTestCaseResult(testCase) {

@@ -41,12 +41,15 @@ priv fn discard_review(data: str, run: str, artifact: str, last: bool) needs { s
     remove_file(join(frames_folder(data, run), "review-${sanitize(artifact)}.html"))?
 }
 
-priv fn drop_passing(s: Store, run: str) needs { std.sys.Fs, SQLite } fails { Error } {
-    let artifacts = s.db.rows("""
+priv fn passing_reviews(s: Store, run: str) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    s.db.rows("""
         SELECT artifact,v.rowid=max(v.rowid) OVER (PARTITION BY test_id)
         FROM visuals v JOIN tests USING(run_id,test_id) WHERE run_id=? AND status='passed'
         """, [run.clone()])?
-    for a in artifacts { discard_review(s.data, run, a[0], a[1] == "1")? }
+}
+
+priv fn drop_passing(s: Store, run: str) needs { std.sys.Fs, SQLite } fails { Error } {
+    for a in passing_reviews(s, run)? { discard_review(s.data, run, a[0], a[1] == "1")? }
     let pages = s.db.rows("""
         SELECT page_id FROM pages p JOIN runs r ON r.id=p.run_id LEFT JOIN tests t USING(run_id,test_id)
         WHERE p.run_id=? AND (t.status NOT IN ('failed','timedOut','interrupted')
@@ -58,6 +61,7 @@ priv fn drop_passing(s: Store, run: str) needs { std.sys.Fs, SQLite } fails { Er
 priv fn update_counts(db: Database, run: str) needs { SQLite } fails { Error } {
     db.exec("""
         UPDATE runs SET
+          total=max(coalesce(total,0),(SELECT count(*) FROM tests WHERE run_id=?1)),
           passed=(SELECT count(*) FROM tests WHERE run_id=?1 AND status='passed'),
           failed=(SELECT count(*) FROM tests WHERE run_id=?1 AND status IN ('failed','timedOut')),
           skipped=(SELECT count(*) FROM tests WHERE run_id=?1 AND status='skipped')
@@ -74,15 +78,16 @@ priv fn close_page(mut r: Recorder, s: Store, run: str, page: str, at: str) need
         """, [run.clone(), page.clone(), at.clone(), "$count"])?
 }
 
-priv fn finish_run(mut r: Recorder, s: Store, m: Message, at: str) needs { SQLite } fails { Error } {
-    let code = field(m.obj, "code")
-    let status = match r.reported.remove(m.run) ?? "" {
-        "passed" => "passed"
-        "failed" => "failed"
-        "interrupted" => "interrupted"
-        "timedout" => "timedout"
+priv fn final_status(reported: str, event: std.json.Value) -> str {
+    let code = field(event, "code")
+    match reported {
+        "passed" | "failed" | "interrupted" | "timedout" => reported.clone()
         _ => if code.is_null() { "killed" } else if (code.as_u64() ?? 1) == 0 { "passed" } else { "failed" }
     }
+}
+
+priv fn finish_run(mut r: Recorder, s: Store, m: Message, at: str) needs { SQLite } fails { Error } {
+    let status = final_status(r.reported.remove(m.run) ?? "", m.obj)
     for page in s.pages(m.run)? {
         if page[4] == "" { close_page(mut r, s, m.run, page[0], at)? }
     }
@@ -101,13 +106,16 @@ priv fn derive_event(mut r: Recorder, s: Store, m: Message, at: str) needs { SQL
               cwd=json_extract(?2,'$.cwd'),args=coalesce(json_extract(?2,'$.args'),'[]'),started_at=?3 WHERE id=?1
             """, [id, raw, at.clone()])?
         "runBegin" => s.db.exec("UPDATE runs SET total=json_extract(?2,'$.totalTests') WHERE id=?1", [id, raw])?
-        "testBegin" => s.db.exec("""
+        "testQueued" | "testBegin" => s.db.exec("""
             INSERT INTO tests(run_id,test_id,title,title_path,file,line,project,started_at)
             VALUES (?1,json_extract(?2,'$.testId'),json_extract(?2,'$.title'),
                 coalesce(json_extract(?2,'$.titlePath'),'[]'),json_extract(?2,'$.file'),
-                json_extract(?2,'$.line'),json_extract(?2,'$.project'),?3)
+                json_extract(?2,'$.line'),json_extract(?2,'$.project'),
+                CASE WHEN json_extract(?2,'$.type')='testBegin' THEN ?3 END)
             ON CONFLICT(run_id,test_id) DO UPDATE SET
-                status=NULL,error=NULL,duration_ms=NULL,ended_at=NULL,started_at=excluded.started_at
+                status=NULL,error=NULL,duration_ms=NULL,ended_at=NULL,started_at=excluded.started_at,
+                title=excluded.title,title_path=excluded.title_path,file=excluded.file,line=excluded.line,project=excluded.project
+            WHERE excluded.started_at IS NOT NULL
             """, [id, raw, at.clone()])?
         "visualComparison" => s.db.exec("""
             INSERT INTO visuals(run_id,test_id,identity,artifact)
@@ -146,6 +154,7 @@ priv fn append_event(mut r: Recorder, s: Store, m: Message) needs { SQLite, std.
 pub fn Recorder.save(mut r: Recorder, s: Store, batch: Vec<Message>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, SQLite } fails { Error } {
     if batch.is_empty() { return }
     let ended: Vec<str> = []
+    let retired: Vec<(str, str)> = []
     let transaction = false
     errdefer {
         if transaction { s.db.exec("ROLLBACK") catch { Error { message } => warn("Rolling back recording: $message") } }
@@ -160,11 +169,23 @@ pub fn Recorder.save(mut r: Recorder, s: Store, batch: Vec<Message>) needs { std
             r.recordings.insert(move path, move rec)
         } else {
             if !transaction { s.db.exec("BEGIN IMMEDIATE")?; transaction = true }
+            let kind = text(m.obj, "type")
+            // Watch summaries and eligible baselines describe the latest
+            // cycle. Keep earlier failures and all events for replay. Wait
+            // until commit before removing any superseded passing captures.
+            if kind == "runBegin" && r.reported.remove(m.run).is_some() {
+                if r.policy.failed_only {
+                    for a in passing_reviews(s, m.run)? { retired.push((m.run.clone(), a[0].clone())) }
+                }
+                s.db.exec("DELETE FROM tests WHERE run_id=?", [m.run.clone()])?
+                s.db.exec("DELETE FROM visuals WHERE run_id=?", [m.run.clone()])?
+            }
             append_event(mut r, s, m)?
-            if text(m.obj, "type") == "processExited" { ended.push(m.run.clone()) }
+            if kind == "processExited" { ended.push(m.run.clone()) }
         }
     }
     if transaction { s.db.exec("COMMIT")?; transaction = false }
+    for (run, artifact) in retired { discard_review(s.data, run, artifact, false)? }
     if !ended.is_empty() {
         if r.policy.failed_only { for run in ended { drop_passing(s, run)? } }
         let _ = s.prune(r.policy)?

@@ -65,6 +65,7 @@ priv fn tool_output(name: str, args: Vec<str>, secs: u64, dir: str = "", limit: 
     if output.timed_out { fail Error { message: "$name timed out" } }
     if output.status != .Code(0) {
         let problem = std.text.from_utf8_lossy(output.stderr).trim()
+        if problem.is_empty() { fail Error { message: "$name failed (exit code ${exit_code(.Some(output.status))})" } }
         let start = if problem.len() > 2000 { problem.floor_char_boundary(problem.len() - 2000) } else { 0u64 }
         fail Error { message: "$name failed: ${problem[start..problem.len()]}" }
     }
@@ -171,7 +172,8 @@ priv fn unpack(archive: [u8], top: str) -> Bundle fails { Error } {
 }
 
 priv fn verify_release(path: str) needs { std.sys.Env, std.sys.Process } fails { Error } {
-    let _ = tool_output("minisign", ["-V", "-q", "-P", RELEASE_KEY, "-m", path.clone(), "-x", "$path.minisig"], 90)?
+    // Capture normal output: quiet mode also suppresses signature errors.
+    let _ = tool_output("minisign", ["-V", "-P", RELEASE_KEY, "-m", path.clone(), "-x", "$path.minisig"], 90)?
 }
 
 priv fn fetch_release(tag: str) -> Bundle needs { std.sys.Host } fails { Error } {
@@ -266,7 +268,7 @@ pub fn Install.detect() -> Install needs { std.sys.Fs, std.sys.Process } fails {
 }
 
 // A prefix install can span two filesystems. Keep both the staged files
-// and links to the originals on the same volume as their final names.
+// and backups on the same volume as their final names.
 priv struct Replacement { path: str, staged: str, original: str }
 
 priv fn update_dir(parent: str) -> str needs { std.sys.Fs } fails { Error } {
@@ -287,7 +289,15 @@ priv fn stage_update(path: str, backup: str, bytes: [u8], mode: u32) -> Replacem
     if (std.sys.Fs.exists(path) catch { e => fail io_error(e) }) {
         let info = std.sys.Fs.stat(path) catch { e => fail io_error(e) }
         if !(info.kind is .File) { fail Error { message: "Expected a regular file at $path" } }
-        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(backup)) catch { e => fail io_error(e) }
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(backup)) catch {
+            e => {
+                if e.kind is .Exists { fail io_error(e) }
+                // A shared directory may allow replacement but not hard links
+                // to another user's files. copy_file preserves the rwx bits.
+                let copied = std.sys.Fs.copy_file(path, backup) catch { err => fail io_error(err) }
+                if copied != info.len { fail Error { message: "Incomplete backup of $path" } }
+            }
+        }
         original = backup.clone()
     }
     let staged = "$backup.new"

@@ -14,13 +14,13 @@ test "old runs use startup defaults; recorded empty argv and option boundaries s
         m.dir = dir.clone()
         let (_, empty, _) = rerun_target(m, project, "")?
         assert empty.is_empty()
-        model_event(mut m, 2.0, r#"{"type":"testBegin","testId":"t","file":"checkout.ts","line":42,"project":"desktop"}"#)?
+        model_event(mut m, 2.0, r#"{"type":"testBegin","testId":"t","title":"buy","file":"checkout.ts","line":42,"project":"desktop","grepTitle":"desktop checkout.ts buy @shop"}"#)?
         model_event(mut m, 3.0, r#"{"type":"pageOpened","testId":"t","pageId":"p"}"#)?
         m.user = .Some(["--workers=2", "--project", "mobile", "cart.ts", "--project=desktop", "--trace", "on",
             "-g", "@shop", "--update-snapshots", "none", "--repeat-each=3", "--", "shipping.ts"])
         let (_, single, selected) = rerun_target(m, project, "t")?
         assert single == ["--workers=2", "--trace", "on", "--update-snapshots", "none", "--project=desktop",
-            "--repeat-each=1", r"(^|/)checkout\.ts$:42"]
+            "--repeat-each=1", r"--grep=/^desktop checkout\.ts buy @shop$/", r"(^|/)checkout\.ts$:42"]
         assert selected == "t"
     }
 }
@@ -324,6 +324,91 @@ test "long test logs load all recorded output on demand, including before retrie
         assert d.pane.transcript.lines.is_empty() && d.model().tests[0].lines.len() == 1
         let _ = store.delete(["r"])?
         assert (try Transcript.load(store, "r", d.history.player.full.tests[0])).is_err()
+    }
+}
+
+test "reading the complete log at an earlier watch cycle never selects the next case with the same ID" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let recorder = Recorder { policy: Retention {} }
+        let batch: Vec<Message> = []
+        let events: Vec<str> = [
+            r#"{"type":"runStarted","runner":"vitest","label":"watch","cwd":"/app"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testBegin","testId":"t","title":"first"}"#
+            r#"{"type":"testOutput","testId":"t","text":"before edit"}"#
+            r#"{"type":"testEnd","testId":"t","status":"failed"}"#
+            r#"{"type":"runEnd","status":"failed"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testBegin","testId":"t","title":"second"}"#
+            r#"{"type":"testOutput","testId":"t","text":"after edit"}"#
+            r#"{"type":"testEnd","testId":"t","status":"passed"}"#
+            r#"{"type":"runEnd","status":"passed"}"#
+            r#"{"type":"processExited","code":0}"#
+        ]
+        for i in 0..events.len() { batch.push(Message.event("watch", 100.0 + i.to_f64(), events[i])?) }
+        recorder.save(s, batch.slice(0, 6))?
+        let d = Desktop {}
+        d.load(s, "watch", 0.002)?
+        d.open_log("t", "")
+        assert d.model().tests[0].status == "failed"
+        recorder.save(s, batch.slice(6, batch.len()))?
+        d.refresh_history(s)?
+        assert d.model().tests[0].title == "first" && d.model().tests[0].lines[0].value == "before edit"
+        d.back()
+        assert d.history.player.player.at == 102.0 && d.model().tests[0].lines.is_empty()
+        d.open_log("t", "")
+        assert d.model().tests[0].title == "first" && d.model().tests[0].status == "failed"
+        d.back()
+        d.history.player.player.seek(107.0)
+        d.history.player.sync()
+        d.open_log("t", "")
+        assert d.model().tests[0].title == "second" && d.model().tests[0].lines[0].value == "after edit"
+    }
+}
+
+test "refreshing an open recording picks up new events and frames without moving the playhead or focus" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let writer = Store.open(tmp.path())?
+        defer writer.close()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        let recorder = Recorder { policy: Retention {} }
+        let batch = sample_recording("growing", 100.0, "passed")?
+        recorder.save(writer, batch.slice(0, 4))?
+        let d = Desktop { now: 110.0 }
+        d.load(store, "growing", 0.002)?
+        d.history.player.player.speed = 1.5
+        d.history.player.player.playing = true
+        assert d.history.player.player.end == 103.0
+        recorder.save(writer, batch.slice(4, 6))?
+        d.handle(.Refresh, store, mut runs, mut helpers)?
+        assert d.history.player.player.at == 102.0 && d.history.player.player.end == 105.0
+        assert d.history.player.player.playing && d.history.player.player.speed == 1.5
+        assert d.history.player.full.pages[0].closed == 105.0 && d.history.player.current.pages.is_empty()
+        d.open("p")?
+        d.pane.focus.player.seek(104.0)
+        d.pane.focus.table.tab = "Network"
+        d.pictures.push(Picture { run: "growing", page: "p", recording: Recording { path: "p" }, attempted: true })
+        recorder.save(writer, batch.slice(6, batch.len()))?
+        d.refresh_history(store)?
+        d.advance(0.0, false)
+        assert d.model().status == "passed" && d.history.player.player.end == 108.0
+        assert d.history.player.spans[0].status == "passed" && d.history.player.current.tests[0].status == "running"
+        assert d.pane.focus.page == "p" && d.pane.focus.player.at == 104.0 && d.pane.focus.table.tab == "Network"
+        assert !d.pictures[0].attempted
+        let _ = writer.delete(["growing"])?
+        d.refresh_history(store)?
+        assert d.pane.focus.page.is_empty() && d.history.player.full.id.is_empty()
     }
 }
 

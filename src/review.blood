@@ -77,15 +77,24 @@ priv fn report(store: Store, run: str, artifacts: Vec<Artifact>, template: str =
     file
 }
 
-priv fn visual_groups(store: Store, run: str) -> Map<str, Vec<Artifact>> needs { SQLite } fails { Error } {
-    let groups: Map<str, Vec<Artifact>> = Map.new()
+priv struct VisualGroup { test_id: str, items: Vec<Artifact> = [] }
+
+// Retries in one cycle share a review. A later watch cycle can reuse the
+// test ID and have a different reference or a different retention outcome.
+priv fn visual_groups(store: Store, run: str) -> Vec<VisualGroup> needs { SQLite } fails { Error } {
+    let groups: Vec<VisualGroup> = []
+    let indices: Map<str, u64> = Map.new()
     for row in store.db.rows("""
-        SELECT json_extract(json,'$.testId'),json_extract(json,'$.artifact'),json_extract(json,'$.summary')
-        FROM events WHERE run_id=? AND json_extract(json,'$.type')='visualComparison' ORDER BY seq
+        SELECT json_extract(json,'$.type'),json_extract(json,'$.testId'),json_extract(json,'$.artifact'),json_extract(json,'$.summary')
+        FROM events WHERE run_id=? AND json_extract(json,'$.type') IN ('runBegin','visualComparison') ORDER BY seq
         """, [run.clone()])? {
-        let group = groups.remove(row[0]) ?? []
-        group.push(Artifact { id: row[1].clone(), summary: row[2].clone() })
-        groups.insert(row[0].clone(), move group)
+        if row[0] == "runBegin" { indices.clear(); continue }
+        let index = indices.get(row[1]) ?? groups.len()
+        if index == groups.len() {
+            indices.insert(row[1].clone(), index)
+            groups.push(VisualGroup { test_id: row[1].clone() })
+        }
+        groups[index].items.push(Artifact { id: row[2].clone(), summary: row[3].clone() })
     }
     groups
 }

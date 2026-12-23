@@ -145,8 +145,9 @@ pub fn Store.recover(s: Store) needs { SQLite, std.sys.Process, Posix } fails { 
 
 pub fn Store.interrupt_unfinished(s: Store, run: str) needs { SQLite } fails { Error } {
     s.db.exec("""
-        UPDATE tests SET status='interrupted', ended_at=(SELECT ended_at FROM runs WHERE id=?1)
-        WHERE run_id=?1 AND status IS NULL
+        UPDATE tests SET status=CASE WHEN tests.started_at IS NULL THEN 'skipped' ELSE 'interrupted' END,
+            ended_at=r.ended_at, duration_ms=max(0,r.ended_at-tests.started_at)
+        FROM runs r WHERE r.id=?1 AND tests.run_id=r.id AND tests.status IS NULL
         """, [run.clone()])?
 }
 
@@ -185,28 +186,33 @@ pub fn Store.pages(s: Store, run: str) -> Vec<Vec<str>> needs { SQLite } fails {
 
 pub fn Store.flaky(s: Store, limit: u64 = 50) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
     s.db.rows("""
-        SELECT t.title,t.file,sum(t.status='passed') AS passes,sum(t.status IN ('failed','timedOut')) AS failures
+        SELECT t.title,t.file,sum(t.status='passed') AS passes,sum(t.status IN ('failed','timedOut')) AS failures,
+               coalesce(t.project,'') AS project_name
         FROM tests t JOIN (SELECT id FROM runs ORDER BY started_at DESC LIMIT ?1) r ON r.id=t.run_id
-        GROUP BY t.file,t.title_path HAVING passes>0 AND failures>0 ORDER BY failures DESC,t.title
+        GROUP BY t.file,t.title_path,project_name HAVING passes>0 AND failures>0 ORDER BY failures DESC,t.title,project_name
         """, ["$limit"])?
 }
 
-pub fn Store.results(s: Store, file: str, titles: Vec<str>, limit: u64 = 30) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+// Vitest reports the project separately from the title path. Older adapters
+// used both NULL and the empty string for an unnamed project.
+pub fn Store.results(s: Store, file: str, titles: Vec<str>, project: str, limit: u64 = 30) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
     s.db.rows("""
-        SELECT run_id,status,duration_ms,started_at FROM tests WHERE file=?1 AND title_path=?2
-        ORDER BY started_at DESC LIMIT ?3
-        """, [file.clone(), std.json.encode(titles), "$limit"])?
+        SELECT run_id,t.status,duration_ms,t.started_at FROM tests t JOIN runs r ON r.id=t.run_id
+        WHERE file=?1 AND title_path=?2 AND coalesce(project,'')=?3
+        ORDER BY r.started_at DESC,t.started_at DESC LIMIT ?4
+        """, [file.clone(), std.json.encode(titles), project.clone(), "$limit"])?
 }
 
-pub fn Store.prior(s: Store, file: str, titles: Vec<str>, exclude: str, limit: u64 = 50) -> Vec<PriorPage>
+pub fn Store.prior(s: Store, file: str, titles: Vec<str>, project: str, exclude: str, limit: u64 = 50) -> Vec<PriorPage>
     needs { SQLite, std.sys.Fs } fails { Error } {
     let rows = s.db.rows("""
         SELECT t.run_id,p.page_id,r.started_at,t.status,t.duration_ms,max(p.opened_at),p.closed_at,t.test_id
         FROM tests t JOIN runs r ON r.id=t.run_id JOIN pages p USING(run_id,test_id)
-        WHERE t.file=?1 AND t.title_path=?2 AND t.run_id!=?3 AND p.frames>0 AND p.opened_at IS NOT NULL
-          AND r.started_at < coalesce((SELECT started_at FROM runs WHERE id=?3),1.0e16)
+        WHERE t.file=?1 AND t.title_path=?2 AND coalesce(t.project,'')=?3
+          AND t.run_id!=?4 AND p.frames>0 AND p.opened_at IS NOT NULL
+          AND r.started_at < coalesce((SELECT started_at FROM runs WHERE id=?4),1.0e16)
         GROUP BY t.run_id ORDER BY r.started_at DESC
-        """, [file.clone(), std.json.encode(titles), exclude.clone()])?
+        """, [file.clone(), std.json.encode(titles), project.clone(), exclude.clone()])?
     let result: Vec<PriorPage> = []
     for row in rows {
         if result.len() >= limit { break }

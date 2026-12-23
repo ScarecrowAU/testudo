@@ -29,6 +29,7 @@ pub struct Case {
     id: str
     title: str
     path: Vec<str> = []
+    grep_title: str = ""
     file: str = ""
     line: u64 = 0
     project: str = ""
@@ -44,6 +45,8 @@ pub struct Case {
     visuals: Vec<Artifact> = []
     lines: Vec<Line> = []
     output_count: u64 = 0
+    first_seq: u64 = 0
+    last_output_seq: u64 = 0
 }
 
 pub struct Request {
@@ -87,6 +90,7 @@ pub struct Model {
     start: f64 = 0.0
     end: f64 = 0.0
     status: str = "running"
+    cycle: u64 = 0
     total: u64 = 0
     tests: Vec<Case> = []
     pages: Vec<Page> = []
@@ -215,6 +219,7 @@ priv fn apply_case(mut t: Case, event: Message, kind: str, seq: u64) {
             t.note = text(event.obj, "note")
         }
         "testOutput" => {
+            t.last_output_seq = seq
             let source = text(event.obj, "stream")
             for value in text(event.obj, "text").lines() {
                 t.output_count += 1
@@ -273,8 +278,10 @@ pub fn Model.apply(mut m: Model, event: Message) {
             m.tests.push(Case {
                 id: id.clone(), title: text(event.obj, "title"), path: string_list(field(event.obj, "titlePath")) ?? []
                 file: text(event.obj, "file"), line: uint(event.obj, "line"), project: text(event.obj, "project")
-                browser_mode: flag(event.obj, "browserMode")
+                grep_title: text(event.obj, "grepTitle"), browser_mode: flag(event.obj, "browserMode"), first_seq: seq
             })
+            // Vitest discovers the total one module at a time.
+            m.total = std.num.max(m.total, m.tests.len())
         }
         if m.test_no(id) is .Some(i) { apply_case(mut m.tests[i], event, kind, seq) }
         return
@@ -290,10 +297,19 @@ pub fn Model.apply(mut m: Model, event: Message) {
             m.start = at
             m.user = (try string_list(field(event.obj, "userArgs"))).ok()
         }
-        "runBegin" => m.total = uint(event.obj, "totalTests")
+        "runBegin" => {
+            if m.status != "running" {
+                // A new watch cycle may reuse IDs for different tests.
+                m.tests.clear()
+                m.test_index.clear()
+            }
+            m.status = "running"
+            m.cycle = seq
+            m.total = uint(event.obj, "totalTests")
+        }
         "runEnd" => m.status = text(event.obj, "status", "failed")
         "processExited" => {
-            if m.status == "running" { m.status = if uint(event.obj, "code", 1) == 0 { "passed" } else { "failed" } }
+            m.status = final_status(m.status, event.obj)
             m.finish(at)
         }
         "stdio" => {
@@ -316,6 +332,7 @@ pub struct Counts {
     passed: u64 = 0
     failed: u64 = 0
     skipped: u64 = 0
+    interrupted: u64 = 0
 }
 
 pub fn Model.counts(m: Model) -> Counts {
@@ -326,7 +343,9 @@ pub fn Model.counts(m: Model) -> Counts {
             "pending" => totals.pending += 1
             "passed" => totals.passed += 1
             "failed" | "timedOut" => totals.failed += 1
-            _ => totals.skipped += 1
+            "skipped" => totals.skipped += 1
+            "interrupted" => totals.interrupted += 1
+            _ => ()
         }
     }
     totals

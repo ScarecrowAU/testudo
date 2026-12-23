@@ -126,7 +126,7 @@ priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, mut helpers: H
             if !runs.batch.is_empty() { dirty = true }
             runs.batch.clear()
             if !completed.is_empty() && d.replay {
-                d.history.refresh(store) catch { Error { message } => d.message = message }
+                d.refresh_history(store) catch { Error { message } => d.message = message }
             }
         }
         if runs.record && runs.recorder.problem != reported {

@@ -32,7 +32,7 @@ pub enum Action {
     RerunTest(str)
     OpenTest { run: str, id: str }
     Transcript { id: str, page: u64 }
-    Visual { run: str, id: str }
+    Visual { run: str, artifact: str }
     Export { run: str, page: str }
     Exports
     Tile(u64)
@@ -138,7 +138,7 @@ pub struct Desktop {
 
 pub fn Desktop.model(d: Desktop) -> view Model from { d } {
     if d.replay {
-        if !d.pane.focus.page.is_empty() || !d.pane.log_file.is_empty() || !d.pane.log_test.is_empty() {
+        if !d.pane.focus.page.is_empty() || (d.pane.reading_log() && d.history.player.current.cycle == d.history.player.full.cycle) {
             return d.history.player.full
         }
         return d.history.player.current
@@ -189,12 +189,27 @@ pub fn Desktop.scan(mut d: Desktop, mut runs: Runs, keep_tree: bool = true) need
 }
 
 pub fn Desktop.load(mut d: Desktop, store: Store, id: str, seconds: f64 = 0.0) needs { SQLite } fails { Error } {
-    d.history.refresh(store)?
+    d.history.refresh_list(store)?
     d.history.player = Replay.load(store, id, seconds)?
     d.switch(true)
     d.pane.select()
     d.pane.blocks.clear()
     d.history.show_flaky = false
+}
+
+pub fn Desktop.refresh_history(mut d: Desktop, store: Store) needs { SQLite } fails { Error } {
+    let id = d.history.player.full.id.clone()
+    let active = d.history.player.full.end == 0.0
+    d.history.refresh(store)?
+    if id.is_empty() { return }
+    if d.history.player.full.id.is_empty() {
+        if d.replay { d.pane.select() } else { d.other.select() }
+    } else if active {
+        let reading = if d.replay { d.pane.reading_log() } else { d.other.reading_log() }
+        if reading { d.history.player.open_log() }
+        // Frame files advance independently of the SQLite event log.
+        for pic in mut d.pictures { if pic.run == id { pic.attempted = false } }
+    }
 }
 
 pub fn Desktop.open(mut d: Desktop, page: str) fails { Error } {
@@ -219,6 +234,7 @@ pub fn Desktop.back(mut d: Desktop) {
     if !d.prefs.deleting.is_empty() { d.prefs.deleting.clear(); return }
     if d.prefs.visible { d.prefs.visible = false; return }
     if d.project.configuring.is_some() { d.project.configuring = .None; return }
+    if d.replay { d.history.player.sync() }
     d.pane.clear()
 }
 
@@ -436,10 +452,13 @@ pub fn Desktop.edit(mut d: Desktop, name: str, value: str) fails { Error } {
     }
 }
 
-priv fn show_visual(store: Store, run: str, id: str) needs { std.sys.Host, SQLite } fails { Error } {
-    let groups = visual_groups(store, run)?
-    let .Some(items) = groups.get_view(id) else { fail Error { message: "No retained captures for this test." } }
-    open_external(report(store, run, items)?)?
+priv fn show_visual(store: Store, run: str, artifact: str) needs { std.sys.Host, SQLite } fails { Error } {
+    for group in visual_groups(store, run)? {
+        for item in group.items {
+            if item.id == artifact { open_external(report(store, run, group.items)?)?; return }
+        }
+    }
+    fail Error { message: "No retained captures for this test." }
 }
 
 pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut runs: Runs, mut helpers: Helpers)
@@ -452,7 +471,7 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
         .Switch(history) => {
             if history && !d.storage_error.is_empty() { return }
             d.switch(history)
-            if history { d.history.refresh(store)? }
+            if history { d.refresh_history(store)? }
         }
         .Scan => d.scan(mut runs)?
         .Edit { name, value } => d.edit(name, value)?
@@ -517,7 +536,7 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
             }
             let key = "$run/$id"
             if d.pane.expanded.remove(key).is_none() {
-                let statuses = recent_results(store, d.run(run), id)?
+                let statuses = recent_results(store, d.model(), id)?
                 d.pane.expanded.insert(key, move statuses)
             }
             let page = page_for_test(d.model(), id)
@@ -526,14 +545,14 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
         }
         .Transcript { id, page } => {
             if id.is_empty() { d.pane.transcript = Transcript {} }
-            else if d.pane.transcript.id == id { d.pane.transcript.page = page }
             else if d.model().test_no(id) is .Some(i) {
-                d.pane.transcript = Transcript.load(store, d.model().id, d.model().tests[i])?
+                if d.pane.transcript.matches(d.model().tests[i]) { d.pane.transcript.page = page }
+                else { d.pane.transcript = Transcript.load(store, d.model().id, d.model().tests[i])? }
             }
         }
-        .Visual { run, id } => {
+        .Visual { run, artifact } => {
             if d.reviewing { return }
-            helpers.background(d.exe, .Review, [d.data.clone(), run, id])?
+            helpers.background(d.exe, .Review, [d.data.clone(), run, artifact])?
             d.reviewing = true
         }
         .Export { run, page } => {
@@ -560,7 +579,7 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
             }
         }
         .GridPage(i) => d.pane.grid_page = i
-        .Refresh => d.history.refresh(store)?
+        .Refresh => d.refresh_history(store)?
         .Flaky => d.history.show_flaky = !d.history.show_flaky
         .Replay(id) => d.load(store, id)?
         .Player(cmd) => d.transport(store, cmd)?
@@ -579,7 +598,7 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
 
 pub fn Desktop.open_log(mut d: Desktop, id: str, file: str) {
     d.pane.clear()
-    if d.replay { d.history.player.player.playing = false }
+    if d.replay { d.history.player.open_log() }
     d.pane.log_test = id.clone()
     d.pane.log_file = file.clone()
 }
@@ -633,15 +652,11 @@ pub fn Desktop.preferences(mut d: Desktop, cmd: Preference, store: Store, runs: 
         .Cancel => d.prefs.deleting.clear()
         .Delete => {
             let report = store.delete(d.prefs.deleting)?
-            if d.prefs.deleting.contains(d.history.player.full.id) {
-                d.history.player = Replay {}
-                if d.replay { d.pane.select() } else { d.other.select() }
-            }
             d.prefs.deleting.clear()
             d.prefs.runs = store.finished()?.len()
             d.prefs.bytes = directory_size(join(d.data, "runs"))
             d.message = "Deleted ${report.runs} runs and freed ${decimal(report.bytes.to_f64() / 1048576.0)} MB."
-            d.history.refresh(store)?
+            d.refresh_history(store)?
         }
         .Auto => d.prefs.draft.check_updates = !d.prefs.draft.check_updates
         .Channel(channel) => d.prefs.draft.update_channel = channel.clone()

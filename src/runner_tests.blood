@@ -1,5 +1,95 @@
 namespace testudo
 
+test "run IDs separate simultaneous processes without changing the timestamp and numeric suffix" {
+    assert run_id(1000, 123, 11) == "1000-000000012311"
+    assert run_id(1000, 123, 11) != run_id(1000, 1231, 1)
+    assert run_id(1000, 4294967295, 5) == "1000-42949672955"
+}
+
+priv fn recorded_suite(mut runs: Runs, s: Store, suite: Suite, args: Vec<str>, selected: str = "") -> Model
+    needs { std.sys.Host, SQLite, Posix } fails { Error } {
+    let id = runs.start(suite, args, Settings {}, selected)?
+    let deadline = now_ms() + 20000
+    while !runs.jobs.is_empty_linear() {
+        if now_ms() > deadline { fail Error { message: "${suite.kind} timed out" } }
+        for done in runs.advance(s)? {
+            if done.code != 0 {
+                for event in s.events(id)? {
+                    let line = text(json(event[1])?, "line")
+                    if !line.is_empty() { warn(line) }
+                }
+                fail Error { message: "${suite.kind} exited with ${done.code}" }
+            }
+        }
+        runs.batch.clear()
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    Replay.load(s, id)?.full
+}
+
+// CI supplies Acme Shop's locked runners after npm ci. Ordinary unit tests
+// can still run with just Blood and the system libraries.
+test "same-line reruns select one tagged Playwright loop case and one Vitest each case" {
+    let name = "case [1] (é) / $?"
+    let titles: Vec<str> = [name.clone(), "CASE [1] (é) / $?", "$name @other"]
+    let t = Case {
+        id: "a", title: name.clone(), path: ["outer > inner", name.clone()]
+        project: "server", file: "/test/cart.test.mjs", line: 3
+    }
+    assert rerun_args("vitest", "/test", t) == [
+        "--project=server", r"--testNamePattern=^outer > inner case \[1\] \(é\) / \$\?$", "cart.test.mjs:3"
+    ]
+    t.project = "Desk top"
+    t.file = "/test/cart.spec.mjs"
+    t.grep_title = "Desk top cart.spec.mjs outer > inner @group $name @extra"
+    assert rerun_args("playwright", "/test", t) == [
+        "--project=Desk top", "--repeat-each=1", r"--grep=/^Desk top cart\.spec\.mjs outer > inner @group case \[1\] \(é\) / \$\? @extra$/", r"(^|/)cart\.spec\.mjs$:3"
+    ]
+    provide { std.sys.Host, SQLite, Posix } {
+        let .Some(modules) = std.sys.Env.var("TESTUDO_RERUN_MODULES") else { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.symlink(std.sys.Fs.resolve(modules)?, join(dir, "node_modules"))?
+        fixture(dir, "package.json", r#"{"type":"module","private":true}"#)?
+        fixture(dir, "playwright.config.mjs", "export default {testMatch:'**/*.spec.mjs', workers:1, projects:[{name:'Desk top'}]}")?
+        fixture(dir, "vitest.config.mjs", "export default {test:{name:'server',include:['*.test.mjs']}}")?
+        let names = std.json.encode(titles)
+        fixture(dir, "cart.spec.mjs", """
+            import {test} from '@playwright/test'
+            test.describe('outer > inner', {tag:'@group'}, () => {
+              for (const title of $names) test(title, {tag:'@extra'}, () => {})
+            })
+            """)?
+        fixture(dir, "cart.test.mjs", """
+            import {describe,test} from 'vitest'
+            describe('outer > inner', () => {
+              test.each($names)('%s', () => {})
+            })
+            """)?
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", std.sys.Fs.resolve("adapters/js")?)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let store = Store.open(dir)?
+            defer store.close()
+            let runs = Runs.new(dir)
+            defer runs.close()
+            runs.recorder.policy = Retention {}
+            let project = ProjectView { suites: discover(dir) }
+            assert project.suites.len() == 2
+            for suite in project.suites {
+                let original = recorded_suite(mut runs, store, suite, [])?
+                assert original.counts().passed == 3
+                let chosen = for item in original.tests { if item.title == name { break item.id.clone() } } else { "" }
+                assert !chosen.is_empty()
+                let (target, args, id) = rerun_target(original, project, chosen)?
+                let rerun = recorded_suite(mut runs, store, target, args, id)?
+                let .Some(i) = rerun.test_no(chosen) else { fail Error { message: "Selected test missing from ${suite.kind} rerun" } }
+                assert rerun.counts().passed == 1 && rerun.tests[i].status == "passed"
+            }
+        }
+    }
+}
+
 test "runner captures both streams, partial lines and exact exit codes across simultaneous jobs" {
     provide { std.sys.Host, SQLite, Posix } {
         let tmp = std.r#test.TempDir.new()?

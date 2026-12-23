@@ -59,7 +59,7 @@ test "retry pages and comparisons use the result and steps of the recorded attem
         assert m.page_status(m.pages[0]) == "failed" && grid_tiles(m, 110.0, true).len() == 1
         assert traces(m, .Some(0), Table { tab: "Steps" }).rows[0].message == "Click"
         let focus = Focus.open(m.pages[0], 104.0, false)
-        focus.compare.available = store.prior("a.ts", ["account", "login"], "next")?
+        focus.compare.available = store.prior("a.ts", ["account", "login"], "", "next")?
         focus.compare.show(store, 0, 1)?
         focus.advance(m, 110.0, 0.0)
         let lane = focus.compare.lanes[0]
@@ -92,7 +92,7 @@ test "comparison holds five earlier runs at most and numbers the oldest one firs
         defer s.close()
         let r = Recorder { policy: Retention {} }
         for i in 0..8 { r.save(s, sample_recording("run-$i", (i * 10).to_f64(), "passed")?)? }
-        let c = Comparison { available: s.prior("a.ts", ["account", "login"], "run-7")? }
+        let c = Comparison { available: s.prior("a.ts", ["account", "login"], "", "run-7")? }
         c.show(s, 0, 20)?
         assert c.position() == "3–7 of 7" && c.lanes[0].info.run == "run-6"
         c.show(s, 6, 3)?

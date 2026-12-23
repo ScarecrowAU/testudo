@@ -46,11 +46,17 @@ priv fn output_lines(mut batch: Vec<Message>, run: str, stream: str, mut bytes: 
     if start > 0 { bytes.consume(start) }
 }
 
+// Keep the timestamp-digits format used by existing scripts. A fixed-width
+// PID keeps process 123 / job 11 distinct from process 1231 / job 1.
+priv fn run_id(ms: u64, pid: u32, seq: u64) -> str {
+    let digits = "$pid"
+    let zeros = "0000000000"
+    "$ms-${zeros[digits.len()..10]}$digits$seq"
+}
+
 pub fn Job.start(s: Suite, user: Vec<str>, selected: str, settings: Settings, data: str, record: bool, seq: u64, mut batch: Vec<Message>) -> Job
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio, SQLite, Posix } fails { Error } {
-    // Include the process number so two Testudo instances starting in the
-    // same millisecond cannot select the same history directory.
-    let id = "${wall_ms()}-${std.sys.Process.pid()}${seq}"
+    let id = run_id(wall_ms(), std.sys.Process.pid(), seq)
     let socket = Ingest.bind(id)?
     errdefer socket.close()
     let adapters = run_adapters(s.kind, adapters_dir()?, socket.scratch)?

@@ -245,7 +245,8 @@ priv fn comparison_for(store: Store, m: Model, page: str, n: u64, by_step: bool)
     needs { std.sys.Fs, SQLite } fails { Error } {
     let .Some(i) = m.page_no(page) else { fail Error { message: "No page selected." } }
     let .Some(j) = m.test_no(m.pages[i].test_id) else { fail Error { message: "This page has no associated test." } }
-    let available = store.prior(m.tests[j].file, m.tests[j].path, m.id)?
+    let t = m.tests[j]
+    let available = store.prior(t.file, t.path, t.project, m.id)?
     if available.is_empty() { fail Error { message: "No other recordings for this test." } }
     let c = Comparison { available, by_step }
     c.show(store, 0, n)?
@@ -275,6 +276,8 @@ pub fn Pane.clear(mut p: Pane) {
     p.follow_run = ""
 }
 
+pub fn Pane.reading_log(p: Pane) -> bool { !p.log_file.is_empty() || !p.log_test.is_empty() }
+
 pub fn Pane.select(mut p: Pane) {
     p.clear()
     p.grid_page = 0
@@ -298,9 +301,26 @@ pub struct History {
     player: Replay = Replay {}
 }
 
-pub fn History.refresh(mut h: History, store: Store) needs { SQLite } fails { Error } {
+pub fn History.refresh_list(mut h: History, store: Store) needs { SQLite } fails { Error } {
     h.rows = store.runs()?
     h.flaky = store.flaky()?
+}
+
+pub fn History.refresh(mut h: History, store: Store) needs { SQLite } fails { Error } {
+    h.refresh_list(store)?
+    let id = h.player.full.id.clone()
+    if id.is_empty() { return }
+    // The selected row may have been pruned, or fallen outside the recent
+    // list. Only a recording that was still open can have grown.
+    if store.runs(1, id)?.is_empty() { h.player = Replay {}; return }
+    if h.player.full.end != 0.0 { return }
+    let old = h.player.player
+    let fresh = Replay.load(store, id)?
+    fresh.player.seek(old.at)
+    fresh.player.speed = old.speed
+    fresh.player.playing = old.playing
+    fresh.sync()
+    h.player = move fresh
 }
 
 pub fn History.stats(h: History) -> (u64, u64) {

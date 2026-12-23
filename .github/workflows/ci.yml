@@ -166,6 +166,13 @@ jobs:
           "$bin/testudo" . --replay "$run" --at 3 --screenshot "$RUNNER_TEMP/history.png"
           test -s "$RUNNER_TEMP/history.png"
 
+      - name: Rerun individual parameterized Playwright and Vitest cases
+        if: runner.os == 'Linux' && github.ref_type != 'tag'
+        env:
+          TESTUDO_RERUN_MODULES: examples/acme-shop/node_modules
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: scripts/blood test -k 'same-line reruns' --timeout 90
+
       - name: Compare Storybook renders and inspect the review in Chromium
         if: runner.os == 'Linux' && github.ref_type != 'tag'
         working-directory: examples/storybook-demo

@@ -61,7 +61,9 @@ make lint   # Blood type, ownership and lint checks
 make build  # both release entry points
 ```
 
-CI tests the locked dependencies and stages an install on Ubuntu and macOS. On Linux it runs the Playwright and Vitest suites, replays a recording, and verifies Storybook comparisons and the review controls in Chromium. To test the embedded release key locally, set `TESTUDO_SIGNED_ARCHIVE` to a published archive with its `.minisig` file alongside it and run `make test` with `minisign` on `PATH`.
+CI tests the locked dependencies and stages an install on Ubuntu and macOS. On Linux it runs the Playwright and Vitest suites, replays a recording, and verifies Storybook comparisons and the review controls in Chromium. To exercise single-test reruns locally after installing Acme Shop's dependencies, run `TESTUDO_RERUN_MODULES=examples/acme-shop/node_modules BLOOD_NO_VERDICT_CACHE=1 scripts/blood test -k 'same-line reruns' --timeout 90`.
+
+To test the embedded release key locally, set `TESTUDO_SIGNED_ARCHIVE` to a published archive with its `.minisig` file alongside it and run `make test` with `minisign` on `PATH`.
 
 For changes to recording, adapters or the UI, also run a real suite through Testudo, from an example project or your own, and check the result in the live view and in History. Include a screenshot or short recording for UI changes.
 

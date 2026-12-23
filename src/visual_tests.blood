@@ -8,12 +8,16 @@ priv fn capture_for(key: str, attempt: u64 = 1) -> std.json.Value fails { Error 
         """)?
 }
 
+priv fn capture_event(id: str, at: f64, v: Verdict) -> Message fails { Error } {
+    let raw = "{\"type\":\"visualComparison\",\"testId\":\"t\",\"artifact\":${obj_string(v.artifact)},\"identity\":${obj_string(v.identity)},\"summary\":${obj_string(v.summary)}}"
+    Message.event(id, at, raw)?
+}
+
 priv fn save_capture(s: Store, id: str, start: f64, v: Verdict, failed_only: bool = false)
     needs { SQLite, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
     let r = Recorder { policy: Retention { failed_only } }
     let batch = sample_recording(id, start, if v.passed { "passed" } else { "failed" })?
-    let raw = "{\"type\":\"visualComparison\",\"testId\":\"t\",\"artifact\":${obj_string(v.artifact)},\"identity\":${obj_string(v.identity)},\"summary\":${obj_string(v.summary)}}"
-    batch.insert(6, Message.event(id, start + 5.5, raw)?) catch { _ => fail Error { message: "missing sample" } }
+    batch.insert(6, capture_event(id, start + 5.5, v)?) catch { _ => fail Error { message: "missing sample" } }
     r.save(s, batch)?
 }
 
@@ -32,7 +36,7 @@ test "lossless review, stable retries, expired references and original verdict s
         let b = evaluate(data, "20-1", data, true, capture_for("two")?, red, blue)?
         assert !b.passed && b.summary.contains("Pass (within tolerance)") && b.summary.contains("Run 10-1: Fail")
         save_capture(s, "20-1", 20.0, b)?
-        let group = visual_groups(s, "20-1")?.get("t")?
+        let group = visual_groups(s, "20-1")?[0].items.clone()
         let html = report(s, "20-1", group, "/*CAPTURES*/")?
         let content = read_text(html)?
         assert !content.contains("</script>") && content.contains("\\u003c/script>")
@@ -66,7 +70,42 @@ test "failed-only retention saves only the passing baseline and no-record report
         assert !exists(visual_folder(data, "10-1", a.artifact))
         let b = evaluate(data, "20-1", data, false, capture_for("two")?, img, img)?
         assert b.passed && b.summary.contains("Run 10-1: Pass")
-        assert (try report(s, "10-1", visual_groups(s, "10-1")?.get("t")?, "/*CAPTURES*/")).is_err()
+        assert (try report(s, "10-1", visual_groups(s, "10-1")?[0].items, "/*CAPTURES*/")).is_err()
+    }
+}
+
+test "a failed watch cycle remains reviewable when a later cycle passes under failed-only retention" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention { failed_only: true } }
+        let id = "10-1"
+        let img = png_bytes(solid(1, 1, 0xff112233))?
+        let batch: Vec<Message> = [Message.event(id, 10.0, r#"{"type":"runStarted","label":"watch","runner":"vitest","cwd":"/app"}"#)?]
+        for i in 0..3 {
+            let at = 11.0 + 10.0 * i.to_f64()
+            let status = if i == 1 { "failed" } else { "passed" }
+            batch.push(Message.event(id, at, r#"{"type":"runBegin"}"#)?)
+            batch.push(Message.event(id, at + 1.0, r#"{"type":"testBegin","testId":"t","title":"cart"}"#)?)
+            let v = evaluate(s.data, id, "", true, capture_for("cycle$i")?, img, img)?
+            batch.push(capture_event(id, at + 2.0, v)?)
+            batch.push(Message.event(id, at + 3.0, "{\"type\":\"testEnd\",\"testId\":\"t\",\"status\":\"$status\"}")?)
+            batch.push(Message.event(id, at + 4.0, "{\"type\":\"runEnd\",\"status\":\"$status\"}")?)
+        }
+        batch.push(Message.event(id, 36.0, r#"{"type":"processExited","code":0}"#)?)
+        r.save(s, batch)?
+        assert s.db.scalar("SELECT count(*) FROM visuals")? == "1"
+        assert s.db.scalar("SELECT artifact FROM visuals")? == "cycle2-1"
+        assert !exists(visual_folder(s.data, id, "cycle0-1"))
+        assert !exists(visual_folder(s.data, id, "cycle2-1"))
+        let groups = visual_groups(s, id)?
+        assert groups.len() == 3 && groups[1].test_id == "t" && groups[1].items.len() == 1
+        let html = report(s, id, groups[1].items, "/*CAPTURES*/")?
+        assert read_text(html)?.contains("visual-cycle1-1/actual.png")
+        let next = evaluate(s.data, "50-1", "", false, capture_for("next")?, img, img)?
+        assert next.passed && next.summary.contains("Run 10-1: Pass")
     }
 }
 

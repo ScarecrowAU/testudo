@@ -112,6 +112,6 @@ priv fn body_view(mut v: ui.View<Action>, d: Desktop, w: f32, height: f32) {
     let width = px(w - side - 1.0, 100.0, w)
     if d.project.configuring is .Some(i) { config_view(mut v, d.project, i, width) }
     else if !d.pane.focus.page.is_empty() { focus_view(mut v, d, d.model(), width, height) }
-    else if !d.pane.log_file.is_empty() || !d.pane.log_test.is_empty() { log_view(mut v, d, d.model(), width) }
+    else if d.pane.reading_log() { log_view(mut v, d, d.model(), width) }
     else { grid_view(mut v, d, d.model(), width, height) }
 }

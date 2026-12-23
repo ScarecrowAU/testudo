@@ -49,11 +49,11 @@ priv fn pad(s: str, width: u64, right: bool = false) -> str {
 }
 
 priv fn print_history(store: Store, limit: u64) needs { SQLite, std.sys.Stdio, std.sys.Process } fails { Error } {
-    out("run                     status       pass  fail  skip     secs  label")
+    out("run                         status       pass  fail  skip     secs  label")
     for r in store.runs(limit)? {
         let seconds = if r.end == 0.0 { "" } else { decimal((r.end - r.start) / 1000.0) }
         let counts = "${pad("${r.passed}", 5, true)} ${pad("${r.failed}", 5, true)} ${pad("${r.skipped}", 5, true)}"
-        out("${pad(r.id, 23)} ${pad(r.status, 11)} $counts ${pad(seconds, 8, true)}  ${r.label}")
+        out("${pad(r.id, 27)} ${pad(r.status, 11)} $counts ${pad(seconds, 8, true)}  ${r.label}")
     }
 }
 
@@ -85,13 +85,11 @@ priv fn print_visuals(store: Store, id: str, test_id: str = "") needs { SQLite, 
     let groups = visual_groups(store, id)?
     if groups.is_empty() { fail Error { message: "No lossless Storybook captures available for $id" } }
     let generated = false
-    let tests: Vec<str> = []
-    for key in groups.keys_view() { if test_id.is_empty() || key == test_id { tests.push(key.clone()) } }
-    tests.sort()
-    for key in tests {
-        let .Some(items) = groups.get_view(key) else { continue }
-        let file = report(store, id, items) catch {
-            Error { message } => { warn("$key: $message"); continue }
+    groups.sort_by { a, b => a.test_id.cmp(b.test_id) }
+    for group in groups {
+        if !test_id.is_empty() && group.test_id != test_id { continue }
+        let file = report(store, id, group.items) catch {
+            Error { message } => { warn("${group.test_id}: $message"); continue }
         }
         out(file)
         generated = true

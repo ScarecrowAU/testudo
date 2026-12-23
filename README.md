@@ -55,7 +55,7 @@ Runs on Linux and macOS. The desktop and CLI share settings, SQLite history and 
 
 ## Install
 
-Download an archive for Linux x86-64 or Apple silicon from [Releases](https://github.com/ScarecrowAU/testudo/releases). Extract it and keep `testudo`, `testudo-cli` and `adapters/` together. See [Verifying releases](SECURITY.md#verifying-releases) for signature checks.
+Download an archive for Linux (x86-64-v3 or newer) or Apple silicon from [Releases](https://github.com/ScarecrowAU/testudo/releases). Extract it and keep `testudo`, `testudo-cli` and `adapters/` together. See [Verifying releases](SECURITY.md#verifying-releases) for signature checks.
 
 The Blood build uses SQLite 3.42 or newer. The Linux desktop needs Wayland or X11, a Vulkan driver and the [font and window libraries](CONTRIBUTING.md#setting-up). The Linux CLI runs without a display or graphics libraries. On Apple silicon, use macOS 15 or newer.
 
@@ -120,7 +120,9 @@ In the live view, the sidebar lists each run with its counts and the tests runni
 
 Click a test in the sidebar to open its page or log and see its last 20 results, oldest first. For long logs, **Read full log** loads the recorded output, including earlier attempts, in pages of 200 lines. If recording is disabled, only the latest 2,000 lines of the current attempt are available.
 
-A finished run’s **Re-run** button runs its suite again with the original arguments. Use **Re-run test** on a browser page or in a test log to run just that test. Testudo keeps the runner options, replaces file, project and name filters with the selected location and project, and runs repeated Playwright tests once. From a browser page, Testudo follows the new page and keeps any comparison. Each retry’s recording shows the steps and result of that attempt.
+A finished run’s **Re-run** button runs its suite again with the original arguments. Use **Re-run test** on a browser page or in a test log to run just that test. Testudo keeps the runner options and selects the test by project, file, line and full name, so parameterized cases on the same line can run separately. It runs repeated Playwright tests once. From a browser page, Testudo follows the new page and keeps any comparison. Each retry’s recording shows the steps and result of that attempt.
+
+In Vitest watch mode, the test list and counts reflect the latest cycle. Earlier cycles remain on the recording timeline. **Refresh** in History picks up changes to an open recording and keeps your playback position.
 
 In the focus view, the mouse wheel scrubs, Shift+wheel or the ← and → keys step one frame, Space plays or pauses, and Esc returns to the grid. When you stop a run with its Stop button, by closing the window or with Ctrl+C, the runner gets time to shut down cleanly before Testudo kills anything.
 
