@@ -1,0 +1,106 @@
+namespace testudo
+
+test "seek in both directions replays events, steps to exact frame, clamps and stops at the end" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention {} }
+        r.save(s, sample_recording("r", 100.0, "passed")?)?
+        let replay = Replay.load(s, "r", 0.006)?
+        assert replay.full.status == "passed" && replay.spans.len() == 1 && replay.lanes == 1
+        assert replay.current.tests[0].status == "passed"
+        replay.player.seek(103.0)
+        replay.sync()
+        assert replay.current.tests[0].status == "running" && replay.current.pages[0].closed == 0.0
+        replay.player.step(Recording.open(frame_path(tmp.path(), "r", "p"))?, 1)
+        assert replay.player.at == 104.0
+        replay.player.toggle()
+        replay.player.speed = 2.0
+        assert replay.player.advance(2.0)
+        replay.sync()
+        assert !replay.player.playing && replay.current.status == "passed" && replay.current.pages[0].closed == 105.0
+        replay.player.toggle()
+        replay.sync()
+        assert replay.current.tests.is_empty() && replay.player.at == 100.0
+    }
+}
+
+test "a step from before the first frame lands on that frame" {
+    let r = Recording { path: "", frames: [
+        Frame { at: 5.0, offset: 20, len: 1 }, Frame { at: 7.0, offset: 33, len: 1 }
+    ] }
+    let p = Player { end: 10.0, playing: true }
+    p.step(r, 1)
+    assert p.at == 5.0 && !p.playing
+    p.step(r, 1)
+    assert p.at == 7.0
+    p.step(r, -1)
+    assert p.at == 5.0
+}
+
+test "retry pages and comparisons use the result and steps of the recorded attempt" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let recorder = Recorder { policy: Retention {} }
+        let batch = sample_recording("old", 100.0, "failed")?
+        batch.insert(3, Message.event("old", 102.5, r#"{"type":"stepBegin","testId":"t","stepId":"s","title":"Click"}"#)?)?
+        batch.insert(8, Message.event("old", 106.1, batch[2].raw)?)?
+        batch.insert(9, Message.event("old", 106.2, r#"{"type":"stepBegin","testId":"t","stepId":"r","title":"Check"}"#)?)?
+        batch.insert(10, Message.event("old", 106.4, r#"{"type":"testEnd","testId":"t","status":"passed"}"#)?)?
+        recorder.save(store, batch)?
+        let replay = Replay.load(store, "old", 1.0)?
+        let m = replay.full
+        assert m.tests[0].status == "passed" && m.tests[0].steps[0].title == "Check"
+        assert m.page_status(m.pages[0]) == "failed" && grid_tiles(m, 110.0, true).len() == 1
+        assert traces(m, .Some(0), Table { tab: "Steps" }).rows[0].message == "Click"
+        let focus = Focus.open(m.pages[0], 104.0, false)
+        focus.compare.available = store.prior("a.ts", ["account", "login"], "", "next")?
+        focus.compare.show(store, 0, 1)?
+        focus.advance(m, 110.0, 0.0)
+        let lane = focus.compare.lanes[0]
+        assert lane.info.status == "failed" && lane.steps.len() == 1 && lane.steps[0].title == "Click"
+        assert !lane.fallback && lane.at == 104.0
+        replay.player.seek(103.5)
+        replay.sync()
+        assert replay.current.tests[0].status == "running" && replay.current.tests[0].earlier.is_empty()
+        replay.player.seek(108.0)
+        replay.sync()
+        assert replay.current.page_status(replay.current.pages[0]) == "failed"
+    }
+}
+
+test "step alignment uses title and occurrence, clamps before next step, falls back to time" {
+    let a: Vec<Step> = [Step { id: "1", at: 5.0, title: "Click" }, Step { id: "2", at: 15.0, title: "Click" }]
+    let b: Vec<Step> = [Step { id: "3", at: 20.0, title: "Click" }, Step { id: "4", at: 25.0, title: "Click" }]
+    assert align_step(a, b, 4.0, 1.0, 10.0) == .Some(13.0)
+    assert align_step(a, b, 7.0, 1.0, 10.0) == .Some(22.0)
+    assert align_step(a, b, 13.0, 1.0, 10.0) == .Some(24.999)
+    assert align_step(a, b, 17.0, 1.0, 10.0) == .Some(27.0)
+    assert align_step(a, b.slice(0, 1), 17.0, 1.0, 10.0).is_none()
+}
+
+test "comparison holds five earlier runs at most and numbers the oldest one first" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention {} }
+        for i in 0..8 { r.save(s, sample_recording("run-$i", (i * 10).to_f64(), "passed")?)? }
+        let c = Comparison { available: s.prior("a.ts", ["account", "login"], "", "run-7")? }
+        c.show(s, 0, 20)?
+        assert c.position() == "3–7 of 7" && c.lanes[0].info.run == "run-6"
+        c.show(s, 6, 3)?
+        assert c.position() == "1–3 of 7"
+        c.sync([Step { id: "a", at: 15.0, title: "unmatched" }], 10.0, 20.0)
+        assert c.lanes[0].fallback && c.lanes[0].at == 33.0
+        c.by_step = false
+        c.sync([], 10.0, 20.0)
+        assert !c.lanes[0].fallback && c.lanes[0].at == 33.0
+    }
+}

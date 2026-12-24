@@ -1,0 +1,26 @@
+namespace testudo
+
+test "collector settings keep headers private and validate endpoints before startup" {
+    let config = collector_config("http://127.0.0.1:4318", "private-value", "warn,testudo=debug")
+    config.validate()?
+    assert config.service_name == "testudo" && config.min_level == .Debug
+    assert !std.text.show(config).contains("private-value")
+    assert (try collector_config("file:///tmp/log", "", "info").validate()).is_err()
+    assert (try collector_config("http://localhost:4318", "bad\r\nvalue", "").validate()).is_err()
+}
+
+test "trace-only export suppresses events and keeps completed spans" {
+    provide { std.sys.Clock.Fixed, std.Log.Null } {
+        let ring = log.Ring.Buffer.new(8)
+        defer ring.close()
+        provide { log.Ring(ring), TraceOnly } {
+            let span = std.Log.span("startup")
+            std.Log.info("local only")
+            span.end()
+        }
+        let items = ring.drain()
+        assert items.len() == 2 && items[1].kind == .SpanEnd
+        assert log.otlp.encode_logs("testudo", items).is_empty()
+        assert !log.otlp.encode_traces("testudo", items).is_empty()
+    }
+}

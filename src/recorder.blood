@@ -1,0 +1,470 @@
+// Recording is ordered per run. Keep only uncommitted events for retries:
+// JPEGs are independent appends, and cleanup runs after the SQLite commit.
+namespace testudo
+
+pub struct Message {
+    run: str
+    at: f64
+    obj: std.json.Value
+    raw: str
+    jpeg: Vec<u8> = []
+}
+
+pub fn Message.event(run: str, at: f64, raw: str) -> Message fails { Error } {
+    Message { run: run.clone(), at, obj: json(raw)?, raw: raw.clone() }
+}
+
+// Store the wire text only. Holding the parsed JSON tree of a noisy test
+// can cost many times the size of the uncommitted log.
+priv struct DelayedEvent { at: f64, raw: str }
+
+priv struct Deferred {
+    events: Vec<DelayedEvent> = []
+    bytes: u64 = 0
+    new_run: bool = false
+    failures: u64 = 0
+    // One small host-generated exit per run, even when its log filled up.
+    exit: Option<DelayedEvent> = .None
+}
+
+priv struct Committed { run: str, count: u64, ended: bool, reviews: Option<Set<str>> = .None }
+
+pub struct Recorder {
+    policy: Retention
+    recordings: Map<str, Recording> = Map.new()
+    reported: Map<str, str> = Map.new()
+    deferred: Map<str, Deferred> = Map.new()
+    deferred_bytes: u64 = 0
+    retry_limit: u64 = 33554432
+    truncated: Set<str> = Set.new()
+    omitted: Set<str> = Set.new()
+    retry_at: u64 = 0
+    retry_error: str = ""
+    problem: str = ""
+    committed: Vec<Committed> = []
+    unrecorded: Vec<str> = []
+    deleted: Vec<str> = []
+    expired: Vec<str> = []
+    abandoned: Vec<str> = []
+    maintenance: bool = false
+    refresh: bool = false
+    cleaned: bool = false
+}
+
+// Frame appends persist outside SQLite. Stage only the small amount of
+// metadata tied to database changes; a rollback leaves the indexes usable.
+priv struct Pending {
+    reported: Option<str>
+    closed: Vec<str> = []
+    retired: Vec<str> = []
+    ended: bool = false
+    refresh: bool = false
+}
+
+priv fn visual_folder(data: str, run: str, artifact: str) -> str {
+    join(frames_folder(data, run), "visual-${sanitize(artifact)}")
+}
+
+priv fn discard_review(data: str, run: str, artifact: str, last: bool) needs { std.sys.Fs } fails { Error } {
+    let dir = visual_folder(data, run, artifact)
+    if !is_dir(dir) { return }
+    if last {
+        // Never throw away a potential baseline on a failed or partial read.
+        let snapshot = decode_snapshot(read_text(join(dir, "snapshot.json"))?) catch {
+            Error { message } => fail Error { message: "Keeping $dir: $message" }
+        }
+        if flag(snapshot.capture, "previous") && !exists("$dir.baseline.png") {
+            std.sys.Fs.rename(join(dir, "actual.png"), "$dir.baseline.png") catch { e => fail io_error(e) }
+        }
+    }
+    remove_dir(dir)?
+    remove_file(join(frames_folder(data, run), "review-${sanitize(artifact)}.html"))?
+}
+
+priv fn passing_reviews(s: Store, run: str) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    // The tests table describes the final retry. Decide which pairs to
+    // discard from the verdict emitted for each individual capture.
+    s.db.rows("""
+        WITH attempts AS (
+          SELECT artifact,v.rowid=max(v.rowid) OVER (PARTITION BY test_id) AS final
+          FROM visuals v JOIN tests USING(run_id,test_id) WHERE run_id=?1 AND status='passed'
+        )
+        SELECT artifact,final FROM attempts WHERE artifact IN (
+          SELECT json_extract(json,'$.artifact') FROM events
+          WHERE run_id=?1 AND json_extract(json,'$.type')='visualComparison' AND json_type(json,'$.passed')='true'
+        )
+        """, [run.clone()])?
+}
+
+priv fn drop_passing(s: Store, run: str) needs { std.sys.Fs, SQLite } fails { Error } {
+    for a in passing_reviews(s, run)? { discard_review(s.data, run, a[0], a[1] == "1")? }
+    if s.db.scalar("SELECT 1 FROM pages WHERE run_id=? LIMIT 1", [run.clone()])?.is_empty() { return }
+    let m = s.page_model(run)?
+    for p in m.pages {
+        let status = m.page_status(p)
+        if status == "passed" || status == "skipped" { remove_file(frame_path(s.data, run, p.id))? }
+    }
+}
+
+// Publish counts at the end of a watch cycle without making the run eligible
+// for cleanup. Only recount on testEnd if it arrived after the summary.
+priv fn update_counts(db: Database, run: str, cycle_ended: bool = false) needs { SQLite } fails { Error } {
+    db.exec("""
+        UPDATE runs SET (total,passed,failed,skipped) = (
+          SELECT max(coalesce(runs.total,0),count(*)),
+            count(*) FILTER (WHERE status='passed'),
+            count(*) FILTER (WHERE status IN ('failed','timedOut')),
+            count(*) FILTER (WHERE status='skipped')
+          FROM tests WHERE run_id=?1
+        ) WHERE id=?1 AND (status!='running' OR ?2='1')
+        """, [run.clone(), if cycle_ended { "1" } else { "0" }])?
+}
+
+priv fn Pending.close_page(mut pending: Pending, r: Recorder, s: Store, run: str, page: str, at: str) needs { SQLite } fails { Error } {
+    let path = frame_path(s.data, run, page)
+    let count = if r.recordings.get_view(path) is .Some(rec) { rec.frames.len() } else { 0 }
+    s.db.exec("""
+        UPDATE pages SET closed_at=coalesce(closed_at,?3), frames=max(frames,cast(?4 AS INTEGER))
+        WHERE run_id=?1 AND page_id=?2
+        """, [run.clone(), page.clone(), at.clone(), "$count"])?
+    pending.closed.push(move path)
+}
+
+priv fn final_status(reported: str, event: std.json.Value) -> str {
+    // Reporters can announce success before a failing teardown or process exit.
+    if failed(reported) || reported == "interrupted" { return reported.clone() }
+    let code = field(event, "code")
+    if code.is_null() { "killed" } else if (code.as_u64() ?? 1) == 0 { "passed" } else { "failed" }
+}
+
+priv fn Pending.finish_run(mut pending: Pending, r: Recorder, s: Store, m: Message, at: str) needs { SQLite } fails { Error } {
+    let status = if r.truncated.contains(m.run) { "interrupted" } else { final_status(pending.reported ?? "", m.obj) }
+    pending.reported = .None
+    pending.ended = true
+    for page in s.pages(m.run)? {
+        if page[4] == "" { pending.close_page(r, s, m.run, page[0], at)? }
+    }
+    s.db.exec("UPDATE runs SET ended_at=?2,exit_code=json_extract(?3,'$.code'),status=?4 WHERE id=?1",
+        [m.run.clone(), at.clone(), m.raw.clone(), status])?
+    s.interrupt_unfinished(m.run)?
+    update_counts(s.db, m.run)?
+}
+
+priv fn Pending.derive_event(mut pending: Pending, r: Recorder, s: Store, m: Message, at: str) needs { SQLite } fails { Error } {
+    let id = m.run.clone()
+    let raw = m.raw.clone()
+    let kind = text(m.obj, "type")
+    if kind == "runStarted" || kind == "runBegin" || kind == "runEnd" || kind == "processExited" { pending.refresh = true }
+    match kind {
+        "runStarted" => s.db.exec("""
+            UPDATE runs SET label=json_extract(?2,'$.label'),runner=json_extract(?2,'$.runner'),
+              cwd=json_extract(?2,'$.cwd'),args=coalesce(json_extract(?2,'$.args'),'[]'),started_at=?3 WHERE id=?1
+            """, [id, raw, at.clone()])?
+        "runBegin" => s.db.exec("UPDATE runs SET total=json_extract(?2,'$.totalTests'),passed=0,failed=0,skipped=0 WHERE id=?1", [id, raw])?
+        "testQueued" | "testBegin" => s.db.exec("""
+            INSERT INTO tests(run_id,test_id,title,title_path,file,line,project,started_at)
+            VALUES (?1,json_extract(?2,'$.testId'),json_extract(?2,'$.title'),
+                coalesce(json_extract(?2,'$.titlePath'),'[]'),json_extract(?2,'$.file'),
+                json_extract(?2,'$.line'),json_extract(?2,'$.project'),
+                CASE WHEN json_extract(?2,'$.type')='testBegin' THEN ?3 END)
+            ON CONFLICT(run_id,test_id) DO UPDATE SET
+                status=NULL,error=NULL,duration_ms=NULL,ended_at=NULL,started_at=excluded.started_at,
+                title=excluded.title,title_path=excluded.title_path,file=excluded.file,line=excluded.line,project=excluded.project
+            WHERE excluded.started_at IS NOT NULL
+            """, [id, raw, at.clone()])?
+        "visualComparison" => s.db.exec("""
+            INSERT INTO visuals(run_id,test_id,identity,artifact)
+            VALUES(?1,json_extract(?2,'$.testId'),json_extract(?2,'$.identity'),json_extract(?2,'$.artifact'))
+            """, [id, raw])?
+        "testEnd" => {
+            s.db.exec("""
+                UPDATE tests SET status=json_extract(?2,'$.status'),duration_ms=json_extract(?2,'$.durationMs'),
+                    error=json_extract(?2,'$.error'),ended_at=?3
+                WHERE run_id=?1 AND test_id=json_extract(?2,'$.testId')
+                """, [id, raw, at.clone()])?
+            update_counts(s.db, m.run, pending.reported.is_some())?
+            if pending.reported.is_some() { pending.refresh = true }
+        }
+        "pageOpened" => s.db.exec("""
+            INSERT OR REPLACE INTO pages(run_id,page_id,test_id,browser,opened_at)
+            VALUES(?1,json_extract(?2,'$.pageId'),json_extract(?2,'$.testId'),json_extract(?2,'$.browser'),?3)
+            """, [id, raw, at.clone()])?
+        "pageClosed" => pending.close_page(r, s, m.run, text(m.obj, "pageId"), at)?
+        "runEnd" => {
+            update_counts(s.db, id, true)?
+            pending.reported = .Some(text(m.obj, "status"))
+        }
+        "processExited" => pending.finish_run(r, s, m, at)?
+        _ => ()
+    }
+}
+
+priv fn Pending.append_event(mut pending: Pending, r: Recorder, s: Store, m: Message) needs { SQLite, std.sys.Process } fails { Error } {
+    // Watch summaries and eligible baselines describe the latest cycle.
+    // Keep earlier failures and all events. Retire passing files after commit.
+    if pending.reported.is_some() && text(m.obj, "type") == "runBegin" {
+        pending.reported = .None
+        if r.policy.failed_only {
+            for a in passing_reviews(s, m.run)? { pending.retired.push(a[0].clone()) }
+        }
+        // Never join pages to a later case with the same ID. The event log
+        // keeps each page's original association for replay.
+        s.db.exec("UPDATE pages SET test_id=NULL WHERE run_id=? AND test_id IS NOT NULL", [m.run.clone()])?
+        s.db.exec("DELETE FROM tests WHERE run_id=?", [m.run.clone()])?
+        s.db.exec("DELETE FROM visuals WHERE run_id=?", [m.run.clone()])?
+    }
+    let at = decimal(m.at, 3)
+    let pid = std.sys.Process.pid()
+    s.db.exec("INSERT OR IGNORE INTO runs(id,started_at,owner_pid) VALUES(?,?,?)", [m.run.clone(), at.clone(), "$pid"])?
+    s.db.exec("""
+        INSERT INTO events(run_id,seq,at,json) VALUES(?1,
+          (SELECT coalesce(max(seq)+1,0) FROM events WHERE run_id=?1),?2,?3)
+        """, [m.run.clone(), at.clone(), m.raw.clone()])?
+    pending.derive_event(r, s, m, at)?
+}
+
+priv fn Recorder.commit(r: Recorder, s: Store, run: str, earlier_events: Deferred, batch: Vec<Message>, indices: Vec<u64>, wait_ms: u64,
+    mut busy: bool) -> Pending
+    needs { std.sys.Process, std.sys.Stdio, SQLite } fails { Error } {
+    let pending = Pending { reported: r.reported.lookup(run) }
+    s.db.begin_write(wait_ms) catch { e => { busy = s.db.busy(); fail e } }
+    errdefer {
+        busy = s.db.busy()
+        s.db.exec("ROLLBACK") catch { Error { message } => warn("Rolling back recording: $message") }
+    }
+    for e in earlier_events.events { pending.append_event(r, s, Message.event(run, e.at, e.raw)?)? }
+    if earlier_events.exit is .Some(e) { pending.append_event(r, s, Message.event(run, e.at, e.raw)?)? }
+    for i in indices { pending.append_event(r, s, batch[i])? }
+    s.db.exec("COMMIT")?
+    pending
+}
+
+priv fn Recorder.release_pages(mut r: Recorder, data: str, run: str) {
+    let dir = "${frames_folder(data, run)}/"
+    let paths = r.recordings.keys()
+    for path in paths { if path.starts_with(dir) { let _ = r.recordings.remove(path) } }
+}
+
+// The launch header never reached SQLite. Frame appends and Storybook
+// captures can still have created files before the process finished.
+priv fn Recorder.discard_unrecorded(mut r: Recorder, s: Store, run: str) needs { SQLite, std.sys.Fs } {
+    r.release_pages(s.data, run)
+    if !recording_id(run) || s.db.readonly() { return }
+    let present = s.db.scalar("SELECT 1 FROM runs WHERE id=?", [run.clone()]) catch { Error { .. } => return }
+    if present.is_empty() {
+        remove_dir(run_folder(s.data, run)) catch { Error { message } => r.problem.push(" $message") }
+    }
+}
+
+// A full or unavailable database must not exhaust memory or stop the runner.
+// Keep a contiguous prefix, then just the exit so the partial recording can
+// be marked interrupted. Other suites continue to commit independently.
+priv fn Recorder.delay(mut r: Recorder, s: Store, run: str, move retry: Deferred, batch: Vec<Message>, indices: Vec<u64>)
+    needs { SQLite, std.sys.Fs } {
+    for i in indices.view_of() {
+        let m = batch[i]
+        let bytes = m.raw.len() + 64
+        let kind = text(m.obj, "type")
+        if kind == "processExited" {
+            retry.exit = .Some(DelayedEvent { at: m.at, raw: m.raw.clone() })
+            continue
+        }
+        if r.truncated.contains(run) { continue }
+        if r.deferred_bytes + bytes > r.retry_limit {
+            if kind == "runStarted" {
+                // Do not retain another suite's arguments when there is no
+                // room even for its header. Ignore it through process exit.
+                let ended = for j in indices { if text(batch[j].obj, "type") == "processExited" { break true } } else { false }
+                r.problem = "History buffer full. Could not record $run."
+                r.unrecorded.push(run.clone())
+                if ended { r.discard_unrecorded(s, run) }
+                else { let _ = r.omitted.insert(run.clone()) }
+                return
+            }
+            let _ = r.truncated.insert(run.clone())
+            r.problem = "History buffer full. Recording $run was truncated."
+            continue
+        }
+        if kind == "runStarted" { retry.new_run = true }
+        retry.events.push(DelayedEvent { at: m.at, raw: m.raw.clone() })
+        retry.bytes += bytes
+        r.deferred_bytes += bytes
+    }
+    r.deferred.insert(run.clone(), move retry)
+}
+
+pub fn Recorder.delayed(r: Recorder) -> bool { r.maintenance || !r.deferred.is_empty() }
+
+// Retry a rejected statement twice, independently of lock contention. A
+// permanently rejected event cannot be skipped without breaking the sequence.
+// Leave any committed prefix in History and let queued suites proceed.
+priv fn Recorder.give_up(mut r: Recorder, s: Store, run: str, retry: Deferred, message: str) needs { SQLite, std.sys.Fs } {
+    r.problem = "Stopped recording $run: $message"
+    r.deferred_bytes -= retry.bytes
+    let _ = r.truncated.remove(run)
+    let _ = r.reported.remove(run)
+    r.unrecorded.push(run.clone())
+    r.refresh = true
+    r.release_pages(s.data, run)
+    if !retry.new_run {
+        s.interrupt_run(run, 0) catch { Error { message: reason } => r.problem.push(" Closing the recording: $reason") }
+    }
+    if retry.exit.is_none() { let _ = r.omitted.insert(run.clone()) }
+    else if retry.new_run { r.discard_unrecorded(s, run) }
+}
+
+// Automatic cleanup shares the recorder's retry schedule. Do not spend a
+// second lock budget here, especially when starting up after a crash.
+priv fn Recorder.maintain(mut r: Recorder, s: Store) needs { SQLite, std.sys.Fs } fails { Error } {
+    r.maintenance = false
+    while !r.abandoned.is_empty() {
+        s.interrupt_run(r.abandoned[r.abandoned.len() - 1], 0)?
+        let _ = r.abandoned.try_pop()
+    }
+    s.db.wait_limit(0)
+    defer s.db.wait_limit(BUSY_TIMEOUT_MS)
+    let report = Pruned {}
+    defer {
+        r.deleted.append_move(report.runs)
+        r.expired.append_move(report.recordings)
+    }
+    s.prune_into(r.policy, mut report)?
+}
+
+pub fn Recorder.save(mut r: Recorder, s: Store, batch: Vec<Message>, retry_due: bool = true, deadline: u64 = 0)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, SQLite } fails { Error } {
+    r.refresh = false
+    r.cleaned = false
+    r.committed.clear()
+    r.unrecorded.clear()
+    r.deleted.clear()
+    r.expired.clear()
+    if batch.is_empty() && (!retry_due || !r.delayed()) { return }
+    let groups: Map<str, Vec<u64>> = Map.new()
+    if retry_due { for run in r.deferred.keys_view() { groups.insert(run.clone(), []) } }
+    // Group indices, not the messages themselves. Successful writes never
+    // copy the event JSON, and no filesystem write holds the SQLite lock.
+    for i in 0..batch.len() {
+        let m = batch[i]
+        if r.omitted.contains(m.run) {
+            if text(m.obj, "type") == "processExited" {
+                let _ = r.omitted.remove(m.run)
+                r.discard_unrecorded(s, m.run)
+            }
+            continue
+        }
+        if r.truncated.contains(m.run) && text(m.obj, "type") != "processExited" { continue }
+        if m.jpeg.is_empty() {
+            let _ = groups.update_or_insert(m.run.clone(), || { [i] }, |mut indices| { indices.push(i) })
+            continue
+        }
+        let path = frame_path(s.data, m.run, text(m.obj, "pageId"))
+        let rec = r.recordings.remove(path) ?? Recording { path: path.clone() }
+        rec.append(m.at, m.jpeg) catch { Error { message } => r.problem = "Saving $path: $message" }
+        r.recordings.insert(move path, move rec)
+    }
+    let error = ""
+    let prune = false
+    // One lock budget per turn, regardless of how many suites are running.
+    let until = if deadline == 0 { now_ms() + 20 } else { deadline }
+    for run in groups.keys_view() {
+        let .Some(indices) = groups.get_view(run) else { continue }
+        if !retry_due && r.deferred.contains(run) {
+            let retry = r.deferred.remove(run) ?? Deferred {}
+            r.delay(s, run, move retry, batch, indices)
+            continue
+        }
+        let retry = r.deferred.remove(run) ?? Deferred {}
+        let now = now_ms()
+        let wait_ms = std.num.max(now, until) - now
+        let busy = false
+        let pending = r.commit(s, run, retry, batch, indices, wait_ms, mut busy) catch {
+            Error { message } => {
+                if !busy { retry.failures += 1 }
+                let stop = retry.failures >= 3
+                r.delay(s, run, move retry, batch, indices)
+                if stop {
+                    if r.deferred.remove(run) is .Some(failed) { r.give_up(s, run, failed, message) }
+                    continue
+                }
+                error = "$run: $message"
+                continue
+            }
+        }
+        r.deferred_bytes -= retry.bytes
+        let count = retry.events.len() + indices.len() + (if retry.exit.is_some() { 1 } else { 0 })
+        let ack = Committed { run: run.clone(), count, ended: pending.ended }
+        if pending.refresh { r.refresh = true }
+        if pending.reported is .Some(status) { r.reported.insert(run.clone(), status.clone()) }
+        else { let _ = r.reported.remove(run) }
+        for path in pending.closed { let _ = r.recordings.remove(path) }
+        for artifact in pending.retired {
+            discard_review(s.data, run, artifact, false) catch { Error { message } => r.problem = message }
+        }
+        if pending.ended {
+            prune = true
+            if r.truncated.remove(run) { r.release_pages(s.data, run) }
+            else if r.policy.failed_only {
+                drop_passing(s, run) catch { Error { message } => r.problem = message }
+                ack.reviews = .Some(retained_reviews(s.data, run))
+            }
+        }
+        r.committed.push(move ack)
+    }
+    if prune || (retry_due && r.maintenance) {
+        r.refresh = true
+        r.cleaned = true
+        r.maintain(s) catch {
+            Error { message } => {
+                if s.db.busy() {
+                    r.maintenance = true
+                    if error.is_empty() { error = message }
+                } else { r.problem = "Cleaning history: $message" }
+            }
+        }
+    }
+    if !error.is_empty() { fail Error { message: error } }
+}
+
+pub fn Recorder.prepare(mut r: Recorder, store: Store) needs { SQLite, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Posix } {
+    r.abandoned = store.abandoned() catch {
+        Error { message } => { r.problem = "Preparing recordings: $message"; return }
+    }
+    r.maintenance = true
+    r.write(store, [])
+}
+
+// A transient failure clears on the next successful commit. Keep independent
+// frame and cleanup errors visible even if every event was eventually saved.
+pub fn Recorder.write(mut r: Recorder, store: Store, batch: Vec<Message>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, SQLite } {
+    let due = now_ms() >= r.retry_at
+    r.save(store, batch, due) catch {
+        Error { message } => {
+            if due { r.retry_at = now_ms() + 250 }
+            r.retry_error = "Saving history: $message"
+            return
+        }
+    }
+    if !r.delayed() { r.retry_error = ""; r.retry_at = 0 }
+}
+
+pub fn Recorder.finish(mut r: Recorder, store: Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, SQLite } {
+    if !r.delayed() { return }
+    // Share one final lock wait between all runs, even after a long outage.
+    r.save(store, [], true, now_ms() + BUSY_TIMEOUT_MS) catch {
+        Error { message } => r.retry_error = "Saving history: $message"
+    }
+    if !r.delayed() { r.retry_error = ""; return }
+    r.problem = r.retry_error.clone()
+    // This connection is shutting down. If an event still cannot commit,
+    // close just the affected runs at their last durable event. A database
+    // that is still unavailable will be repaired by startup recovery.
+    let ids = r.deferred.keys()
+    for id in ids {
+        if r.deferred.get_view(id) is .Some(retry) && retry.new_run {
+            r.discard_unrecorded(store, id)
+            continue
+        }
+        store.interrupt_run(id, 0) catch { Error { message } => warn("Closing recording $id: $message") }
+    }
+}

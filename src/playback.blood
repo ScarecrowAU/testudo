@@ -1,0 +1,339 @@
+// The history grid replays only the events up to the playhead. Focus keeps
+// the complete recording so it can show upcoming rows and seek to them.
+namespace testudo
+
+priv fn later(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+priv fn earlier(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn bounded(x: f64, lo: f64, hi: f64) -> f64 { later(lo, earlier(x, hi)) }
+
+// Only one expanded transcript is resident. The live model keeps a bounded
+// preview, while the event log also has older lines and earlier attempts.
+priv const LOG_PAGE: u64 = 200
+
+pub struct Transcript {
+    id: str = ""
+    first_seq: u64 = 0
+    last_output_seq: u64 = 0
+    page: u64 = 0
+    lines: Vec<Line> = []
+}
+
+pub fn Transcript.selected(log: Transcript, t: Case) -> bool {
+    !log.id.is_empty() && log.id == t.id && log.first_seq == t.first_seq
+}
+
+pub fn Transcript.matches(log: Transcript, t: Case) -> bool {
+    log.selected(t) && log.last_output_seq == t.last_output_seq
+}
+
+pub fn Transcript.refresh(mut log: Transcript, s: Store, m: Model, written: u64 = std.u64.MAX) needs { SQLite } fails { Error } {
+    if log.id.is_empty() { return }
+    let .Some(i) = m.test_no(log.id) else { log = Transcript {}; return }
+    let t = m.tests[i]
+    if log.first_seq != t.first_seq { log = Transcript {}; return }
+    if log.last_output_seq == t.last_output_seq { return }
+    // A truncated or deleted run can supply only part of the requested
+    // range. Return to the preview instead of appending that prefix again.
+    errdefer { log = Transcript {} }
+    log.extend(s, m.id, t, written)?
+}
+
+priv fn Transcript.append_preview(mut log: Transcript, t: Case) -> bool {
+    if log.lines.len() > t.output_count || t.output_count - log.lines.len() > t.lines.len() { return false }
+    let first = t.lines.len() - (t.output_count - log.lines.len())
+    for j in first..t.lines.len() { log.lines.push(t.lines[j].clone()) }
+    log.last_output_seq = t.last_output_seq
+    true
+}
+
+// A burst or a retry can evict the missing lines from the live preview.
+// Read just the committed gap, then catch up from memory when possible.
+priv fn Transcript.extend(mut log: Transcript, s: Store, run: str, t: Case, written: u64) needs { SQLite } fails { Error } {
+    if log.append_preview(t) { return }
+    let first = std.num.max(t.first_seq, log.last_output_seq + 1)
+    if first >= written { return }
+    let last = std.num.min(t.last_output_seq, written - 1)
+    let rows = s.db.rows("""
+        SELECT seq,at,json FROM events WHERE run_id=?1 AND json_extract(json,'$.type')='testOutput'
+          AND json_extract(json,'$.testId')=?2 AND seq BETWEEN ?3 AND ?4 ORDER BY seq
+        """, [run.clone(), t.id.clone(), "$first", "$last"])?
+    for row in rows {
+        let obj = json(row[2])?
+        let source = text(obj, "stream")
+        for value in text(obj, "text").lines() {
+            log.lines.push(Line { seq: row_count(row, 0), at: row_time(row, 1), source: source.clone(), value: strip_ansi(value) })
+        }
+    }
+    if log.lines.len() < t.output_count && last == t.last_output_seq {
+        fail Error { message: "The complete log is no longer available in this recording." }
+    }
+    log.last_output_seq = last
+    let _ = log.append_preview(t)
+}
+
+pub fn Transcript.load(s: Store, run: str, t: Case, written: u64 = std.u64.MAX) -> Transcript needs { SQLite } fails { Error } {
+    let log = Transcript { id: t.id.clone(), first_seq: t.first_seq }
+    log.extend(s, run, t, written)?
+    log
+}
+
+@derive(Copy)
+pub struct Player {
+    start: f64 = 0.0
+    end: f64 = 1.0
+    at: f64 = 0.0
+    playing: bool = false
+    follow: bool = false
+    speed: f64 = 1.0
+}
+
+pub fn Player.seek(mut p: Player, at: f64) {
+    p.at = bounded(at, p.start, p.end)
+    p.follow = false
+}
+
+pub fn Player.toggle(mut p: Player) {
+    if p.follow { p.follow = false; p.playing = false; return }
+    if p.at >= p.end { p.at = p.start }
+    p.playing = !p.playing
+}
+
+pub fn Player.advance(mut p: Player, dt: f64) -> bool {
+    if p.follow { p.at = p.end; return true }
+    if !p.playing { return false }
+    p.seek(p.at + dt * p.speed)
+    if p.at >= p.end { p.playing = false }
+    true
+}
+
+pub fn Player.step(mut p: Player, recording: Recording, delta: i64) {
+    if recording.frames.is_empty() { return }
+    let cur = if recording.index_at(p.at) is .Some(i) { i.to_i64() } else { -1 }
+    let next = std.num.clamp(cur + delta, 0, recording.frames.len().to_i64() - 1)
+    p.playing = false
+    p.seek(recording.frames[next.to_u64()].at)
+}
+
+pub struct Span { start: f64, end: f64, lane: u64, status: str = "running" }
+
+pub struct Replay {
+    full: Model = Model {}
+    current: Model = Model {}
+    player: Player = Player {}
+    spans: Vec<Span> = []
+    lanes: u64 = 0
+    priv messages: Vec<Message> = []
+    priv cursor: u64 = 0
+}
+
+// A writer can finish between the two selects. Keep them in one snapshot,
+// releasing it before parsing the log or reading any recording files.
+priv fn replay_snapshot(s: Store, id: str) -> (RunRow, Vec<Vec<str>>) needs { SQLite } fails { Error } {
+    s.db.exec("BEGIN")?
+    errdefer { let _ = try s.db.exec("ROLLBACK") }
+    let row = s.run(id)?
+    let events = s.events(id)?
+    s.db.exec("COMMIT")?
+    (row, events)
+}
+
+pub fn Replay.load(s: Store, id: str, seconds: f64 = 0.0) -> Replay needs { SQLite, std.sys.Fs } fails { Error } {
+    let (row, events) = replay_snapshot(s, id)?
+    let r = Replay {}
+    let open: Map<str, u64> = Map.new()
+    let lanes: Vec<u64> = []
+    let end = later(row.start + 1.0, row.end)
+    for event in events {
+        let at = row_time(event, 0)
+        let message = Message.event(id, at, event[1])?
+        end = later(at, end)
+        match text(message.obj, "type") {
+            "visualComparison" => {
+                if r.full.reviews.is_none() { r.full.reviews = .Some(retained_reviews(s.data, id)) }
+            }
+            "testBegin" => {
+                let lane: u64 = 0
+                while lane < lanes.len() && r.spans[lanes[lane]].end > at { lane += 1 }
+                if lane == lanes.len() { lanes.push(r.spans.len()) }
+                else { lanes[lane] = r.spans.len() }
+                open.insert(text(message.obj, "testId"), r.spans.len())
+                r.spans.push(Span { start: at, end: 1.0e16, lane })
+            }
+            "testEnd" => {
+                if open.remove(text(message.obj, "testId")) is .Some(i) {
+                    r.spans[i].status = text(message.obj, "status")
+                    r.spans[i].end = at
+                }
+            }
+            _ => ()
+        }
+        r.full.apply(message)
+        r.messages.push(move message)
+    }
+    // Open pages may have no lifecycle events for minutes while the video
+    // advances. Only complete frame headers can extend the seek range.
+    for page in mut r.full.pages {
+        if page.closed != 0.0 { continue }
+        let rec = Recording.open(frame_path(s.data, id, page.id)) catch { Error { .. } => continue }
+        if rec.frames.is_empty() { continue }
+        page.count = rec.frames.len()
+        page.last = rec.frames[page.count - 1].at
+        end = later(end, page.last)
+    }
+    for span in mut r.spans {
+        if span.status == "running" && row.status != "running" { span.status = "interrupted" }
+        span.end = earlier(span.end, end)
+    }
+    r.lanes = std.num.max(1, lanes.len())
+    r.full.status = row.status.clone()
+    if row.status != "running" { r.full.finish(end) }
+    r.player = Player { start: row.start, end }
+    r.player.seek(row.start + 1000.0 * seconds)
+    r.sync()
+    r
+}
+
+pub fn Replay.sync(mut r: Replay) {
+    // A recovered run has no processExited. Its last JPEG can be later
+    // than every event, so moving off the end also undoes synthetic finish.
+    if r.current.end > r.player.at || (r.cursor > 0 && r.messages[r.cursor - 1].at > r.player.at) {
+        r.current = Model {}
+        r.cursor = 0
+    }
+    while r.cursor < r.messages.len() && r.messages[r.cursor].at <= r.player.at {
+        r.current.apply(r.messages[r.cursor])
+        r.cursor += 1
+    }
+    if r.player.at >= r.player.end {
+        r.current.status = r.full.status.clone()
+        if r.full.status != "running" { r.current.finish(r.full.end) }
+    }
+}
+
+// The full model contains only the latest watch cycle. While reading an
+// older log, project the rest of that cycle without moving the playhead.
+// Returning to the grid calls sync() to restore the playhead's exact state.
+pub fn Replay.open_log(mut r: Replay) {
+    r.player.playing = false
+    if r.current.cycle == r.full.cycle { return }
+    while r.cursor < r.messages.len() {
+        if text(r.messages[r.cursor].obj, "type") == "runBegin" { break }
+        r.current.apply(r.messages[r.cursor])
+        r.cursor += 1
+    }
+}
+
+pub fn Replay.log_model(r: Replay) -> view Model from { r } {
+    if r.current.cycle == r.full.cycle { r.full } else { r.current }
+}
+
+// Repeated actions are matched by title AND occurrence. A divergent step
+// falls back to elapsed time with a visible indication in the playback UI.
+priv fn align_step(current: Vec<Step>, other: Vec<Step>, at: f64, opened: f64, previous: f64) -> Option<f64> {
+    let i = current.len()
+    while i > 0 && current[i - 1].at > at { i -= 1 }
+    if i == 0 {
+        let time = previous + at - opened
+        return .Some(if other.is_empty() { time } else { earlier(time, other[0].at) })
+    }
+    i -= 1
+    let occurrence: u64 = 0
+    for j in 0..i { if current[j].title == current[i].title { occurrence += 1 } }
+    for j in 0..other.len() {
+        if other[j].title != current[i].title { continue }
+        if occurrence != 0 { occurrence -= 1; continue }
+        let time = other[j].at + (at - current[i].at)
+        if j + 1 == other.len() { return .Some(time) }
+        return .Some(earlier(time, other[j + 1].at - 0.001))
+    }
+    .None
+}
+
+pub struct Lane {
+    info: PriorPage
+    steps: Vec<Step> = []
+    at: f64 = 0.0
+    fallback: bool = false
+}
+
+pub struct Comparison {
+    available: Vec<PriorPage> = []
+    offset: u64 = 0
+    lanes: Vec<Lane> = []
+    by_step: bool = true
+}
+
+pub fn Comparison.show(mut c: Comparison, store: Store, offset: u64, count: u64) needs { SQLite } fails { Error } {
+    let n = std.num.min(std.num.min(count, 5), c.available.len())
+    let first = std.num.min(offset, c.available.len() - n)
+    let lanes: Vec<Lane> = []
+    for i in first..first + n {
+        let info = c.available[i].clone()
+        let steps: Vec<Step> = []
+        // The most recent recorded page may belong to a failed attempt
+        // (a later attempt can finish without opening a browser).
+        let previous = store.page_model(info.run, info.test_id)?
+        if previous.page_no(info.page) is .Some(k) && previous.page_case(previous.pages[k]) is .Some(t) {
+            let p = previous.pages[k]
+            steps = t.steps_for(p).to_owned()
+            info.status = t.status_for(p)
+        }
+        lanes.push(Lane { info, steps })
+    }
+    c.offset = first
+    c.lanes = move lanes
+}
+
+pub fn Comparison.sync(mut c: Comparison, steps: Vec<Step>, opened: f64, at: f64) {
+    for lane in mut c.lanes {
+        let mapped: Option<f64> = if c.by_step { align_step(steps, lane.steps, at, opened, lane.info.opened) } else { .None }
+        lane.fallback = c.by_step && mapped.is_none()
+        lane.at = mapped ?? (lane.info.opened + at - opened)
+    }
+}
+
+pub fn Comparison.position(c: Comparison) -> str {
+    let high = c.available.len() - c.offset
+    if c.lanes.len() < 2 { return "$high of ${c.available.len()}" }
+    "${high + 1 - c.lanes.len()}–$high of ${c.available.len()}"
+}
+
+priv fn playwright_pattern(t: Case) -> str {
+    if !t.grep_title.is_empty() { return "^${regex_literal(t.grep_title)}$" }
+    // Legacy events lack explicit tags. Allow Playwright's tag tokens after
+    // each component while anchoring the full name, including an empty project.
+    let tags = r"(?: @\S+)*"
+    if t.path.is_empty() { return "(?:^| )${regex_literal(t.title)}$tags$" }
+    let pattern = if t.project.is_empty() { "^ " } else { "^" }
+    for i in 0..t.path.len() {
+        if i != 0 { pattern.push(" ") }
+        pattern.push(regex_literal(t.path[i]))
+        pattern.push(tags)
+    }
+    pattern.push("$")
+    pattern
+}
+
+priv fn rerun_args(kind: str, dir: str, t: Case) -> Vec<str> {
+    if t.file.is_empty() || t.line == 0 || (kind != "playwright" && kind != "vitest") { return [] }
+    let file = if under(dir, t.file) { std.path.relative(dir, t.file) } else { t.file.clone() }
+    let args: Vec<str> = []
+    if !t.project.is_empty() { args.push("--project=${t.project}") }
+    // Playwright treats file filters as regular expressions. Both runners
+    // ignore location filters after `--`, so use a single positional operand.
+    if kind == "playwright" {
+        let prefix = if file.starts_with("/") { "^" } else { "(^|/)" }
+        args.push("--repeat-each=1")
+        // Only the /pattern/ form is case-sensitive. A source line can
+        // generate multiple tests whose titles differ only by case.
+        let pattern = playwright_pattern(t).replace("\n", r"\n").replace("\r", r"\r")
+        args.push("--grep=/$pattern/")
+        args.push("$prefix${regex_literal(file)}$:${t.line}")
+    } else {
+        let prefix = if file.starts_with("-") { "./" } else { "" }
+        let name = if t.path.is_empty() { t.title.clone() } else { std.text.join(t.path, " ") }
+        args.push("--testNamePattern=^${regex_literal(name)}$")
+        args.push("$prefix$file:${t.line}")
+    }
+    args
+}

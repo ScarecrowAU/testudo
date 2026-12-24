@@ -1,0 +1,36 @@
+#!/bin/sh
+# Blood's Linux UI emits optional .deplibs records using GNU inline
+# assembly. External Blood packages cannot use inline assembly. Select the
+# portable (no autolinking) branch and link the libraries in package.blood.
+# Installed in the build-local toolchain prefix beside include/ and lib/.
+set -eu
+prefix=${0%/bin/*}
+linker=
+for arg do
+    case "$arg" in
+        */linux/*_linux.c)
+            set -- -I"$prefix/include" -U__ELF__ "$@"
+            case "$arg" in
+                */linux/shell_linux.c)
+                    set -- -I"${arg%/*}" -include x11-cursor.h "$@" ;;
+            esac
+            break
+            ;;
+        -fuse-ld=*|--ld-path=*) linker=$arg ;;
+        -Wl,--gc-sections|-lwgpu_native)
+            # Blood selects LLD when installed. GNU ld rejects TLS references
+            # in the dev standard library; older mold retains GUI libraries
+            # from unused sections in the headless CLI.
+            if [ -z "$linker" ]; then
+                if ! mold --version 2>/dev/null | grep -Eq '^mold ([3-9]|[1-9][0-9]+)\.'; then
+                    echo 'Install lld-20 or mold 3+ to link Blood on Linux.' >&2
+                    exit 1
+                fi
+                set -- -fuse-ld=mold "$@"
+            fi
+            set -- -L"$prefix/lib" -Wl,--as-needed "$@"
+            break
+            ;;
+    esac
+done
+exec "${CLANG:-clang}" "$@"

@@ -1,5 +1,5 @@
 // Client side of the Testudo wire protocol. Keep in sync with
-// crates/protocol/src/lib.rs.
+// src/protocol.blood.
 //
 //   message := u32 len | u8 kind | body
 //   kind 1  := Event  (JSON)

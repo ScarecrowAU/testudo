@@ -7,6 +7,27 @@ import { connect } from './transport.mjs';
 
 const STEP_CATEGORIES = new Set(['pw:api', 'test.step', 'expect']);
 
+function details(test) {
+  const path = test.titlePath();
+  // CLI grep runs before Playwright adds the reporter's empty root suite.
+  // Its search string includes explicit tags between the suite titles. Keep
+  // the normal title path as a fallback for versions without this helper.
+  let grepTitle;
+  try {
+    const tagged = test._grepTitleWithTags?.();
+    if (path[0] === '' && tagged?.startsWith(' ')) grepTitle = tagged.slice(1);
+  } catch {}
+  return {
+    testId: test.id,
+    title: test.title,
+    titlePath: path.filter(Boolean),
+    grepTitle,
+    file: test.location?.file,
+    line: test.location?.line,
+    project: test.parent?.project()?.name || undefined,
+  };
+}
+
 export default class TestudoPlaywrightReporter {
   constructor() {
     this.t = connect({ role: 'reporter', runner: 'playwright' });
@@ -23,29 +44,12 @@ export default class TestudoPlaywrightReporter {
     this.t.send({ type: 'runBegin', totalTests: tests.length });
     // Announce every test up front so the list can show them as pending.
     for (const test of tests) {
-      this.t.send({
-        type: 'testQueued',
-        testId: test.id,
-        title: test.title,
-        titlePath: test.titlePath().filter(Boolean),
-        file: test.location?.file,
-        line: test.location?.line,
-        project: test.parent?.project()?.name || undefined,
-      });
+      this.t.send({ type: 'testQueued', ...details(test) });
     }
   }
 
   onTestBegin(test, result) {
-    this.t.send({
-      type: 'testBegin',
-      testId: test.id,
-      title: test.title,
-      titlePath: test.titlePath().filter(Boolean),
-      file: test.location?.file,
-      line: test.location?.line,
-      project: test.parent?.project()?.name || undefined,
-      workerIndex: result.workerIndex,
-    });
+    this.t.send({ type: 'testBegin', ...details(test), workerIndex: result.workerIndex });
   }
 
   onStepBegin(test, _result, step) {

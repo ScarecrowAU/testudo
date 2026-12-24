@@ -1,0 +1,350 @@
+// Live and replay share the same table projection. Row IDs are assigned
+// before filtering and sorting, so seeking always uses the original event.
+namespace testudo
+
+priv const TRACE_PAGE: u64 = 80
+
+priv struct Trace {
+    index: u64
+    at: f64
+    end: f64 = 0.0
+    source: str
+    message: str
+    info: str = ""
+    code: u64 = 0
+    error: str = ""
+    repeats: u64 = 1
+}
+
+priv struct Traces {
+    rows: Vec<Trace> = []
+    counts: Map<str, u64> = Map.new()
+    folded: u64 = 0
+}
+
+priv fn resource(kind: str) -> str {
+    match kind {
+        "document" => "Doc"
+        "fetch" | "xhr" => "Fetch"
+        "script" => "JS"
+        "stylesheet" => "CSS"
+        "image" | "media" | "font" => "Img"
+        _ => "Other"
+    }
+}
+
+// Ignore a zero count only for the word it qualifies. A summary can contain
+// both "0 errors" and "2 failed", or several counts on the same line.
+priv fn failure_word(text: str, word: str) -> bool {
+    let start: u64 = 0
+    while start < text.len() {
+        let at = text.find_from(word, start) catch { NotFound { .. } => return false }
+        if at < 2 || text.byte(at - 1) != ' ' || text.byte(at - 2) != '0' ||
+           (at > 2 && std.text.is_ascii_alnum(text.byte(at - 3))) { return true }
+        start = at + word.len()
+    }
+    false
+}
+
+priv fn looks_failed(s: str) -> bool {
+    let text = std.text.ascii_lower_str(s)
+    failure_word(text, "error") || failure_word(text, "failed") || text.contains("panicked") || text.contains("exception") ||
+        text.contains("✘") || text.trim_start().starts_with("×") || text.contains("timed out") || text.contains("timeout of")
+}
+
+priv fn trace_cmp(a: Trace, b: Trace, key: str) -> Ordering {
+    match key {
+        "Code" => a.code.cmp(b.code)
+        "Source" | "Method" | "Level" | "Type" => a.source.cmp(b.source)
+        "URL" | "Message" | "Step" => a.message.cmp(b.message)
+        "Duration" => {
+            let x = later(0.0, a.end - a.at)
+            let y = later(0.0, b.end - b.at)
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        _ => a.index.cmp(b.index)
+    }
+}
+
+priv fn search_match(query: str, text: str) -> bool {
+    query.is_empty() || std.text.lower(text).contains(query)
+}
+
+priv fn count_filter(mut data: Traces, key: str) {
+    let n = data.counts.lookup(key) ?? 0
+    data.counts.insert(key.clone(), n + 1)
+}
+
+priv fn trace_lines(mut data: Traces, lines: Vec<Line>, t: Table, query: str) {
+    let repeats: Map<str, u64> = Map.new()
+    let hide = t.tab == "Output" && t.dedup
+    if hide {
+        for line in lines {
+            if line.source == "stderr" {
+                let n = repeats.lookup(line.value) ?? 0
+                repeats.insert(line.value.clone(), n + 1)
+            }
+        }
+    }
+    for line in lines {
+        let key = match line.source {
+            "error" => "Errors"
+            "warning" | "warn" => "Warnings"
+            _ => line.source.clone()
+        }
+        count_filter(mut data, "All")
+        count_filter(mut data, key)
+        if t.filter != "All" && t.filter != key { continue }
+        if !search_match(query, line.value) { continue }
+        let count: u64 = 1
+        if hide && line.source == "stderr" {
+            let n = repeats.lookup(line.value) ?? 1
+            if n == 0 { data.folded += 1; continue }
+            if n > 3 {
+                count = n
+                repeats.insert(line.value.clone(), 0)
+            }
+        }
+        data.rows.push(Trace { index: line.seq, at: line.at, source: line.source.clone(), message: line.value.clone(), repeats: count })
+    }
+}
+
+priv fn traces(m: Model, page: Option<u64>, t: Table) -> Traces {
+    let data = Traces {}
+    let query = std.text.lower(t.search.trim())
+    if t.tab == "Output" {
+        trace_lines(mut data, m.lines, t, query)
+    } else if page is .Some(n) {
+        let p = m.pages[n]
+        if t.tab == "Console" {
+            trace_lines(mut data, p.console, t, query)
+        } else if t.tab == "Network" {
+            for r in p.network {
+                let key = resource(r.kind)
+                let bad = !r.error.is_empty() || r.status >= 400
+                count_filter(mut data, "All")
+                count_filter(mut data, key)
+                if bad { count_filter(mut data, "Errors") }
+                if t.filter != "All" && t.filter != key && !(t.filter == "Errors" && bad) { continue }
+                if !search_match(query, r.url) && !search_match(query, r.method) && !search_match(query, "${r.status}") { continue }
+                data.rows.push(Trace {
+                    index: r.seq, at: r.start, end: r.end, source: r.method.clone(), message: r.url.clone(), code: r.status
+                    error: r.error.clone(), info: r.kind.clone()
+                })
+            }
+        } else if m.page_case(p) is .Some(test_case) {
+            for step in test_case.steps_for(p).view_of() {
+                if !search_match(query, step.title) { continue }
+                let kind = match step.kind {
+                    "pw:api" => "action"
+                    "test.step" => "step"
+                    _ => step.kind.clone()
+                }
+                data.rows.push(Trace { index: step.seq, at: step.at, end: step.end, source: kind, message: step.title.clone(), error: step.error.clone() })
+            }
+        }
+    }
+    if t.sort != "Time" { data.rows.sort_by { a, b => trace_cmp(a, b, t.sort) } }
+    if t.desc { data.rows.reverse() }
+    data
+}
+
+priv fn trace_color(line: Trace, tab: str, active: bool, future: bool) -> u32 {
+    if future { return DIM }
+    if !line.error.is_empty() || line.code >= 400 || line.source == "error" || (tab == "Output" && looks_failed(line.message)) { return RED }
+    if line.source == "warning" || line.source == "warn" { return GOLD }
+    if active { return INK }
+    BODY
+}
+
+priv fn column(mut v: ui.View<Action>, t: Table, name: str, width: ui.Sizing) {
+    let active = t.sort == name
+    let suffix = if !active { "" } else if t.desc { " ↓" } else { " ↑" }
+    v.button_box(name, "$name$suffix", width, fixed(22.0), v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(HOVER)), radius: 4.0, pad: ui.Insets.zero()
+        color: .Some(rgb(if active { BLUE } else { MUTED })), font: ui.Font.sized(10.5, ui.FACE_MEDIUM), text_align: .Some(.Left)
+    }), .Table(.Sort(name.clone())))
+}
+
+priv fn trace_header(mut v: ui.View<Action>, t: Table, wide: bool) {
+    v.row("columns", ui.Box { align: .Center, h: fixed(22.0), gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        column(mut v, t, "Time", fixed(57.0))
+        let source = match t.tab { "Network" => "Method", "Steps" => "Type", "Console" => "Level", _ => "Source" }
+        column(mut v, t, source, fixed(if t.tab == "Network" { 64.0 } else { 52.0 }))
+        if t.tab == "Network" { column(mut v, t, "Code", fixed(41.0)) }
+        column(mut v, t, match t.tab { "Network" => "URL", "Steps" => "Step", _ => "Message" }, .Fill)
+        if t.tab == "Steps" || (t.tab == "Network" && wide) { column(mut v, t, "Duration", fixed(65.0)) }
+    }
+}
+
+priv fn cell(mut v: ui.View<Action>, key: str, value: str, width: f32, color: u32) {
+    let content = fit(mut v, value, width, ui.Font.sized(11.0, ui.FACE_MONO))
+    v.text_box(key, content, fixed(width), fixed(18.0), ink(mut v, color, 11.0, ui.FACE_MONO))
+}
+
+priv fn trace_view(mut v: ui.View<Action>, t: Table, line: Trace, w: f32, start: f64, at: f64, current: bool, page: u64, list: ui.Id) {
+    let future = at < line.at
+    let network = t.tab == "Network"
+    let timing = t.tab == "Steps" || (network && w > 535.0)
+    let active = current || (!future && (network || t.tab == "Steps") && (line.end == 0.0 || line.end > at))
+    let expanded = t.expanded == .Some(line.index)
+    let fg = trace_color(line, t.tab, active, future)
+    let secondary = if future { DIM } else { MUTED }
+    let item = v.open_col_ix(line.index, ui.Box { gap: 3.0 })
+    v.row("entry", ui.Box {
+        gap: 6.0, h: fixed(23.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0)
+        style: surface(mut v, if expanded || active { ACTIVE } else { SIDE }, 3.0, 0, true)
+    }) { mut v =>
+        v.on_click(.Table(.Details { index: line.index, at: line.at, page, list }))
+        cell(mut v, "time", "${decimal((line.at - start) / 1000.0, 3)}s", 57.0, if active { BLUE } else { secondary })
+        let color = if future { DIM } else if line.source == "stderr" { GOLD } else { status_color(line.source) }
+        cell(mut v, "kind", line.source, if network { 64.0 } else { 52.0 }, color)
+        if network {
+            let value = if line.code != 0 { "${line.code}" } else if line.error.is_empty() { "…" } else { "ERR" }
+            cell(mut v, "code", value, 41.0, if !future && line.code >= 200 && line.code < 300 { GREEN } else { fg })
+        }
+        let available = w - (if network { 225.0 } else { 166.0 }) - (if timing { 71.0 } else { 0.0 })
+        if line.repeats > 1 {
+            badge(mut v, "repeat", "×${line.repeats}", GOLD)
+            available -= 56.0
+        }
+        flex(mut v, "message", line.message, available, fg, 11.5, if t.tab == "Output" { ui.FACE_MONO } else { ui.FACE_REGULAR })
+        if timing { cell(mut v, "duration", if line.end > 0.0 { duration(line.end - line.at) } else { "…" }, 65.0, secondary) }
+    }
+    if expanded {
+        let detail = v.open_col("detail", ui.Box { gap: 5.0, pad: ui.Insets.all(8.0), style: surface(mut v, CARD, 5.0) })
+        if !line.info.is_empty() { label(mut v, line.info, MUTED, 11.0) }
+        mono(mut v, line.message, INK, 11.5)
+        if !line.error.is_empty() { mono(mut v, line.error, RED) }
+        small(mut v, "copy", "Copy", .Copy(line.message.clone()), .Normal)
+        v.end(move detail)
+    }
+    v.end(move item)
+}
+
+priv fn filter_chips(mut v: ui.View<Action>, t: Table, data: Traces, w: f32) {
+    if t.tab == "Steps" { return }
+    let keys: Vec<str> = match t.tab {
+        "Console" => ["All", "Errors", "Warnings"]
+        "Network" => ["All", "Doc", "Fetch", "JS", "CSS", "Img", "Other", "Errors"]
+        _ => ["All", "stdout", "stderr"]
+    }
+    let per: u64 = if w < 570.0 && t.tab == "Network" { 4 } else { keys.len() }
+    let n = (keys.len() + per - 1) / per
+    for i in 0..n {
+        let filters = row(mut v, "filters$i", 3.0)
+        for j in i * per..std.num.min((i + 1) * per, keys.len()) {
+            let k = keys[j]
+            let count = data.counts.lookup(k) ?? 0
+            small(mut v, k, "$k $count", .Table(.Filter(k.clone())), if t.filter == k { .Active } else { .Quiet })
+        }
+        if t.tab == "Output" {
+            let folded = if data.folded != 0 { " (${data.folded})" } else { "" }
+            let title = if w < 450.0 { "Fold$folded" } else { "Fold repeated stderr$folded" }
+            check_button(mut v, "dedup", title, t.dedup, .Table(.Dedup))
+        }
+        v.end(move filters)
+    }
+}
+
+priv fn export_controls(mut v: ui.View<Action>, d: Desktop, run: str, page: str) {
+    if d.exporting { label(mut v, "Exporting…", BLUE, 11.5) }
+    else { small(mut v, "export", "Export MP4", .Export { run: run.clone(), page: page.clone() }, .Normal) }
+    small(mut v, "folder", "Exports", .Exports)
+    v.describe(0, "Open exports folder")
+}
+
+priv fn inspect_tabs(mut v: ui.View<Action>, d: Desktop, t: Table, m: Model, page: Option<u64>, w: f32, focus: bool) {
+    let header = row(mut v, "tabs", 3.0)
+    let tabs: Vec<str> = if focus { ["Steps", "Network", "Console", "Output"] } else { ["Network", "Console", "Output"] }
+    for tab in tabs {
+        let count = ""
+        if page is .Some(i) {
+            let p = m.pages[i]
+            if tab == "Network" { count = " ${p.network.len()}" }
+            if tab == "Console" { count = " ${p.console.len()}" }
+            if tab == "Steps" && m.page_case(p) is .Some(test_case) { count = " ${test_case.steps_for(p).len()}" }
+        }
+        small(mut v, tab, "$tab$count", .Table(.Tab(tab.clone())), if t.tab == tab { .Active } else { .Quiet })
+    }
+    if !focus && w > 605.0 {
+        v.space()
+        if t.tab == "Output" {
+            mono(mut v, "Run ${m.id}", MUTED, 10.5)
+            small(mut v, "copy", "Copy ID", .Copy(m.id.clone()))
+        } else if page is .Some(i) {
+            if i > 0 { small(mut v, "older", "‹", .Table(.Select(m.pages[i - 1].id.clone())), .Normal) }
+            mono(mut v, "Page ${i + 1}/${m.pages.len()}")
+            if i + 1 < m.pages.len() { small(mut v, "newer", "›", .Table(.Select(m.pages[i + 1].id.clone())), .Normal) }
+        }
+        if d.replay && w > 705.0 && page is .Some(i) { export_controls(mut v, d, m.id, m.pages[i].id) }
+    }
+    v.end(move header)
+}
+
+priv fn current_trace(rows: Vec<Trace>, at: f64) -> u64 {
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if rows[i].at <= at { return i }
+    }
+    0
+}
+
+priv fn inspector(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32, h: f32, focus: bool) {
+    let t = d.pane.inspect()
+    let page = m.page_no(if focus { d.pane.focus.page.clone() } else { d.pane.selected_page.clone() })
+    if page.is_none() && !m.pages.is_empty() { page = .Some(m.pages.len() - 1) }
+    let start = if focus { d.pane.focus.player.start } else { m.start }
+    let at = if focus { d.pane.focus.player.at } else if d.replay { d.history.player.player.at } else { d.now }
+    let group = v.open_col("inspector", ui.Box { h: fixed(h), gap: 4.0, pad: ui.Insets.xy(9.0, 6.0), style: surface(mut v, SIDE) })
+    inspect_tabs(mut v, d, t, m, page, w, focus)
+    let data = traces(m, page, t)
+    let current = current_trace(data.rows, at)
+    let total = data.rows.len()
+    let room = if t.tab == "Steps" { h - 104.0 } else if t.tab == "Network" && w < 570.0 { h - 160.0 } else { h - 131.0 }
+    let visible = (px(room, 23.0, 4096.0) / 23.0).to_u64()
+    let follow = t.follow && t.sort == "Time" && !t.desc
+    let limit = if follow { visible } else { TRACE_PAGE }
+    let count = (total + limit - 1) / limit
+    let first = if follow {
+        let lead = if focus && t.tab != "Output" { visible / 3 } else { 0u64 }
+        std.num.max(visible, std.num.min(total, current + 1 + lead)) - visible
+    } else { std.num.min(t.page, std.num.max(count, 1) - 1) * limit }
+    let controls = row(mut v, "controls", 5.0)
+    edit(mut v, "search", "Filter ${std.text.ascii_lower_str(t.tab)}", t.search)
+    if !follow { pages(mut v, first / limit, count, false) }
+    small(mut v, "follow", if follow { "● Follow" } else { "Follow" }, .Table(.Follow), if follow { .Active } else { .Normal })
+    v.end(move controls)
+    filter_chips(mut v, t, data, w)
+    if total == 0 {
+        let empty = if page.is_none() && t.tab != "Output" { "Waiting for a browser page" } else { "No matching events" }
+        label(mut v, empty, MUTED, 12.0)
+    } else {
+        trace_header(mut v, t, w > 535.0)
+        let parent = v.scope_id()
+        let key = "events-${t.tab}-${m.id}"
+        let list = v.open_scroll("$key-${t.page}", ui.Box { h: .Fill })
+        for i in first..std.num.min(total, first + limit) {
+            let page_no = i / TRACE_PAGE
+            let highlight = focus && i == current && !t.desc && t.sort == "Time"
+            trace_view(mut v, t, data.rows[i], w, start, at, highlight, page_no, parent.child("$key-$page_no"))
+        }
+        v.end(move list)
+    }
+    v.end(move group)
+}
+
+// Follow renders a small moving slice. After switching to a full page, use
+// the selected row's actual layout to bring its newly expanded detail into view.
+priv fn reveal_trace(mut d: Desktop, mut scene: ui.Scene<Action>) -> bool {
+    let .Some(list) = d.reveal else { return false }
+    d.reveal = .None
+    let .Some(index) = d.pane.inspect().expanded else { return false }
+    let .Some(viewport) = scene.rect_of(list) else { return false }
+    let .Some(item) = scene.rect_of(list.index(index)) else { return false }
+    if item.y >= viewport.y && item.y + item.h <= viewport.y + viewport.h { return false }
+    let .Some(range) = scene.scroll_range(viewport.x + 4.0, viewport.y + 4.0) else { return false }
+    if range.key != list.bits { return false }
+    scene.eph.scroll_by(list, item.y - viewport.y, range.most, scene.now_ns)
+}

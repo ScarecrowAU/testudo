@@ -1,0 +1,98 @@
+namespace testudo
+
+test "CLI isolates Testudo flags from suite filters and runner switches" {
+    let opts = invocation(["playwright", "unit", "--quiet", "path with spaces", "--no-record", "--", "--quiet", "--grep", "--foo"])?
+    assert opts.dir == "path with spaces" && opts.filters == ["playwright", "unit"]
+    assert opts.quiet && !opts.record
+    assert opts.runner == ["--quiet", "--grep", "--foo"]
+    assert (try invocation(["--no-record"])).is_err()
+    assert (try invocation(["project", "--workers=3"])).is_err()
+    assert numeric_arg(["--limit", "3"], "--limit", 0)? == 3
+    assert (try numeric_arg(["--keep", "-4"], "--keep", 0)).is_err()
+    assert (try numeric_arg(["--keep"], "--keep", 0)).is_err()
+}
+
+test "prune rejects the whole command before applying destructive defaults or partial options" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let r = Recorder { policy: Retention {} }
+        r.save(store, sample_recording("old", 10.0, "passed")?)?
+        r.save(store, sample_recording("new", 30.0, "passed")?)?
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_DATA_DIR", tmp.path())?.set("TESTUDO_KEEP_RUNS", "0")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let invalid: Vec<Vec<str>> = [
+                ["prune", "--keep=500"], ["prune", "--kep", "5"], ["prune", "--keep"],
+                ["prune", "--keep", "0", "--max-frames", "1"], ["prune", "--keep", "0", "stray"],
+                ["prune", "--max-frames-mb", "-1"], ["prune", "--keep", "0", "--keep", "2"]
+            ]
+            for args in invalid {
+                assert (try cli_dispatch(args)).is_err()
+                assert store.runs()?.len() == 2 && exists(frame_path(tmp.path(), "old", "p"))
+            }
+            assert cli_dispatch(["prune", "--max-frames-mb", "0", "--keep", "1"])? == 0
+            assert store.finished()? == ["new"] && !exists(frame_path(tmp.path(), "new", "p"))
+        }
+    }
+}
+
+// Query from a separate connection as soon as stdout publishes runEnd.
+// Keep the reporter alive until then so process exit cannot mask a stale count.
+priv layer ReadWatchSummary(dir: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs, SQLite } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if std.bytes.starts_with(bytes, r#"{"type":"runEnd","#) {
+            let db = Database.open(join(dir, "testudo.db"), true) catch { Error { .. } => fail std.sys.io_of(std.os.EIO, dir) }
+            let count = db.scalar("SELECT passed FROM runs WHERE total=1 AND status='running'") ?? ""
+            db.close()
+            std.sys.write_text(join(dir, "observed"), count)?
+        }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    ..
+}
+
+test "CLI publishes a watch cycle after its counts are visible to history readers" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", tmp.path())?.unset("TESTUDO_KEEP_RUNS")
+        let reporter = r#"my $s = IO::Socket::UNIX->new(Peer => $ENV{TESTUDO_SOCKET}) or die $!;
+            for my $event ('{"type":"hello","runId":"'.$ENV{TESTUDO_RUN_ID}.'"}',
+                '{"type":"runBegin"}', '{"type":"testBegin","testId":"t","title":"cart"}',
+                '{"type":"testEnd","testId":"t","status":"passed"}', '{"type":"runEnd","status":"passed"}') {
+                print $s pack("NC", 1+length($event), 1), $event;
+            }
+            alarm 10;
+            until (-e 'observed') { select undef,undef,undef,0.005 }"#
+        let opts = invocation(["cmd:/usr/bin/perl", tmp.path().clone(), "--", "-MIO::Socket::UNIX", "-e", reporter])?
+        provide { std.sys.Env.Overlay(move patch), std.sys.Stdio.Capture } {
+            provide { ReadWatchSummary(tmp.path()) } {
+                assert cli_run(opts, tmp.path(), Settings {})? == 0
+            }
+            assert read_text(tmp.join("observed")?)? == "1"
+        }
+    }
+}
+
+test "a closed output pipe interrupts the active runner and finishes its history once" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", tmp.path())?
+            .unset("TESTUDO_KEEP_RUNS")
+        let opts = invocation(["cmd:/bin/sleep", tmp.path().clone(), "--", "30"])?
+        provide { std.sys.Env.Overlay(move patch), std.sys.Stdio.BrokenPipe } {
+            assert cli_run(opts, tmp.path(), Settings {})? == 141
+        }
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = store.runs()?
+        assert runs.len() == 1 && runs[0].status == "interrupted"
+        let events = store.events(runs[0].id)?
+        assert events.len() == 3
+        assert text(json(events[0][1])?, "type") == "runStarted"
+        assert text(json(events[2][1])?, "type") == "processExited"
+    }
+}

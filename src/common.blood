@@ -1,0 +1,190 @@
+// Shared path, host and wire-format operations. External JSON is always data.
+namespace testudo
+
+pub struct Error { message: str }
+
+priv fn io_error(e: std.sys.IoError) -> Error { Error { message: "${e.path}: ${e.kind.message()}" } }
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read(path) catch { e => fail io_error(e) }
+}
+
+priv fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_atomic(path, bytes) catch { e => fail io_error(e) }
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { fail Error { message: "$path: ${kind.message()}" } }
+        }
+    }
+}
+
+priv fn remove_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove_tree(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { fail Error { message: "$path: ${kind.message()}" } }
+        }
+    }
+}
+
+priv fn cleanup(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    remove_dir(dir) catch { Error { message } => warn("Removing temporary files: $message") }
+}
+
+priv fn env(name: str, fallback: str = "") -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback.clone()
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    info.kind is .Dir
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "$path: ${kind.message()}" }
+        std.Malformed { .. } => fail Error { message: "$path: expected UTF-8" }
+    }
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_atomic(path, text) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "$path: ${kind.message()}" }
+    }
+}
+
+priv fn mkdir(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "$path: ${kind.message()}" }
+    }
+}
+
+priv fn ancestors(path: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    let current = path.clone()
+    while !current.is_empty() {
+        dirs.push(current.clone())
+        let next = std.path.parent(current) ?? ""
+        if next == current { break }
+        current = next
+    }
+    dirs
+}
+
+priv fn join(dir: str, name: str) -> str {
+    if name.starts_with("/") { return name.clone() }
+    std.path.join(dir, name)
+}
+
+priv fn under(root: str, path: str) -> bool {
+    path == root || path.starts_with(if root == "/" { "/" } else { "$root/" })
+}
+
+priv fn safe_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 200 || s.starts_with(".") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') { return false }
+    }
+    true
+}
+
+// New recording identifiers must survive the legacy filename mapping unchanged.
+priv fn recording_id(s: str) -> bool { safe_id(s) && !s.contains(".") }
+
+priv fn quote(arg: str) -> str {
+    if !arg.is_empty() {
+        let plain = for i in 0..arg.len() {
+            let b = arg.byte(i)
+            if b >= 128 || (!std.text.is_ascii_alnum(b) && !"-_./:=,@%+".contains(arg[i..i + 1])) {
+                break false
+            }
+        } else { true }
+        if plain { return arg.clone() }
+    }
+    let escaped = arg.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn json(s: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(s) catch {
+        std.json.Bad { at, expected, .. } => fail Error { message: "invalid JSON at byte $at (expected $expected)" }
+    }
+}
+
+priv fn field(obj: std.json.Value, name: str) -> std.json.Value {
+    obj.get(name) ?? .Null
+}
+
+priv fn text(obj: std.json.Value, name: str, fallback: str = "") -> str {
+    if obj.get_view(name) is .Some(v) { return v.as_str() ?? fallback.clone() }
+    fallback.clone()
+}
+
+priv fn number(obj: std.json.Value, name: str, fallback: f64 = 0.0) -> f64 {
+    if obj.get_view(name) is .Some(v) { return v.as_f64() ?? fallback }
+    fallback
+}
+
+priv fn uint(obj: std.json.Value, name: str, fallback: u64 = 0) -> u64 {
+    if obj.get_view(name) is .Some(v) { return v.as_u64() ?? fallback }
+    fallback
+}
+
+priv fn flag(obj: std.json.Value, name: str, fallback: bool = false) -> bool {
+    if obj.get_view(name) is .Some(v) { return v.as_bool() ?? fallback }
+    fallback
+}
+
+priv fn keys(obj: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if obj is .Object { keys: names, .. } {
+        for i in 0..names.len() { out.push(names.get(i).clone()) }
+    }
+    out
+}
+
+priv fn entries(obj: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if obj is .List(items) {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+priv fn string_list(obj: std.json.Value) -> Vec<str> fails { Error } {
+    if !obj.is_array() { fail Error { message: "expected an array" } }
+    let out: Vec<str> = []
+    for item in entries(obj) {
+        let .Some(s) = item.as_str() else { fail Error { message: "expected a string" } }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn obj_string(s: str) -> str { std.json.encode(s) }
+priv fn decimal(n: f64, places: u64 = 1) -> str { std.text.fmt_f64_fixed(n, places) }
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000).to_u64()
+}
+
+priv fn timestamp() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1000000.0 }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn out(line: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { kind, .. } => std.sys.Process.exit(if kind is .BrokenPipe { 141 } else { 1 })
+    }
+}
+
+priv fn warn(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }

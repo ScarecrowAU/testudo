@@ -1,0 +1,119 @@
+// Local HTML reviews retain the recorded verdict. Exploratory comparisons
+// load relative image paths so that pruning also removes those images.
+namespace testudo
+
+@derive(std.Json)
+priv struct Source {
+    label: str
+    time: Option<f64> = .None
+    summary: str = ""
+    image: str = ""
+    mask: str = ""
+}
+
+@derive(std.Json)
+priv struct Review {
+    story: str
+    attempt: u64
+    run: str
+    recorded: Vec<str>
+    actual: str = ""
+    environment: str = ""
+    sources: Vec<Source> = []
+    originals: u64 = 0
+}
+
+pub struct Artifact { id: str, summary: str, seq: u64 = 0 }
+
+// A retained baseline PNG is enough for future comparisons, but only an
+// attempt directory can supply a review. Snapshot once outside the draw loop.
+priv fn retained_reviews(data: str, run: str) -> Set<str> needs { std.sys.Fs } {
+    let ids: Set<str> = Set.new()
+    for entry in std.sys.Fs.list(frames_folder(data, run)) ?? [] {
+        if !(entry.kind is .Dir) { continue }
+        let id = entry.name.strip_prefix("visual-") catch { NotFound { .. } => continue }
+        let _ = ids.insert(id.clone())
+    }
+    ids
+}
+
+priv fn prior_source(data: str, run: str, p: Prior, img: image.Image, policy: Policy) -> Source needs { std.sys.Fs } fails { Error } {
+    let label = "${p.run} · ${p.status} · ${img.w}×${img.h}"
+    let file = prior_image(data, p)
+    let reference = png(read_bytes(file) ?? []) catch {
+        Error { .. } => return Source { label: "$label · unavailable", time: .Some(p.start) }
+    }
+    let diff = compare_pixels(reference, img, policy)?
+    let path = std.path.relative(frames_folder(data, run), file)
+    Source { label, time: .Some(p.start), summary: diff.summary.clone(), image: path, mask: std.enc.base64_str(png_bytes(diff.mask)?, .Standard) }
+}
+
+priv fn review_entry(store: Store, run: str, item: Artifact, attempt: u64) -> Review needs { SQLite, std.sys.Fs } fails { Error } {
+    if item.id.starts_with("error-") {
+        return Review { story: item.summary.split(" · ")[0].clone(), attempt, run: run.clone(), recorded: [item.summary.clone()] }
+    }
+    let dir = visual_folder(store.data, run, item.id)
+    let raw = read_text(join(dir, "snapshot.json")) catch {
+        Error { .. } => fail Error { message: "Visual comparison unavailable: recording expired or missing" }
+    }
+    let snap = decode_snapshot(raw)?
+    let prefix = "visual-${sanitize(item.id)}/"
+    let actual = png(read_bytes(join(dir, "actual.png"))?)?
+    let sources: Vec<Source> = []
+    for pair in snap.pairs {
+        if !safe_id(pair.mask) || !safe_id(pair.image) { fail Error { message: "Invalid category mask or image" } }
+        let mask = std.enc.base64_str(read_bytes(join(dir, pair.mask))?, .Standard)
+        sources.push(Source { label: pair.label.clone(), summary: pair.summary.clone(), image: "$prefix${pair.image}", mask })
+    }
+    let originals = sources.len()
+    let policy = policy_for(field(snap.capture, "comparison"), "previous")?
+    for prior in visual_history(store.db, snap.identity, run, false)? {
+        sources.push(prior_source(store.data, run, prior, actual, policy)?)
+    }
+    Review {
+        story: text(snap.capture, "story"), attempt: uint(snap.capture, "attempt"), run: run.clone()
+        recorded: snap.messages.clone(), actual: "${prefix}actual.png", environment: text(snap.capture, "environment")
+        sources, originals
+    }
+}
+
+priv fn report(store: Store, run: str, artifacts: Vec<Artifact>, template: str = REVIEW_HTML) -> str needs { SQLite, std.sys.Fs } fails { Error } {
+    if artifacts.is_empty() { fail Error { message: "No captures" } }
+    let list: Vec<Review> = []
+    // Failed-only retention can remove a passing retry from this group.
+    // Keep original attempt numbers, including errors without image files.
+    for i in 0..artifacts.len() {
+        let item = artifacts[i]
+        if !item.id.starts_with("error-") && !is_dir(visual_folder(store.data, run, item.id)) { continue }
+        list.push(review_entry(store, run, item, i + 1)?)
+    }
+    if list.is_empty() { fail Error { message: "Visual comparison unavailable: recording expired or missing" } }
+    let root = frames_folder(store.data, run)
+    mkdir(root)?
+    let file = join(root, "review-${sanitize(artifacts[artifacts.len() - 1].id)}.html")
+    let data = std.json.encode(list).replace("<", "\\u003c")
+    write_text(file, template.replace("/*CAPTURES*/", data))?
+    file
+}
+
+priv struct VisualGroup { test_id: str, items: Vec<Artifact> = [] }
+
+// Retries in one cycle share a review. A later watch cycle can reuse the
+// test ID and have a different reference or a different retention outcome.
+priv fn visual_groups(store: Store, run: str) -> Vec<VisualGroup> needs { SQLite } fails { Error } {
+    let groups: Vec<VisualGroup> = []
+    let indices: Map<str, u64> = Map.new()
+    for row in store.db.rows("""
+        SELECT json_extract(json,'$.type'),json_extract(json,'$.testId'),json_extract(json,'$.artifact'),json_extract(json,'$.summary')
+        FROM events WHERE run_id=? AND json_extract(json,'$.type') IN ('runBegin','visualComparison') ORDER BY seq
+        """, [run.clone()])? {
+        if row[0] == "runBegin" { indices.clear(); continue }
+        let index = indices.get(row[1]) ?? groups.len()
+        if index == groups.len() {
+            indices.insert(row[1].clone(), index)
+            groups.push(VisualGroup { test_id: row[1].clone() })
+        }
+        groups[index].items.push(Artifact { id: row[2].clone(), summary: row[3].clone() })
+    }
+    groups
+}

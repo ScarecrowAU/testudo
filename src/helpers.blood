@@ -1,0 +1,285 @@
+// Slow, cancellable operations run outside the window's event loop. A tag
+// result belongs to one scan and an update answer to one channel generation.
+namespace testudo
+
+// Watch the launch path, since self_path() can point at a deleted inode
+// after an atomic install. Ignore ctime: making a rollback hard link changes it.
+@derive(Copy, Eq)
+priv struct BuildStamp { device: u64, inode: u64, modified: i64, size: u64 }
+
+priv fn build_stamp(path: str) -> Option<BuildStamp> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(s.kind is .File) || s.len == 0 || s.mode & 0o111 == 0 { return .None }
+    .Some(BuildStamp { device: s.dev, inode: s.inode, modified: s.modified.ns, size: s.len })
+}
+
+pub struct Updates {
+    priv adapters: Option<str> = .None
+    priv running: Option<BuildStamp> = .None
+    priv observed: Option<BuildStamp> = .None
+    priv candidate: Option<BuildStamp> = .None
+    priv next_probe: u64 = 0
+    generation: u64 = 0
+    checked: u64 = 0
+    status: str = ""
+    checking: bool = false
+    installing: bool = false
+    ready: bool = false
+    dismissed: bool = false
+    available: Option<Update> = .None
+    reason: str = ""
+}
+
+pub fn Updates.watch(mut u: Updates, path: str) needs { std.sys.Fs } {
+    u.running = build_stamp(path)
+    u.observed = u.running
+    // Pin the installer's choice before publication can change preload.mjs.
+    if installed_adapters(std.path.parent(path) ?? "/") is .Some(root) {
+        u.adapters = .Some(std.sys.Fs.resolve(root) ?? root.clone())
+    }
+}
+
+pub fn Updates.pending(u: Updates, exe: str) -> bool needs { std.sys.Fs } {
+    let .Ok(bin) = try std.path.parent(exe) else { return true }
+    if u.adapters is .Some(dir) && has_update_marker(dir) { return true }
+    has_update_marker(bin)
+}
+
+pub fn Updates.probe(mut u: Updates, path: str, time: u64) -> bool needs { std.sys.Fs } {
+    if time < u.next_probe || u.installing { return false }
+    u.next_probe = time + 1000
+    let stamp = build_stamp(path)
+    // The CLI can pause between renames or leave backups after a failed
+    // rollback. Withdraw an earlier offer and sample afresh after cleanup.
+    if (u.ready || stamp != u.observed) && u.pending(path) {
+        u.candidate = .None
+        if !u.ready { return false }
+        u.ready = false
+        u.observed = u.running
+        u.status = ""
+        return true
+    }
+    // A linker may remove, truncate or rewrite the output before publishing it.
+    if stamp.is_none() || stamp == u.observed { u.candidate = .None; return false }
+    if u.running.is_none() { u.running = stamp; u.observed = stamp; return false }
+    if stamp != u.candidate { u.candidate = stamp; return false }
+    u.candidate = .None
+    u.observed = stamp
+    u.generation += 1
+    u.checking = false
+    u.available = .None
+    u.dismissed = false
+    u.ready = stamp != u.running
+    u.status = if u.ready { "New build detected. Restart Testudo to use it." } else { "" }
+    true
+}
+
+priv fn update_helper(args: Vec<str>) needs { std.sys.Host } fails { Error } {
+    let channel = channel_name(args.get(1) ?? "")?
+    let next = check_update(channel)?
+    if args.len() > 2 {
+        let .Some(update) = next else { fail Error { message: "This update is no longer available." } }
+        if update.revision != args[2] { fail Error { message: "A newer update appeared. Check for updates again." } }
+        install_update(update)?
+    }
+    out(std.json.encode(next))
+}
+
+pub enum Task {
+    Tags { revision: u64, index: u64 }
+    Check(u64)
+    Install(u64)
+    Export(str)
+    Review
+}
+
+pub struct Helper { process: Process, task: Task, priv listing: TagListing = TagListing {} }
+
+pub struct Helpers {
+    items: Vec<Helper>
+}
+
+pub fn Helpers.new() -> Helpers { Helpers { items: Vec.new_linear() } }
+
+// SIGINT interrupts downloads and builds. During publication the installer
+// catches it until replacement or rollback has finished. Never send SIGKILL
+// to that helper, even if a slow filesystem outlasts the shutdown grace period.
+pub fn Helper.close(move item: Helper, grace_ns: u64 = 7000000000) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Posix } {
+    if item.task is .Install(_) && item.process.exit.is_none() {
+        item.process.stop()
+        if (item.process.io.wait_within(grace_ns) ?? .None).is_none() {
+            warn("The update helper is still finishing. Wait for it before restarting Testudo.")
+            let Helper { process, .. } = move item
+            let Process { io, .. } = move process
+            if move io.detach() is .Err(e) {
+                let std.sys.IoDetachError { child, .. } = move e
+                if (try child.wait()) is .Err(e) { warn("Waiting for the update helper: ${e.kind.message()}") }
+            }
+            return
+        }
+    }
+    item.process.close()
+}
+
+pub fn Helpers.close(move h: Helpers) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Posix } {
+    let Helpers { items } = move h
+    items.drain_with { move item => item.close() }
+}
+
+pub fn Helpers.tags(mut h: Helpers, mut p: ProjectView, index: u64) needs { std.sys.Host, SQLite } {
+    if index >= p.drafts.len() || p.drafts[index].loading || p.suites[index].kind != "playwright" { return }
+    p.drafts[index].problem = ""
+    let cmd = try { tag_command(p.suites[index], adapters_dir()?)? } catch {
+        Error { message } => { p.drafts[index].problem = message; return }
+    }
+    let process = Process.spawn(cmd) catch { Error { message } => { p.drafts[index].problem = message; return } }
+    p.drafts[index].loading = true
+    h.items.push_linear(Helper { process: move process, task: .Tags { revision: p.revision, index } })
+}
+
+pub fn Helpers.update(mut h: Helpers, mut u: Updates, channel: str, install: bool) needs { std.sys.Host } fails { Error } {
+    if u.installing || u.checking || u.ready { return }
+    let cmd = std.sys.command(executable()?)
+    cmd.args = ["--update-helper", channel.clone()]
+    if install {
+        let .Some(next) = u.available else { fail Error { message: "Check for an update first." } }
+        if next.channel != channel { fail Error { message: "The update channel changed. Check again." } }
+        cmd.args.push(next.revision.clone())
+    }
+    u.checked = now_ms()
+    let process = Process.spawn(cmd)?
+    u.generation += 1
+    u.dismissed = false
+    u.checking = !install
+    u.installing = install
+    u.status = if install { "Getting update…" } else { "Checking GitHub…" }
+    h.items.push_linear(Helper {
+        process: move process, task: if install { .Install(u.generation) } else { .Check(u.generation) }
+    })
+}
+
+// Both operations can read and decode hundreds of images. Use an independent
+// process so the window can keep draining live runner sockets meanwhile.
+pub fn Helpers.background(mut h: Helpers, exe: str, move task: Task, args: Vec<str>)
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let cmd = std.sys.command(exe)
+    cmd.args = [if task is .Review { "--review-helper" } else { "--export-helper" }]
+    for arg in args { cmd.args.push(arg.clone()) }
+    let process = Process.spawn(cmd)?
+    h.items.push_linear(Helper { process: move process, task: move task })
+}
+
+priv fn tail_line(text: str) -> str {
+    let lines = text.trim().lines()
+    lines.try_pop() ?? ""
+}
+
+priv fn complete_helper(item: Helper, mut d: Desktop) needs { std.sys.Fs } fails { Error } {
+    let stdout = item.process.stdout.to_str() ?? ""
+    let stderr = item.process.stderr.to_str() ?? ""
+    let success = item.process.exit is .Some(.Code(0))
+    let error = if item.process.signal != 0 { "Timed out." }
+        else if !stderr.trim().is_empty() { tail_line(stderr) }
+        else if !stdout.trim().is_empty() { tail_line(stdout) }
+        else { "Process failed." }
+    match item.task {
+        .Review => {
+            d.reviewing = false
+            if !success { fail Error { message: error } }
+        }
+        .Export(path) => {
+            d.exporting = false
+            if !success { fail Error { message: error } }
+            d.message = "Exported $path"
+        }
+        .Tags { revision, index } => {
+            if revision != d.project.revision || index >= d.project.drafts.len() { return }
+            d.project.drafts[index].loading = false
+            if !success { d.project.drafts[index].problem = error; return }
+            d.project.drafts[index].tags = item.listing.result() catch {
+                Error { message } => { d.project.drafts[index].problem = message; return }
+            }
+        }
+        .Install(rev) => {
+            if rev != d.prefs.updates.generation { return }
+            d.prefs.updates.installing = false
+            if !success { d.prefs.updates.status = error.clone(); fail Error { message: error } }
+            d.prefs.updates.available = .None
+            if d.prefs.updates.pending(d.exe) {
+                d.prefs.updates.status = "Update cleanup is incomplete. Restart is unavailable."
+                return
+            }
+            d.prefs.updates.ready = true
+            d.prefs.updates.observed = build_stamp(d.exe)
+            d.prefs.updates.candidate = .None
+            d.prefs.updates.dismissed = false
+            d.prefs.updates.status = "Update installed. Restart Testudo to use it."
+        }
+        .Check(rev) => {
+            if rev != d.prefs.updates.generation { return }
+            d.prefs.updates.checking = false
+            if !success { d.prefs.updates.status = error; return }
+            d.prefs.updates.available = std.json.decode<Option<Update>>(stdout) catch {
+                std.json.Bad { .. } => { d.prefs.updates.status = "Invalid update response."; return }
+            }
+            d.prefs.updates.status = if d.prefs.updates.available is .Some(u) { "${u.label} is available." } else { "Up to date." }
+        }
+    }
+}
+
+pub fn Helpers.advance(mut h: Helpers, mut d: Desktop) -> bool
+    needs { std.sys.Host, Posix } fails { Error } {
+    let dirty = false
+    let i = h.items.len_linear()
+    while i > 0 {
+        i -= 1
+        let stale = match h.items[i].task {
+            .Tags { revision, .. } => revision != d.project.revision
+            .Check(rev) => rev != d.prefs.updates.generation
+            _ => false
+        }
+        let limit: u64 = match h.items[i].task { .Tags { .. } => 60000, .Check(_) => 190000, _ => 4200000 }
+        if stale || now_ms() - h.items[i].process.start > limit ||
+            h.items[i].process.stdout.len() > 8388608 || h.items[i].process.stderr.len() > 8388608 {
+            h.items[i].process.stop()
+        }
+        let allow_kill = !(h.items[i].task is .Install(_))
+        let ended = h.items[i].process.advance(allow_kill) catch { Error { .. } => true }
+        if h.items[i].task is .Tags { .. } {
+            let eof = ended || h.items[i].process.out_eof
+            h.items[i].listing.consume(mut h.items[i].process.stdout, eof)
+            let len = h.items[i].process.stderr.len()
+            if len > 8192 { h.items[i].process.stderr.consume(len - 8192) }
+        }
+        if !ended {
+            if h.items[i].task is .Install(_) && !h.items[i].process.stderr.is_empty() {
+                let line = tail_line(h.items[i].process.stderr.to_str() ?? "")
+                if !line.is_empty() && line != d.prefs.updates.status { d.prefs.updates.status = line; dirty = true }
+            }
+            continue
+        }
+        let item = h.items.swap_remove(i) catch { NotFound { .. } => continue }
+        defer item.close()
+        complete_helper(item, mut d)?
+        dirty = true
+    }
+    dirty
+}
+
+priv fn open_external(path: str) needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let _ = tool_output(if std.os.target() is .MacOs { "open" } else { "xdg-open" }, [path.clone()], 15)?
+}
+
+priv fn relaunch(path: str, dir: str) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(path)
+    if !dir.is_empty() { cmd.args = [dir.clone()] }
+    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        e => fail io_error(e)
+    }
+    let result = io.detach()
+    if move result is .Err(e) {
+        let std.sys.IoDetachError { child, error } = move e
+        child.abort()
+        fail io_error(error)
+    }
+}

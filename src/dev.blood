@@ -1,0 +1,117 @@
+// `make dev` keeps the running window until both replacement programs build.
+// Watching the working tree also catches renames and atomic editor saves.
+namespace testudo
+
+priv fn watched_files(dir: str, mut paths: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.starts_with(".") { continue }
+        let path = join(dir, e.name)
+        if e.kind is .Dir { watched_files(path, mut paths) }
+        else if e.name.ends_with(".blood") { paths.push(move path) }
+    }
+}
+
+priv fn dev_snapshot() -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = ["package.blood", "package.lock", "scripts/blood", "scripts/blood-cc",
+        "scripts/linux-toolchain", "native/x11-cursor.h", "scripts/build", "dev/.env"]
+    watched_files("src", mut paths)
+    paths.sort()
+    let result: Vec<str> = []
+    for path in paths {
+        let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        result.push("$path:${s.inode}:${s.modified.ns}:${s.len}")
+    }
+    result
+}
+
+priv fn dev_vars(mut vars: Map<str, str>, source: str, log: str) {
+    let file: Map<str, str> = Map.new()
+    dotenv(mut file, source)
+    for name in file.keys_view() {
+        if name.starts_with("TESTUDO_") && !vars.contains(name) { vars.insert(name.clone(), file.get(name) ?? "") }
+    }
+    vars.insert("TESTUDO_LOG_FILE", log.clone())
+}
+
+priv fn dev_window(args: Vec<str>) -> std.sys.IoChild needs { std.sys.Host } fails { Error } {
+    let cmd = std.sys.command("target/debug/testudo")
+    cmd.args = args.clone()
+    let dir = std.sys.Fs.resolve("target/dev") catch { e => fail io_error(e) }
+    let log = join(dir, "testudo.log")
+    std.sys.Fs.rename(log, join(dir, "testudo.prev.log")) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { warn("Rotating testudo.log: ${kind.message()}") }
+        }
+    }
+    let vars = host_vars()
+    dev_vars(mut vars, read_text("dev/.env") ?? "", log)
+    let values: Vec<str> = []
+    for key in vars.keys_view() {
+        if vars.get_view(key) is .Some(v) { values.push("$key=$v") }
+    }
+    cmd.env = .Some(move values)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    }) catch { e => fail io_error(e) }
+}
+
+priv fn stop_window(mut apps: Vec<std.sys.IoChild>) needs { std.sys.Process, std.sys.Stdio, Posix } {
+    let app = apps.pop_linear() catch { NotFound { .. } => return }
+    if (app.try_wait() ?? .None).is_none() { let _ = Posix.signal(app.pid().to_i32(), 15) ?? -1 }
+    if (app.wait_within(15000000000) ?? .None).is_none() { app.abort(); return }
+    let _ = app.close_exit() catch { std.sys.IoError { kind, .. } => { warn("Closing Testudo: ${kind.message()}"); return } }
+}
+
+priv fn watch(args: Vec<str>) needs { std.sys.Host, Posix } fails { Error } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail io_error(e) }
+    defer { let _ = try signals.close() }
+    let apps: Vec<std.sys.IoChild> = Vec.new_linear()
+    defer { stop_window(mut apps); apps.drain_with { move child => child.abort() } }
+    let build = std.sys.command("scripts/build")
+    build.args = ["debug"]
+    build.stdout = .Inherit
+    build.stderr = .Inherit
+    warn("Watching src/ and the manifest. Adapter edits apply on the next run.")
+    let sources = dev_snapshot()
+    let dirty = true
+    loop {
+        if !apps.is_empty_linear() {
+            if (apps[0].try_wait() catch { e => fail io_error(e) }) is .Some(status) {
+                stop_window(mut apps)
+                if status == .Code(0) || status == .Signal(2) { return }
+                warn("Testudo exited ($status); waiting for edits.")
+            }
+        }
+        if dirty {
+            let result = std.sys.Process.run_status(build) catch { e => fail io_error(e) }
+            if (std.sys.Signals.try_recv(signals) catch { e => fail io_error(e) }).is_some() { return }
+            let latest = dev_snapshot()
+            if sources != latest { sources = move latest; continue }
+            dirty = false
+            if result.status == .Code(0) {
+                stop_window(mut apps)
+                apps.push_linear(dev_window(args)?)
+            } else { warn("Build failed; waiting for edits.") }
+        }
+        if (std.sys.Signals.wait(signals, .Some(400000000)) catch { e => fail io_error(e) }).is_some() { return }
+        let next = dev_snapshot()
+        if sources == next { continue }
+        sources = move next
+        // Debounce saves before rebuilding. Changes during the build are
+        // picked up by the second snapshot above.
+        while true {
+            if (std.sys.Signals.wait(signals, .Some(300000000)) catch { e => fail io_error(e) }).is_some() { return }
+            let settled = dev_snapshot()
+            if settled == sources { break }
+            sources = move settled
+        }
+        dirty = true
+    }
+}
+
+pub fn testudo.dev.main() -> u8 {
+    provide { std.sys.Host, Posix } {
+        watch(std.os.args()) catch { Error { message } => { warn("dev: $message"); return 1 } }
+        0
+    }
+}

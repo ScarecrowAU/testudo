@@ -1,0 +1,278 @@
+// Headless entry point. Each command uses the same discovery, execution and
+// storage services as the desktop; only event presentation differs.
+namespace testudo
+
+priv const USAGE: str = """
+    usage:
+      testudo-cli suites <dir>
+      testudo-cli run [FILTER...] <dir> [--no-record] [--quiet] [-- runner args...]
+      testudo-cli run cmd:PROGRAM <dir> [-- args...]
+      testudo-cli history [--limit N]
+      testudo-cli show <run-id>
+      testudo-cli visuals <run-id>
+      testudo-cli export <run-id> <page-id> <out.mp4> [--fps N]
+      testudo-cli prune [--keep N] [--max-frames-mb N]
+      testudo-cli update [--check] [--channel stable|bleeding-edge]
+
+    FILTER matches playwright, vitest or part of a suite name. With no filters, all suites run.
+    Storage: TESTUDO_DATA_DIR, Settings, XDG_DATA_HOME/testudo or ~/.local/share/testudo.
+    Retention: TESTUDO_KEEP_RUNS (200), TESTUDO_MAX_FRAMES_MB (5120), TESTUDO_KEEP_FRAMES=all|failed.
+    """
+
+priv fn numeric_value(args: Vec<str>, i: u64) -> u64 fails { Error } {
+    let key = args[i]
+    let s = args.get(i + 1) catch { NotFound { .. } => fail Error { message: "Expected a value after $key" } }
+    std.num.parse_u64(s) catch { _ => fail Error { message: "Expected a nonnegative integer after $key" } }
+}
+
+priv fn numeric_arg(args: Vec<str>, key: str, fallback: u64) -> u64 fails { Error } {
+    let i = args.index_of(key) catch { NotFound { .. } => return fallback }
+    numeric_value(args, i)?
+}
+
+// Validate the entire deletion request before opening the store. Ignoring
+// a misspelled limit would silently apply the configured retention policy.
+priv fn prune_policy(args: Vec<str>) -> Retention needs { std.sys.Env } fails { Error } {
+    let policy = Retention.load()
+    let seen: Set<str> = Set.new()
+    let i: u64 = 1
+    while i < args.len() {
+        let key = args[i]
+        if !seen.insert(key.clone()) { fail Error { message: "Duplicate prune option: $key" } }
+        match key {
+            "--keep" => policy.runs = numeric_value(args, i)?
+            "--max-frames-mb" => policy.frame_mb = numeric_value(args, i)?
+            _ => fail Error { message: "Unknown prune option: $key. Use --keep N or --max-frames-mb N." }
+        }
+        i += 2
+    }
+    policy
+}
+
+priv fn print_suites(suites: Vec<Suite>) needs { std.sys.Stdio, std.sys.Process } {
+    if suites.is_empty() { out("no test suites found") }
+    for s in suites {
+        let status = if s.problem.is_empty() { "ready" } else { "-    " }
+        let version = if s.version.is_empty() { "" } else { " ${s.version}" }
+        out("$status  ${s.label}$version    [${s.id}]")
+        if !s.problem.is_empty() { out("         ✘ ${s.problem}") }
+        if !s.warning.is_empty() { out("         ⚠ ${s.warning}") }
+        if !s.install.is_empty() { out("           ${s.install}") }
+    }
+}
+
+priv fn pad(s: str, width: u64, right: bool = false) -> str {
+    if s.len() >= width { return s.clone() }
+    let spaces = ""
+    for _i in s.len()..width { spaces.push(" ") }
+    if right { "$spaces$s" } else { "$s$spaces" }
+}
+
+priv fn print_history(store: Store, limit: u64) needs { SQLite, std.sys.Stdio, std.sys.Process } fails { Error } {
+    out("run                         status       pass  fail  skip     secs  label")
+    for r in store.runs(limit)? {
+        let seconds = if r.end == 0.0 { "" } else { decimal((r.end - r.start) / 1000.0) }
+        let counts = "${pad("${r.passed}", 5, true)} ${pad("${r.failed}", 5, true)} ${pad("${r.skipped}", 5, true)}"
+        out("${pad(r.id, 27)} ${pad(r.status, 11)} $counts ${pad(seconds, 8, true)}  ${r.label}")
+    }
+}
+
+priv fn print_run(store: Store, id: str) needs { SQLite, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Error } {
+    let r = store.run(id)?
+    out("$id [${r.status}] ${r.label}  cwd=${r.cwd}\n\ntests:")
+    for row in store.db.rows("SELECT json_extract(json,'$.summary') FROM events WHERE run_id=? AND json_extract(json,'$.type')='visualComparison' ORDER BY seq", [id.clone()])? {
+        out("  ${row[0]}")
+    }
+    for row in store.db.rows("SELECT title,status,duration_ms FROM tests WHERE run_id=? ORDER BY started_at", [id.clone()])? {
+        if row[1].is_empty() { out("  …  ${row[0]}") }
+        else {
+            let first = row[1].floor_char_boundary(1)
+            let status = "${std.text.ascii_upper_str(row[1][0..first].clone())}${row[1][first..row[1].len()]}"
+            out("  $status  ${row[0]} (${decimal(row_time(row, 2), 0)}ms)")
+        }
+    }
+    out("\npages:")
+    for row in store.pages(id)? {
+        let file = frame_path(store.data, id, row[0])
+        let path = if exists(file) { file } else { "(no recording)" }
+        out("  ${pad(row[0], 12)} ${pad(row[2], 9)} frames=${pad(row[5], 5)} test=${row[1]}  $path")
+    }
+    let count = store.db.scalar("SELECT count(*) FROM events WHERE run_id=?", [id.clone()])?
+    out("\n$count events")
+}
+
+priv fn print_visuals(store: Store, id: str, test_id: str = "") needs { SQLite, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Error } {
+    let groups = visual_groups(store, id)?
+    if groups.is_empty() { fail Error { message: "No lossless Storybook captures available for $id" } }
+    let generated = false
+    groups.sort_by { a, b => a.test_id.cmp(b.test_id) }
+    for group in groups {
+        if !test_id.is_empty() && group.test_id != test_id { continue }
+        let file = report(store, id, group.items) catch {
+            Error { message } => { warn("${group.test_id}: $message"); continue }
+        }
+        out(file)
+        generated = true
+    }
+    if !generated { fail Error { message: "No retained visual comparisons for $id" } }
+}
+
+priv struct Invocation {
+    dir: str
+    filters: Vec<str>
+    runner: Vec<str>
+    quiet: bool
+    record: bool
+}
+
+priv fn invocation(args: Vec<str>) -> Invocation fails { Error } {
+    let i = args.index_of("--") ?? args.len()
+    let ours = args.slice(0, i)
+    let runner = if i < args.len() { args.slice(i + 1, args.len()) } else { [] }
+    let filters: Vec<str> = []
+    for a in ours {
+        if a == "--quiet" || a == "--no-record" { continue }
+        if a.starts_with("--") { fail Error { message: "Unknown option $a. Put runner arguments after --." } }
+        filters.push(a.clone())
+    }
+    let dir = filters.pop() catch { NotFound { .. } => fail Error { message: USAGE } }
+    Invocation { dir, filters, runner, quiet: ours.contains("--quiet"), record: !ours.contains("--no-record") }
+}
+
+priv fn print_batch(batch: Vec<Message>, labels: Map<str, str>, quiet: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for m in batch {
+        if !m.jpeg.is_empty() { continue }
+        let tag = if labels.len() > 1 { "[${labels.get(m.run) ?? "?"}] " } else { "" }
+        let line = match text(m.obj, "type") {
+            "visualComparison" => text(m.obj, "summary")
+            "stdio" => "| ${text(m.obj, "line")}"
+            "processExited" => continue
+            _ => { if quiet { continue }; m.raw.clone() }
+        }
+        std.sys.Stdio.write_out("$tag$line\n")?
+    }
+}
+
+priv fn cli_run(options: Invocation, data: str, settings: Settings) -> u8 needs { std.sys.Host, SQLite, Posix } fails { Error } {
+    if !is_dir(options.dir) { fail Error { message: "${options.dir} is not a directory\n\n$USAGE" } }
+    let dir = std.sys.Fs.resolve(options.dir) catch { e => fail io_error(e) }
+    let suites: Vec<Suite> = []
+    let selected: Vec<Suite> = []
+    if !options.filters.is_empty() && options.filters[0].starts_with("cmd:") {
+        let name = options.filters[0].strip_prefix("cmd:") ?? ""
+        if name.is_empty() { fail Error { message: "Expected cmd:PROGRAM" } }
+        selected.push(command_suite(dir, name))
+    } else {
+        suites = discover(dir)
+        for s in suites {
+            let include = options.filters.is_empty()
+            for filter in options.filters { if s.matches(filter) { include = true } }
+            if !include { continue }
+            if !s.problem.is_empty() { warn("skipping ${s.label}: ${s.problem}"); continue }
+            selected.push(s.clone())
+        }
+    }
+    if selected.is_empty() {
+        warn("no runnable suites matched under $dir")
+        print_suites(suites)
+        return 2
+    }
+    // A consumer such as `head` can close stdout while the runner is still
+    // alive. Observe EPIPE here so we can interrupt and finish its recording.
+    let pipe = std.sys.ignore_sigpipe_scoped() catch { _ => fail Error { message: "Could not handle SIGPIPE" } }
+    defer pipe.restore()
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail io_error(e) }
+    defer { let _ = try signals.close() }
+    let store = Store.open(data, options.record)?
+    defer store.close()
+    let runs = Runs.new(data, options.record)
+    defer runs.close()
+    let recorder = Recorder { policy: Retention.load() }
+    if options.record { recorder.prepare(store) }
+    let labels: Map<str, str> = Map.new()
+    defer {
+        runs.stop_and_drain { move batch => recorder.write(store, batch) }
+        recorder.finish(store)
+        if !recorder.problem.is_empty() { warn("Recording may be incomplete. ${recorder.problem}") }
+        else if options.record && !labels.is_empty() { warn("recorded in $data") }
+    }
+    let code: u8 = 0
+    for s in selected {
+        let id = runs.start(s, options.runner, settings) catch {
+            Error { message } => { warn("couldn't start ${s.label}: $message"); code = 1; continue }
+        }
+        warn("started ${s.label} ($id)")
+        labels.insert(move id, s.label.clone())
+    }
+    if labels.is_empty() { return 2 }
+    let cancelled = false
+    while !runs.jobs.is_empty_linear() {
+        let signal = std.sys.Signals.try_recv(signals) catch { e => fail io_error(e) }
+        if signal.is_some() && !cancelled {
+            warn("Stopping runs with SIGINT, then forcing them after 5s…")
+            cancelled = true
+            runs.stop()
+        }
+        let results = runs.advance()?
+        // A watch client may read history as soon as it sees runEnd. Try
+        // the bounded write first; even a deferred batch still goes to stdout.
+        if options.record { recorder.write(store, runs.batch) }
+        let output = try print_batch(runs.batch, labels, options.quiet)
+        runs.batch.clear()
+        if output is .Err(e) {
+            if e.kind is .BrokenPipe { return 141 }
+            fail io_error(e)
+        }
+        for done in results {
+            let status = if done.stopped { "stopped" } else if done.code == 0 { "passed" } else { "failed (exit ${done.code})" }
+            warn("${pad(status, 8)} ${done.label}  ${done.id}")
+            if code == 0 { code = done.code }
+        }
+        if !runs.jobs.is_empty_linear() { std.sys.Clock.sleep(std.time.millis(4)) }
+    }
+    if cancelled { 130 } else { code }
+}
+
+priv fn cli_dispatch(args: Vec<str>) -> u8 needs { std.sys.Host, SQLite, Posix } fails { Error } {
+    let command = args.get(0) ?? ""
+    let id = args.get(1) ?? ""
+    if command == "--visual-worker" { visual_worker()?; return 0 }
+    if command == "--version" { out("Testudo ${build_label()}"); return 0 }
+    if command == "--help" || command == "-h" { out(USAGE); return 0 }
+    let settings = Settings.load()
+    let data = settings.data_dir()
+    match command {
+        "update" => cli_update(args, settings.update_channel)?
+        "suites" if !id.is_empty() => print_suites(discover(id))
+        "run" => return cli_run(invocation(args.slice(1, args.len()))?, data, settings)?
+        "prune" => {
+            let policy = prune_policy(args)?
+            let store = Store.open(data)?
+            defer store.close()
+            let report = store.prune(policy)?
+            out("deleted ${report.runs.len()} runs and ${report.recordings.len()} recordings; frames now take ${decimal(report.bytes.to_f64() / 1048576.0)} MB")
+        }
+        "history" | "show" | "visuals" => {
+            let store = Store.open(data)?
+            defer store.close()
+            match command {
+                "history" => print_history(store, numeric_arg(args, "--limit", 20)?)?
+                "show" if !id.is_empty() => print_run(store, id)?
+                "visuals" if !id.is_empty() => print_visuals(store, id, args.get(2) ?? "")?
+                _ => { warn(USAGE); return 2 }
+            }
+        }
+        "export" if args.len() >= 4 => {
+            export_frames(frame_path(data, id, args[2]), args[3], numeric_arg(args, "--fps", 25)?)?
+            out("wrote ${args[3]}")
+        }
+        _ => { warn(USAGE); return 2 }
+    }
+    0
+}
+
+pub fn testudo.cli.main() -> u8 {
+    provide { std.sys.Host, SQLite, Posix } {
+        cli_dispatch(std.os.args()) catch { Error { message } => { warn("Error: $message"); 1 } }
+    }
+}

@@ -1,0 +1,235 @@
+// A Vitest coordinator calls this worker once per attempt. The capture and
+// its references stay lossless and separate from the screencast recording.
+namespace testudo
+
+@derive(std.Json)
+priv struct Pair {
+    label: str
+    summary: str
+    image: str
+    mask: str
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    version: u64 = 1
+    identity: str
+    capture: std.json.Value
+    pairs: Vec<Pair> = []
+    messages: Vec<str> = []
+}
+
+priv fn decode_snapshot(raw: str) -> Snapshot fails { Error } {
+    let snap: Snapshot = std.json.decode(raw) catch { _ => fail Error { message: "Invalid visual snapshot" } }
+    if snap.version != 1 || !field(snap.capture, "previous").is_bool() {
+        fail Error { message: "Missing or unsupported visual comparison policy" }
+    }
+    snap
+}
+
+@derive(std.Json)
+priv struct Verdict {
+    identity: str
+    artifact: str
+    summary: str
+    passed: bool
+}
+
+@derive(std.Json)
+priv struct Prior {
+    run: str
+    artifact: str
+    status: str
+    start: f64
+}
+
+@derive(std.Json)
+priv struct Baselines {
+    matches: Map<str, Prior> = Map.new()
+    problem: str = ""
+}
+
+// Story IDs, projects and viewport sizes are reported only after Vitest
+// starts. Freeze the eligible identities now, without copying the PNGs of
+// every story the suite might run. A missing selection stays missing, and
+// deleting a selected run cannot silently promote the next older one.
+priv fn eligible_baselines(data: str, cwd: str, run: str) -> Baselines needs { SQLite, std.sys.Fs } fails { Error } {
+    let database = join(data, "testudo.db")
+    let result = Baselines {}
+    if !(std.sys.Fs.exists(database) catch { e => fail io_error(e) }) { return result }
+    let db = Database.open(database, true)?
+    defer db.close()
+    db.wait_limit(0)
+    if db.scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='visuals'")? == "0" { return result }
+    let before = std.num.parse_u64(run.split("-")[0]) catch { _ => fail Error { message: "Invalid run timestamp: $run" } }
+    let root = std.sys.Fs.resolve(cwd) catch { e => fail io_error(e) }
+    let rows = db.rows("""
+        WITH final AS (SELECT max(rowid) AS last FROM visuals GROUP BY run_id,test_id),
+        candidates AS (
+          SELECT v.identity,v.run_id,v.artifact,r.started_at,
+            row_number() OVER (PARTITION BY v.identity ORDER BY r.ended_at DESC,v.rowid DESC) AS position
+          FROM final f JOIN visuals v ON v.rowid=f.last
+            JOIN tests t USING(run_id,test_id) JOIN runs r ON r.id=v.run_id
+          WHERE instr(v.identity,?1)=1 AND r.ended_at < ?2 AND r.status IN ('passed','failed') AND t.status='passed'
+        )
+        SELECT identity,run_id,artifact,started_at FROM candidates WHERE position=1
+        """, ["[${obj_string(root)},", "$before"])?
+    for row in rows {
+        result.matches.insert(row[0].clone(), Prior { run: row[1].clone(), artifact: row[2].clone(), start: row_time(row, 3), status: "passed" })
+    }
+    result
+}
+
+priv fn freeze_baselines(data: str, cwd: str, run: str) -> str needs { SQLite, std.sys.Fs } {
+    // History failure should affect only stories that request a prior render.
+    let saved = eligible_baselines(data, cwd, run) catch { Error { message } => Baselines { problem: message } }
+    std.json.encode(saved)
+}
+
+priv fn prior_image(data: str, p: Prior) -> str needs { std.sys.Fs } {
+    let dir = visual_folder(data, p.run, p.artifact)
+    // Failed-only retention moves the PNG before removing the review directory.
+    let retained = "$dir.baseline.png"
+    if exists(retained) { retained } else { join(dir, "actual.png") }
+}
+
+priv fn visual_history(db: Database, identity: str, run: str, passing: bool) -> Vec<Prior> needs { SQLite } fails { Error } {
+    if db.scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='visuals'")? == "0" { return [] }
+    let before = std.num.parse_u64(run.split("-")[0]) catch { _ => fail Error { message: "Invalid run timestamp: $run" } }
+    // A failed final attempt must never promote a passing retry from the
+    // same run. The review can still inspect the failed capture.
+    let rows = db.rows("""
+        SELECT v.run_id,v.artifact,t.status,r.started_at
+        FROM visuals v JOIN tests t USING(run_id,test_id) JOIN runs r ON r.id=v.run_id
+        WHERE v.identity=?1 AND r.ended_at < ?2 AND r.status IN ('passed','failed')
+          AND t.status IN ('passed',?3)
+          AND v.rowid=(SELECT max(x.rowid) FROM visuals x
+                       WHERE x.run_id=v.run_id AND x.test_id=v.test_id)
+        ORDER BY r.ended_at DESC,v.rowid DESC LIMIT ?4
+        """, [identity.clone(), "$before", if passing { "passed" } else { "failed" }, if passing { "1" } else { "20" }])?
+    let result: Vec<Prior> = []
+    for row in rows {
+        result.push(Prior { run: row[0].clone(), artifact: row[1].clone(), status: row[2].clone(), start: row_time(row, 3) })
+    }
+    result
+}
+
+priv fn select_prior(data: str, run: str, scratch: str, snap: Snapshot) -> (str, str) needs { SQLite, std.sys.Fs } fails { Error } {
+    if !scratch.is_empty() {
+        let raw = read_text(join(scratch, "baselines.json"))?
+        let saved: Baselines = std.json.decode(raw) catch { _ => fail Error { message: "Invalid Storybook baseline list" } }
+        if !saved.problem.is_empty() { fail Error { message: "Reading Storybook history at launch: ${saved.problem}" } }
+        let .Some(p) = saved.matches.get_view(snap.identity) else { return ("", "") }
+        return (p.run.clone(), prior_image(data, p))
+    }
+    // Standalone workers without a launcher have no run scratch directory.
+    let database = join(data, "testudo.db")
+    if !exists(database) { return ("", "") }
+    let db = Database.open(database, true)?
+    defer db.close()
+    let rows = visual_history(db, snap.identity, run, true)?
+    if rows.is_empty() { return ("", "") }
+    (rows[0].run.clone(), prior_image(data, rows[0]))
+}
+
+// Keep a private pixel copy from the first attempt through the final retry.
+priv fn baseline(data: str, run: str, scratch: str, snap: Snapshot) -> (str, str)
+    needs { SQLite, std.sys.Fs } fails { Error } {
+    let key = text(snap.capture, "baseline_key")
+    if scratch.is_empty() || key.is_empty() { return select_prior(data, run, scratch, snap)? }
+    if !recording_id(key) { fail Error { message: "Invalid baseline key" } }
+    let dir = join(scratch, "prior-${sanitize(key)}")
+    let selection = join(dir, "selection")
+    let file = join(dir, "baseline.png")
+    if exists(selection) {
+        let saved = string_list(json(read_text(selection)?)?)?
+        if saved.len() != 2 || saved[0] != snap.identity { fail Error { message: "Story identity or viewport changed during retry" } }
+        return (saved[1].clone(), file)
+    }
+    let (id, path) = select_prior(data, run, scratch, snap)?
+    mkdir(dir)?
+    if !id.is_empty() && exists(path) {
+        let _ = std.sys.Fs.copy_file(path, file) catch { e => fail io_error(e) }
+    }
+    let selected: Vec<str> = [snap.identity.clone(), id.clone()]
+    write_text(selection, std.json.encode(selected))?
+    (id, file)
+}
+
+priv fn compare_reference(mut snap: Snapshot, dir: str, name: str, label: str, bytes: [u8], actual: image.Image, policy: Policy)
+    -> bool needs { std.sys.Fs } fails { Error } {
+    let diff = compare_pixels(png(bytes)?, actual, policy)?
+    let file = "$name.png"
+    let mask = "$name-mask.png"
+    if !dir.is_empty() {
+        write_bytes(join(dir, file), bytes)?
+        write_bytes(join(dir, mask), png_bytes(diff.mask)?)?
+    }
+    snap.messages.push("$label: ${diff.summary}")
+    snap.pairs.push(Pair { label: label.clone(), summary: diff.summary.clone(), image: file, mask })
+    diff.passed
+}
+
+priv fn evaluate(data: str, run: str, scratch: str, record: bool, capture: std.json.Value, design: [u8], actual: [u8])
+    -> Verdict needs { SQLite, std.sys.Fs } fails { Error } {
+    let story = text(capture, "story")
+    let attempt = uint(capture, "attempt")
+    let suite = text(capture, "suite")
+    let artifact = text(capture, "artifact")
+    if suite.is_empty() { fail Error { message: "missing effective Vitest configuration" } }
+    if !recording_id(artifact) || !recording_id(run) || attempt == 0 || story.is_empty() { fail Error { message: "Invalid visual capture" } }
+    let comparison = field(capture, "comparison")
+    let design_policy = policy_for(comparison, "design")?
+    let previous_policy = policy_for(comparison, "previous")?
+    let img = png(actual)?
+    let cwd = std.sys.Fs.resolve(".") catch { e => fail io_error(e) }
+    // Keep the serialized identity byte-compatible with existing histories.
+    let fields: Vec<str> = [cwd, suite, text(capture, "project"), story.clone(), text(capture, "browser")]
+    let prefix = std.json.encode(fields)
+    let identity = "${prefix[0..prefix.len() - 1]},${img.w},${img.h},1]"
+    let snap = Snapshot { identity: identity.clone(), capture: capture.clone() }
+    let dir = if record { visual_folder(data, run, artifact) } else { "" }
+    if record {
+        mkdir(dir)?
+        write_bytes(join(dir, "actual.png"), actual)?
+    }
+    let passed = true
+    let errors: Vec<str> = []
+    if field(capture, "design").as_str() is .Some(path) {
+        passed = compare_reference(mut snap, dir, "design", path, design, img, design_policy) catch {
+            Error { message } => { errors.push("$path: $message"); false }
+        }
+    }
+    if flag(capture, "previous") {
+        let (id, file) = baseline(data, run, scratch, snap)?
+        if id.is_empty() {
+            if record { snap.messages.push("No baseline · first successful render will seed history") }
+            else { errors.push("No baseline · run with recording enabled to seed history") }
+        } else if (try read_bytes(file)) is .Ok(bytes) {
+            let ok = compare_reference(mut snap, dir, "previous", "Run $id", bytes, img, previous_policy)?
+            passed = passed && ok
+        } else {
+            errors.push("Baseline $id unavailable; restore the recording or reset history")
+        }
+    }
+    for error in errors { snap.messages.push("Error: $error") }
+    if record { write_text(join(dir, "snapshot.json"), std.json.encode(snap))? }
+    let summary = "$story · attempt $attempt · ${std.text.join(snap.messages, " | ")}"
+    Verdict { identity, artifact, summary, passed: passed && errors.is_empty() }
+}
+
+// One JSON header line, then design_bytes of reference PNG and a render PNG.
+priv fn visual_worker() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, SQLite } fails { Error } {
+    let input = std.sys.Stdio.read_all_bytes(257 * 1024 * 1024) catch { e => fail io_error(e) }
+    let n = std.bytes.find_byte(input, 0, input.len(), 10)
+    if n == input.len() || n > 1048576 { fail Error { message: "Invalid visual header" } }
+    let line = std.text.from_utf8_slice(input.view_of()[0..n]) catch { _ => fail Error { message: "Invalid UTF-8 in visual header" } }
+    let capture = json(line)?
+    let count = uint(capture, "design_bytes")
+    let start = n + 1
+    if count >= input.len() - start || input.len() - start > 268435456 { fail Error { message: "Missing or oversized capture" } }
+    let data = env("TESTUDO_VISUAL_DATA", Settings.load().data_dir())
+    let verdict = evaluate(data, env("TESTUDO_RUN_ID"), env("TESTUDO_VISUAL_TEMP"), env("TESTUDO_VISUAL_RECORD") == "1",
+        capture, input.view_of()[start..start + count], input.view_of()[start + count..input.len()])?
+    out(std.json.encode(verdict))
+}

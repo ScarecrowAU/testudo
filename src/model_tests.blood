@@ -1,0 +1,99 @@
+namespace testudo
+
+priv fn model_event(mut m: Model, at: f64, raw: str) fails { Error } {
+    m.apply(Message.event("1", at, raw)?)
+}
+
+test "queued tests, nested actions, retry logs and skip reasons" {
+    let m = Model {}
+    model_event(mut m, 1.0, r#"{"type":"testQueued","testId":"a","title":"zulu"}"#)?
+    model_event(mut m, 2.0, r#"{"type":"testBegin","testId":"b","title":"alpha"}"#)?
+    assert test_order(m, false)[0].index == 1 && m.counts().pending == 1
+    model_event(mut m, 3.0, r#"{"type":"testOutput","testId":"a","stream":"stderr","text":"one\ntwo"}"#)?
+    model_event(mut m, 4.0, r#"{"type":"testBegin","testId":"a","title":"zulu"}"#)?
+    model_event(mut m, 5.0, r#"{"type":"stepBegin","testId":"a","stepId":"1","title":"parent"}"#)?
+    model_event(mut m, 6.0, r#"{"type":"stepBegin","testId":"a","stepId":"2","title":"child"}"#)?
+    model_event(mut m, 7.0, r#"{"type":"stepEnd","testId":"a","stepId":"2","error":"bad"}"#)?
+    assert m.tests[0].current() == "parent" && m.tests[0].steps[1].end == 7.0
+    assert m.tests[0].lines.len() == 2
+    model_event(mut m, 8.0, r#"{"type":"visualComparison","testId":"a","artifact":"a1","summary":"failed"}"#)?
+    model_event(mut m, 9.0, r#"{"type":"testEnd","testId":"a","status":"failed","error":"bad"}"#)?
+    assert m.tests[0].current().is_empty()
+    model_event(mut m, 10.0, r#"{"type":"testBegin","testId":"a","title":"zulu"}"#)?
+    assert m.tests[0].error.is_empty() && m.tests[0].steps.is_empty() && m.tests[0].lines.is_empty()
+    assert m.tests[0].visuals.len() == 1
+    model_event(mut m, 11.0, r#"{"type":"testEnd","testId":"a","status":"skipped","note":"no token"}"#)?
+    assert m.counts().skipped == 1 && m.tests[0].note == "no token"
+    assert test_order(m, true).len() == 1
+}
+
+test "browser events follow the recorder clock and close at process exit" {
+    let m = Model {}
+    model_event(mut m, 1.0, r#"{"type":"pageOpened","pageId":"p","url":"blank"}"#)?
+    model_event(mut m, 2.0, r#"{"type":"navigated","pageId":"p","url":"https://example.test"}"#)?
+    model_event(mut m, 3.0, r#"{"type":"network","pageId":"p","phase":"request","requestId":"r","ts":-10,"url":"a"}"#)?
+    model_event(mut m, 4.0, r#"{"type":"network","pageId":"p","phase":"response","requestId":"r","ts":-3,"status":503}"#)?
+    model_event(mut m, 5.0, r#"{"type":"console","pageId":"p","level":"error","text":"boom","ts":-3}"#)?
+    assert m.pages[0].network[0].start == 3.0 && m.pages[0].network[0].end == 4.0
+    assert m.pages[0].network[0].status == 503 && m.pages[0].console[0].at == 5.0
+    assert m.pages[0].url_at(1.5) == "blank" && m.pages[0].url_at(3.0) == "https://example.test"
+    model_event(mut m, 6.0, r#"{"type":"processExited","code":0}"#)?
+    assert m.pages[0].closed == 6.0
+    assert grid_tiles(m, 7.0, true).is_empty()
+}
+
+test "explicit retry indices associate pages even when worker and reporter events interleave" {
+    let m = Model {}
+    model_event(mut m, 1.0, r#"{"type":"testBegin","testId":"t","title":"retry"}"#)?
+    model_event(mut m, 2.0, r#"{"type":"stepBegin","testId":"t","stepId":"s","title":"before"}"#)?
+    model_event(mut m, 3.0, r#"{"type":"testEnd","testId":"t","status":"failed"}"#)?
+    model_event(mut m, 4.0, r#"{"type":"pageOpened","testId":"t","pageId":"second","retry":1}"#)?
+    model_event(mut m, 5.0, r#"{"type":"testBegin","testId":"t","title":"retry"}"#)?
+    model_event(mut m, 6.0, r#"{"type":"pageOpened","testId":"t","pageId":"first","retry":0}"#)?
+    assert page_for_test(m, "t") == "second"
+    model_event(mut m, 6.5, r#"{"type":"pageOpened","testId":"t","pageId":"latest","retry":1}"#)?
+    assert page_for_test(m, "t") == "latest"
+    model_event(mut m, 7.0, r#"{"type":"testEnd","testId":"t","status":"skipped","note":"no cart"}"#)?
+    m.finish(8.0)
+    assert m.page_status(m.pages[0]) == "skipped" && m.tests[0].note_for(m.pages[0]) == "no cart"
+    assert m.page_status(m.pages[1]) == "failed" && m.tests[0].note_for(m.pages[1]).is_empty()
+    assert m.tests[0].steps_for(m.pages[0]).is_empty() && m.tests[0].steps_for(m.pages[1]).len() == 1
+}
+
+test "a crashed process leaves no running tests, active steps or pending cases" {
+    let m = Model {}
+    model_event(mut m, 1.0, r#"{"type":"testQueued","testId":"q","title":"later"}"#)?
+    model_event(mut m, 2.0, r#"{"type":"testBegin","testId":"t","title":"checkout"}"#)?
+    model_event(mut m, 3.0, r#"{"type":"stepBegin","testId":"t","stepId":"s","title":"Click"}"#)?
+    model_event(mut m, 8.0, r#"{"type":"processExited","code":1}"#)?
+    assert m.status == "failed" && m.counts().running == 0 && m.counts().pending == 0
+    assert m.tests[0].status == "skipped" && m.tests[1].status == "interrupted"
+    assert m.counts().skipped == 1 && m.counts().interrupted == 1
+    assert m.tests[1].steps[0].end == 8.0 && m.tests[1].duration == 6.0
+}
+
+test "legacy Playwright events without explicit tags still select the full title in an unnamed project" {
+    let m = Model {}
+    model_event(mut m, 1.0, r#"{"type":"testBegin","testId":"t","title":"buy+","titlePath":["a.ts","outer","buy+"],"file":"a.ts","line":7}"#)?
+    assert rerun_args("playwright", "/test", m.tests[0]) == [
+        "--repeat-each=1", r"--grep=/^ a\.ts(?: @\S+)* outer(?: @\S+)* buy\+(?: @\S+)*$/", r"(^|/)a\.ts$:7"
+    ]
+}
+
+test "a shared Vitest browser page leaves unrelated terminal tests visible in a mixed workspace" {
+    let m = Model { runner: "playwright" }
+    model_event(mut m, 1.0, r#"{"type":"testBegin","testId":"a","title":"login","file":"/test/a.ts","line":23,"project":"chrome"}"#)?
+    model_event(mut m, 1.0, r#"{"type":"testQueued","testId":"b","title":"search","file":"/test/a.ts"}"#)?
+    assert grid_tiles(m, 2.0, false).is_empty()
+    assert grid_tiles(m, 1001.0, false).len() == 1
+    assert rerun_args("vitest", "/test", m.tests[0]) == ["--project=chrome", "--testNamePattern=^login$", "a.ts:23"]
+    assert rerun_args("vitest", "/test", m.tests[1]).is_empty()
+    model_event(mut m, 2.0, r#"{"type":"testEnd","testId":"a","status":"failed"}"#)?
+    assert grid_tiles(m, 3.0, true)[0].status == "failed"
+    m.runner = "vitest"
+    assert grid_tiles(m, 3.0, true)[0].tests == [0, 1]
+    model_event(mut m, 4.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
+    model_event(mut m, 4.5, r#"{"type":"testBegin","testId":"web","title":"render","browserMode":true,"file":"/test/web.ts"}"#)?
+    let tiles = grid_tiles(m, 5.0, false)
+    assert tiles.len() == 2 && tiles[0].file == "/test/a.ts" && tiles[0].tests == [0, 1] && tiles[1].page == "p"
+}

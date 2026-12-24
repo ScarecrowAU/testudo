@@ -1,0 +1,126 @@
+namespace testudo
+
+priv fn pointer_cursor(scene: ui.Scene<Action>) -> ui.PointerCursor {
+    let id = scene.hovered()
+    if id.is_none() { return .Default }
+    let .Some(hit) = scene.control(id) else { return .Default }
+    if hit.target.action == ui.engine.Action.Field.to_u32() { return .Text }
+    if hit.target.action == ui.engine.Action.Press.to_u32() { return .Pointer }
+    .Default
+}
+
+// A filter, a collapsed run or a backwards seek can shorten any scroll
+// view. Blood retains the old offset until the next wheel event, even if
+// that leaves all the remaining content above the viewport.
+priv fn clamp_scroll(mut scene: ui.Scene<Action>) -> bool {
+    let moved = false
+    for range in scene.routing.displayed.scrolls {
+        let id = ui.Id { bits: range.key }
+        if scene.scroll_of(id) > range.most && scene.eph.scroll_by(id, 0.0, range.most, scene.now_ns) {
+            moved = true
+        }
+    }
+    moved
+}
+
+priv fn logo(mut v: ui.View<Action>) {
+    v.canvas("tortoise", ui.Size { w: 27.0, h: 23.0 }) { mut c, _ =>
+        stroke(mut c, 7.0, 15.0, 7.0, 20.0, BODY, 3.5)
+        stroke(mut c, 17.0, 15.0, 17.0, 20.0, BODY, 3.5)
+        stroke(mut c, 21.0, 14.0, 26.0, 13.0, BODY, 4.5)
+        stroke(mut c, 7.0, 5.0, 16.0, 5.0, GREEN, 3.0)
+        stroke(mut c, 4.0, 9.0, 11.0, 9.0, GREEN, 3.0)
+        stroke(mut c, 12.0, 9.0, 19.0, 9.0, GREEN, 3.0)
+        stroke(mut c, 2.0, 13.0, 7.0, 13.0, 0x46c482, 3.0)
+        stroke(mut c, 8.0, 13.0, 15.0, 13.0, 0x46c482, 3.0)
+        stroke(mut c, 16.0, 13.0, 21.0, 13.0, 0x46c482, 3.0)
+        stroke(mut c, 1.0, 16.0, 22.0, 16.0, 0x38a36b, 1.5)
+    }
+}
+
+priv fn top_bar(mut v: ui.View<Action>, d: Desktop, w: f32) {
+    let bar = v.open_row("bar", ui.Box {
+        h: fixed(54.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 10.0), style: surface(mut v, SIDE)
+    })
+    logo(mut v)
+    if w > 880.0 || (w > 720.0 && d.project.trees.items.is_empty()) { heading(mut v, "Testudo", 17.0) }
+    if d.prefs.visible || d.trees || d.picker.is_some() {
+        v.space()
+        button(mut v, "back", "Back", .Back)
+    } else {
+        choice(mut v, "live", "Live", !d.replay, .Switch(false))
+        if d.storage_error.is_empty() { choice(mut v, "history", "History", d.replay, .Switch(true)) }
+        if w > 850.0 { rule(mut v, "split", true) }
+        if w > 600.0 {
+            button(mut v, "open", "Open…", .Browse { path: d.project.path.clone(), storage: false })
+            edit(mut v, "project", "Project folder", d.project.path)
+            v.on_key(.Enter, ui.Mods {}, .Scan)
+        } else { v.space() }
+        if !d.project.trees.items.is_empty() {
+            let branch = d.project.trees.items[d.project.trees.current].label
+            button(mut v, "trees", clipped(branch, if w > 880.0 { 19 } else { 12 }), .Trees)
+            v.describe(0, "Worktree: $branch")
+        }
+        if w > 600.0 { button(mut v, "scan", "Scan", .Scan) }
+        button(mut v, "side", if d.sidebar { "‹ Runs" } else { "Runs ›" }, .Sidebar, .Quiet)
+        button(mut v, "settings", "Settings", .Preferences(.Show), .Normal)
+    }
+    v.end(move bar)
+    rule(mut v, "top-edge")
+}
+
+priv fn notices(mut v: ui.View<Action>, d: Desktop, w: f32) -> f32 {
+    let height: f32 = 0.0
+    if !d.message.is_empty() || !d.storage_error.is_empty() {
+        let message = if d.message.is_empty() { d.storage_error.clone() } else { d.message.clone() }
+        let group = v.open_row("message", ui.Box {
+            h: fixed(38.0), pad: ui.Insets.xy(14.0, 4.0), gap: 6.0, align: .Center, style: surface(mut v, 0x34281c)
+        })
+        flex(mut v, "info", message, w - 200.0, GOLD)
+        small(mut v, "copy", "Copy", .Copy(message))
+        if !d.message.is_empty() { small(mut v, "close", "Dismiss", .Dismiss) }
+        v.end(move group)
+        height += 38.0
+    }
+    let updates = d.prefs.updates
+    if !d.prefs.visible && !updates.dismissed && (updates.available.is_some() || updates.ready || updates.installing) {
+        let group = v.open_row("update", ui.Box {
+            h: fixed(38.0), pad: ui.Insets.xy(14.0, 4.0), gap: 8.0, align: .Center, style: surface(mut v, ACTIVE)
+        })
+        flex(mut v, "info", "Testudo  ·  ${updates.status}", w - 310.0, BLUE)
+        update_buttons(mut v, updates)
+        small(mut v, "close", "Dismiss", .Preferences(.Dismiss))
+        v.end(move group)
+        height += 38.0
+    }
+    height
+}
+
+priv fn draw(_id: ui.app.Main, d: Desktop, mut v: ui.View<Action>) {
+    let w = v.width()
+    let h = v.height()
+    v.col("main", ui.Box { h: .Fill, style: surface(mut v, BACK) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Back)
+        v.key(.Char { ch: 'q' }, ui.Mods { cmd: true }, .Exit)
+        top_bar(mut v, d, w)
+        let height = h - 55.0 - notices(mut v, d, w)
+        if d.picker is .Some(folder) { folder_view(mut v, d, folder, w) }
+        else if d.prefs.visible { settings_view(mut v, d, w) }
+        else if d.trees { tree_view(mut v, d, w) }
+        else { v.row("body", ui.Box.fill()) { mut v => body_view(mut v, d, w, height) } }
+    }
+}
+
+priv fn body_view(mut v: ui.View<Action>, d: Desktop, w: f32, height: f32) {
+    let side = if d.sidebar { px(w * 0.247, 268.0, 365.0) } else { 0.0 }
+    if side > 0.0 {
+        if w < 680.0 { sidebar(mut v, d, w, height); return }
+        sidebar(mut v, d, side, height)
+        rule(mut v, "divider", true)
+    }
+    let width = px(w - side - 1.0, 100.0, w)
+    if d.project.configuring is .Some(i) { config_view(mut v, d.project, i, width) }
+    else if !d.pane.focus.page.is_empty() { focus_view(mut v, d, d.model(), width, height) }
+    else if d.pane.reading_log() { log_view(mut v, d, d.model(), width) }
+    else { grid_view(mut v, d, d.model(), width, height) }
+}

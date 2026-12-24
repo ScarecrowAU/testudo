@@ -1,0 +1,251 @@
+namespace testudo
+
+priv fn shell(_d: Desktop, mut sh: ui.app.Shell<ui.app.Main, Action>) {
+    let spec = ui.app.WindowSpec { kind: .Standard {
+        initial_size: ui.app.Size { w: 1320.0, h: 840.0 }, min: .Some(ui.app.Size { w: 760.0, h: 560.0 })
+    } }
+    spec.capacity = 2048
+    sh.window_with(ui.app.MAIN, "Testudo", spec)
+}
+
+priv fn on_action(mut d: Desktop, move action: Action, mut _effects: ui.Cmds<Action>) {
+    // The native headless renderer sends a fixed key script on both hosts.
+    // A screenshot must not start a run or edit user settings.
+    if d.headless { return }
+    d.actions.push(move action)
+}
+
+// A missing volume or damaged history must not lock people out of Settings.
+// The empty database satisfies read-only UI queries. Never record into it.
+priv fn desktop_store(mut runs: Runs) -> Store needs { std.sys.Fs, SQLite } fails { Error } {
+    let store = Store.open(runs.data) catch {
+        Error { message } => {
+            runs.record = false
+            runs.storage_error = message
+            return Store.open(runs.data, false)?
+        }
+    }
+    if !store.db.readonly() { return move store }
+    store.close()
+    runs.record = false
+    runs.storage_error = "The history database is read-only."
+    Store.open(runs.data, false)?
+}
+
+priv fn start_desktop(dirs: Startup, store: Store, settings: Settings, mut runs: Runs) -> Desktop
+    needs { std.sys.Host, SQLite, Posix } fails { Error } {
+    let home = env("HOME")
+    let cwd = std.sys.Fs.resolve(".") ?? home.clone()
+    let dir = dirs.dir.clone()
+    if dir.is_empty() {
+        dir = cwd.clone()
+        if cwd == "/" || cwd == home {
+            dir = home.clone()
+            if settings.last_project_dir is .Some(last) && is_dir(last) { dir = last.clone() }
+        }
+    }
+    let path = expand_home(dir, home)
+    let root = std.sys.Fs.resolve(path) ?? path.clone()
+    let d = Desktop {
+        home: home.clone(), data: store.data.clone(), exe: executable()?, settings: settings.clone(), now: timestamp()
+        zone: std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+        headless: dirs.headless, project: ProjectView { path: short_path(root, home), defaults: dirs.args.clone() }
+    }
+    if !d.headless { d.prefs.updates.watch(d.exe) }
+    if root != "/" && root != (std.sys.Fs.resolve(home) ?? home.clone()) {
+        d.scan(mut runs) catch { Error { message } => d.message = message }
+    }
+    if !dirs.filter.is_empty() {
+        d.project.enqueue_all(dirs.filter)
+        if d.project.queue.is_empty() { d.message = "No runnable suites matched ${dirs.filter}." }
+    }
+    if !runs.record {
+        d.storage_error = "Recording disabled. Check Settings → Storage and restart. ${runs.storage_error}"
+        if dirs.headless && !dirs.replay.is_empty() { fail Error { message: d.storage_error.clone() } }
+        warn(d.storage_error)
+    } else if !dirs.replay.is_empty() {
+        d.load(store, dirs.replay, dirs.seconds)?
+        if !dirs.page.is_empty() {
+            d.open(dirs.page)?
+            let compare = env("TESTUDO_DEBUG_COMPARE")
+            if !compare.is_empty() {
+                let n = std.num.clamp(std.num.parse_u64(env("TESTUDO_DEBUG_COMPARE_COUNT")) ?? 1, 1, 5)
+                d.pane.focus.compare = comparison_for(store, d.model(), dirs.page, n, compare != "time")?
+            }
+        }
+    }
+    if !d.headless {
+        let _ = Install.detect() catch { Error { message } => { d.prefs.updates.reason = message; return d } }
+    }
+    d
+}
+
+priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, queue: StorageQueue, mut helpers: Helpers, options: Startup)
+    needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.Log, std.tasks.Tasks } fails { Error } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail io_error(e) }
+    defer { let _ = try signals.close() }
+    let capture = !options.screenshot.is_empty()
+    let runner = if capture { ui.app.Runner.open_headless<ui.app.Main, Action>() } else { ui.app.Runner.open<ui.app.Main, Action>() }
+    defer runner.close()
+    shell(d, mut runner.sh)
+    runner.reconcile_windows()
+    if !runner.is_open(ui.app.MAIN) { fail Error { message: "Could not open the Testudo window." } }
+    let pixels: Vec<u8> = []
+    let last = now_ms()
+    let deadline = last + options.wait_ms
+    let sampled = last
+    let peak: u64 = 0
+    let rendered: u64 = 0
+    let dirty = true
+    let single_thread = std.tasks.Tasks.width() == 1
+    while !d.quit {
+        let time = now_ms()
+        d.now = timestamp()
+        let was_playing = d.playing()
+        if (std.sys.Signals.try_recv(signals) catch { e => fail io_error(e) }).is_some() { break }
+        if queue.receive(mut d, mut runs, store) { dirty = true }
+        if !d.actions.is_empty() {
+            let actions = std.mem.replace(mut d.actions, [])
+            for action in move actions {
+                apply_action(mut d, move action, store, mut runs, mut helpers)
+            }
+            queue.settings(mut d)
+            dirty = true
+        }
+        if d.quit { break }
+        if !d.headless && d.prefs.updates.probe(d.exe, time) { dirty = true }
+        if !d.headless && d.settings.check_updates && !d.prefs.updates.ready &&
+            (d.prefs.updates.checked == 0 || time >= d.prefs.updates.checked + 86400000) {
+            helpers.update(mut d.prefs.updates, d.settings.update_channel, false) catch { Error { message } => d.prefs.updates.status = message }
+        }
+        if (helpers.advance(mut d) catch { Error { message } => { d.message = message; true } }) {
+            dirty = true
+        }
+        if !runs.jobs.is_empty_linear() {
+            let completed = runs.advance(d.pending + d.deferred_bytes)?
+            for result in completed {
+                std.Log.info("Runner exited", [.Uint("code", result.code.to_u64()), .Bool("stopped", result.stopped)])
+            }
+            if !runs.batch.is_empty() {
+                if runs.record { queue.submit(mut d, store, std.mem.replace(mut runs.batch, [])) }
+                else { d.receive(store, runs.batch); runs.batch.clear() }
+                dirty = true
+            }
+        }
+        if d.can_dequeue() {
+            let launch = std.Log.span("launch")
+            d.next_run(mut runs)
+            if !d.busy() { launch.mark_error() }
+            launch.end()
+            dirty = true
+        }
+        let watching = d.playing()
+        let active = !runs.jobs.is_empty_linear()
+        let dt = time - last
+        if dirty || (watching && dt >= 15) || (active && dt >= 100) {
+            d.advance(dt.to_f64(), was_playing)
+            last = time
+            if runner.take_slot(0) is .Some(slot) {
+                defer runner.restore_slot(0, move slot)
+                sync_pictures(mut d, mut slot.sh, mut pixels)
+            }
+            runner.invalidate_all()
+            peak = std.num.max(peak, now_ms() - time)
+            rendered += 1
+            dirty = false
+        }
+        if time >= sampled + 2000 {
+            if rendered > 0 {
+                std.Log.debug("Window updates", [.Uint("frames", rendered), .Uint("elapsed_ms", time - sampled),
+                    .Uint("peak_ms", peak), .Uint("pictures", d.pictures.len())])
+            }
+            sampled = time
+            rendered = 0
+            peak = 0
+        }
+        let saving = d.pending > 0 || d.prefs.storage_busy
+        runner.set_idle_wait_ms(if active { 4 } else if watching { 15 } else if saving || !helpers.items.is_empty_linear() { 32 } else { 250 })
+        // A native window wait does not lend the Blood scheduler its slot.
+        if single_thread && (saving || d.delayed) { std.sys.Clock.sleep(std.time.millis(1)) }
+        if !runner.next(mut d, shell, draw, on_action) { break }
+        if runner.take_slot(0) is .Some(slot) {
+            defer runner.restore_slot(0, move slot)
+            if !capture { let _ = slot.sh.set_cursor(pointer_cursor(slot.session.scene)) }
+            if visible_tests(mut d, slot.session.scene) { dirty = true }
+            if reveal_trace(mut d, mut slot.session.scene) { dirty = true }
+            if clamp_scroll(mut slot.session.scene) { dirty = true }
+        }
+        if capture {
+            if time >= deadline {
+                let .Some(slot) = runner.take_slot(0) else { fail Error { message: "No window to capture" } }
+                defer runner.restore_slot(0, move slot)
+                if !slot.sh.screenshot(options.screenshot) { fail Error { message: "Could not save ${options.screenshot}" } }
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(if active { 4 } else { 16 }))
+        }
+    }
+}
+
+priv fn desktop(options: Startup) needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.Log, std.tasks.Tasks } fails { Error } {
+    std.Log.info("Starting Testudo", [.Str("version", VERSION)])
+    defer std.Log.info("Closing Testudo")
+    let startup_span = std.Log.span("startup")
+    let settings = Settings.load()
+    let runs = Runs.new(settings.data_dir())
+    defer runs.close()
+    let store = desktop_store(mut runs) catch {
+        Error { message } => { startup_span.end_with(.Error, []); fail Error { message } }
+    }
+    defer store.close()
+    let d = start_desktop(options, store, settings, mut runs) catch {
+        Error { message } => { startup_span.end_with(.Error, []); fail Error { message } }
+    }
+    startup_span.end_with(.Ok, [.Uint("suites", d.project.suites.len()), .Bool("replay", d.replay)])
+    let helpers = Helpers.new()
+    defer helpers.close()
+    let queue = StorageQueue.new()
+    defer queue.release()
+    let owner = std.perf.thread_id()
+    let data = store.data.clone()
+    let policy = Retention.load()
+    let enabled = runs.record
+    scope {
+        let worker = fork { queue.work(data, policy, enabled, owner) }
+        defer {
+            let pending = d.pending
+            runs.stop_and_drain { move batch => queue.drain(mut pending, move batch) }
+            queue.requests.close()
+            let _ = std.tasks.Task.join(move worker)
+        }
+        window_loop(mut d, store, mut runs, queue, mut helpers, options)?
+    }
+}
+
+priv fn desktop_dispatch(args: Vec<str>) needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.tasks.Tasks } fails { Error } {
+    let command = args.get(0) ?? ""
+    if command == "--visual-worker" { visual_worker()?; return }
+    if command == "--update-helper" { update_helper(args)?; return }
+    if command == "--export-helper" && args.len() == 3 { export_frames(args[1], args[2])?; return }
+    if command == "--review-helper" && args.len() == 4 {
+        let store = Store.open(args[1])?
+        defer store.close()
+        show_visual(store, args[2], args[3])?
+        return
+    }
+    if command == "--version" { out("Testudo ${build_label()}"); return }
+    if command == "--help" || command == "-h" {
+        out("testudo [project-dir] [--run FILTER] [--replay ID [--at SECONDS] [--focus PAGE]] [--screenshot PATH [--wait-ms MS]] [-- runner args...]")
+        return
+    }
+    let options = startup(args)?
+    let patch = login_shell()
+    provide { std.sys.Env.Overlay(move patch) } { observed_desktop(options)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, SQLite, Posix, ui.WindowHost, std.tasks.PoolTasks } {
+        desktop_dispatch(std.os.args()) catch { Error { message } => { warn("Testudo: $message"); return 1 } }
+        0
+    }
+}

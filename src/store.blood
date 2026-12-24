@@ -1,0 +1,392 @@
+// Schema v2 is shared with pre-Blood installations. Events are the replay
+// log. The other tables are projections for the history and review views.
+namespace testudo
+
+priv const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    runner TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    args TEXT NOT NULL DEFAULT '[]',
+    owner_pid INTEGER,
+    started_at REAL NOT NULL,
+    ended_at REAL,
+    exit_code INTEGER,
+    status TEXT NOT NULL DEFAULT 'running',
+    total INTEGER,
+    passed INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS runs_started ON runs(started_at);
+CREATE TABLE IF NOT EXISTS tests (
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    test_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    title_path TEXT NOT NULL DEFAULT '[]',
+    file TEXT, line INTEGER, project TEXT,
+    status TEXT, duration_ms REAL, error TEXT, started_at REAL, ended_at REAL,
+    PRIMARY KEY (run_id, test_id)
+);
+CREATE INDEX IF NOT EXISTS tests_identity ON tests(file, title);
+CREATE TABLE IF NOT EXISTS visuals (
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    test_id TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    artifact TEXT NOT NULL,
+    PRIMARY KEY (run_id, artifact)
+);
+CREATE INDEX IF NOT EXISTS visuals_identity ON visuals(identity);
+CREATE TABLE IF NOT EXISTS pages (
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    page_id TEXT NOT NULL,
+    test_id TEXT, browser TEXT, opened_at REAL, closed_at REAL,
+    frames INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (run_id, page_id)
+);
+CREATE TABLE IF NOT EXISTS events (
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL, at REAL NOT NULL, json TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq)
+) WITHOUT ROWID;
+"""
+
+pub struct RunRow {
+    id: str
+    label: str
+    runner: str
+    cwd: str
+    start: f64
+    end: f64
+    code: str
+    status: str
+    total: u64
+    passed: u64
+    failed: u64
+    skipped: u64
+}
+
+pub struct PriorPage {
+    run: str
+    page: str
+    start: f64
+    status: str
+    duration: f64
+    opened: f64
+    closed: f64
+    test_id: str
+}
+
+pub struct Pruned {
+    runs: Vec<str> = []
+    recordings: Vec<str> = []
+    bytes: u64 = 0
+}
+
+pub struct Store {
+    data: str
+    db: Database
+}
+
+pub fn Store.open(data: str, record: bool = true) -> Store needs { std.sys.Fs, SQLite } fails { Error } {
+    if record { mkdir(data)? }
+    let path = if record { join(data, "testudo.db") } else { ":memory:" }
+    let db = Database.open(path)?
+    errdefer db.close()
+    db.exec("PRAGMA journal_mode=WAL")?
+    db.exec("PRAGMA synchronous=NORMAL")?
+    db.exec("PRAGMA foreign_keys=ON")?
+    let version = std.num.parse_u64(db.scalar("PRAGMA user_version")?) ?? 0
+    if version > 2 { fail Error { message: "History schema $version requires a newer Testudo" } }
+    if version < 2 {
+        db.exec("BEGIN IMMEDIATE")?
+        for sql in SCHEMA.split(";") {
+            if !sql.trim().is_empty() { db.exec(sql)? }
+        }
+        db.exec("PRAGMA user_version=2")?
+        db.exec("COMMIT")?
+    }
+    Store { data: data.clone(), db: move db }
+}
+
+pub fn Store.close(move s: Store) needs { SQLite } {
+    let Store { db, .. } = move s
+    db.close()
+}
+
+// A process owned by another user may be alive but inaccessible.
+priv fn owner_gone(probe: Result<i32, std.os.Errno>) -> bool {
+    probe is .Err(std.os.Errno { code }) && code == std.os.ESRCH
+}
+
+// Snapshot once, before recording starts. A later retry must never
+// interrupt runs this process has started since opening the database.
+pub fn Store.abandoned(s: Store) -> Vec<str> needs { SQLite, std.sys.Process, Posix } fails { Error } {
+    let ids: Vec<str> = []
+    let me = std.sys.Process.pid().to_i32()
+    for row in s.db.rows("SELECT id,owner_pid FROM runs WHERE status='running'")? {
+        let owner = std.num.parse_i64(row[1]) ?? 0
+        if owner > 0 && owner <= 2147483647 && owner != me.to_i64() && !owner_gone(try Posix.signal(owner.to_i32(), 0)) { continue }
+        ids.push(row[0].clone())
+    }
+    ids
+}
+
+// Publish the terminal status and the results that arrived before the
+// interruption together. A concurrent repair may have finished it already.
+pub fn Store.interrupt_run(s: Store, run: str, wait_ms: u64 = BUSY_TIMEOUT_MS) needs { SQLite, std.sys.Fs } fails { Error } {
+    // Index complete frames outside the transaction. The last event can
+    // precede the last JPEG by minutes if the runner died on an open page.
+    let open: Vec<(str, u64)> = []
+    let last = 0.0
+    for page in s.pages(run)? {
+        if !page[4].is_empty() { continue }
+        let rec = Recording.open(frame_path(s.data, run, page[0])) catch { Error { .. } => continue }
+        if rec.frames.is_empty() { continue }
+        last = later(last, rec.frames[rec.frames.len() - 1].at)
+        open.push((page[0].clone(), rec.frames.len()))
+    }
+    s.db.begin_write(wait_ms)?
+    errdefer { let _ = try s.db.exec("ROLLBACK") }
+    let changed = s.db.scalar("""
+        UPDATE runs SET status='interrupted',
+          ended_at=max(coalesce(ended_at,(SELECT max(at) FROM events WHERE run_id=?1),started_at),cast(?2 AS REAL))
+        WHERE id=?1 AND status='running' RETURNING id
+        """, [run.clone(), decimal(last, 3)])?
+    if !changed.is_empty() {
+        for (page, count) in open {
+            s.db.exec("UPDATE pages SET frames=cast(?3 AS INTEGER) WHERE run_id=?1 AND page_id=?2 AND closed_at IS NULL",
+                [run.clone(), page.clone(), "$count"])?
+        }
+        s.db.exec("UPDATE pages SET closed_at=(SELECT ended_at FROM runs WHERE id=?1) WHERE run_id=?1 AND closed_at IS NULL",
+            [run.clone()])?
+        s.interrupt_unfinished(run)?
+        update_counts(s.db, run)?
+    }
+    s.db.exec("COMMIT")?
+}
+
+pub fn Store.interrupt_unfinished(s: Store, run: str) needs { SQLite } fails { Error } {
+    s.db.exec("""
+        UPDATE tests SET status=CASE WHEN tests.started_at IS NULL THEN 'skipped' ELSE 'interrupted' END,
+            ended_at=r.ended_at, duration_ms=max(0,r.ended_at-tests.started_at)
+        FROM runs r WHERE r.id=?1 AND tests.run_id=r.id AND tests.status IS NULL
+        """, [run.clone()])?
+}
+
+priv fn row_time(row: Vec<str>, i: u64) -> f64 { std.num.parse_f64(row[i]) ?? 0.0 }
+priv fn row_count(row: Vec<str>, i: u64) -> u64 { std.num.parse_u64(row[i]) ?? 0 }
+
+pub fn Store.runs(s: Store, limit: u64 = 200, id: str = "") -> Vec<RunRow> needs { SQLite } fails { Error } {
+    let rows = s.db.rows("""
+        SELECT id,label,runner,cwd,started_at,ended_at,exit_code,status,total,passed,failed,skipped
+        FROM runs WHERE ?1='' OR id=?1 ORDER BY started_at DESC LIMIT ?2
+        """, [id.clone(), "$limit"])?
+    let result: Vec<RunRow> = []
+    for row in rows {
+        result.push(RunRow {
+            id: row[0].clone(), label: row[1].clone(), runner: row[2].clone(), cwd: row[3].clone()
+            start: row_time(row, 4), end: row_time(row, 5), code: row[6].clone(), status: row[7].clone()
+            total: row_count(row, 8), passed: row_count(row, 9), failed: row_count(row, 10), skipped: row_count(row, 11)
+        })
+    }
+    result
+}
+
+pub fn Store.run(s: Store, id: str) -> RunRow needs { SQLite } fails { Error } {
+    let rows = s.runs(1, id)?
+    if rows.is_empty() || id.is_empty() { fail Error { message: "No such run: $id" } }
+    rows[0].clone()
+}
+
+pub fn Store.events(s: Store, run: str) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    s.db.rows("SELECT at,json FROM events WHERE run_id=? ORDER BY seq", [run.clone()])?
+}
+
+pub fn Store.pages(s: Store, run: str) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    s.db.rows("SELECT page_id,test_id,browser,opened_at,closed_at,frames FROM pages WHERE run_id=? ORDER BY opened_at", [run.clone()])?
+}
+
+// The v2 summary has one result per test. Replay just the lifecycle events
+// to recover individual page outcomes, plus steps for a comparison lane.
+pub fn Store.page_model(s: Store, run: str, test_id: str = "") -> Model needs { SQLite } fails { Error } {
+    let m = Model {}
+    let rows = s.db.rows("""
+        SELECT at,json FROM events WHERE run_id=?1 AND (
+          json_extract(json,'$.type') IN ('runBegin','runEnd','processExited') OR
+          (?2='' AND json_extract(json,'$.type')='visualComparison' AND json_type(json,'$.passed')='false') OR
+          (json_extract(json,'$.type') IN ('testBegin','testEnd','pageOpened','pageClosed') AND
+           (?2='' OR json_extract(json,'$.testId')=?2)) OR
+          (?2!='' AND json_extract(json,'$.type') IN ('stepBegin','stepEnd') AND json_extract(json,'$.testId')=?2)
+        ) ORDER BY seq
+        """, [run.clone(), test_id.clone()])?
+    for row in rows { m.apply(Message.event(run, row_time(row, 0), row[1])?) }
+    m
+}
+
+pub fn Store.flaky(s: Store, limit: u64 = 50) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    s.db.rows("""
+        SELECT t.title,t.file,sum(t.status='passed') AS passes,sum(t.status IN ('failed','timedOut')) AS failures,
+               coalesce(t.project,'') AS project_name
+        FROM tests t JOIN (SELECT id FROM runs ORDER BY started_at DESC LIMIT ?1) r ON r.id=t.run_id
+        GROUP BY t.file,t.title_path,project_name HAVING passes>0 AND failures>0 ORDER BY failures DESC,t.title,project_name
+        """, ["$limit"])?
+}
+
+// Vitest reports the project separately from the title path. Older adapters
+// used both NULL and the empty string for an unnamed project.
+pub fn Store.results(s: Store, file: str, titles: Vec<str>, project: str, limit: u64 = 30) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    s.db.rows("""
+        SELECT run_id,t.status,duration_ms,t.started_at FROM tests t JOIN runs r ON r.id=t.run_id
+        WHERE file=?1 AND title_path=?2 AND coalesce(project,'')=?3 AND t.status IS NOT NULL
+        ORDER BY r.started_at DESC,t.started_at DESC LIMIT ?4
+        """, [file.clone(), std.json.encode(titles), project.clone(), "$limit"])?
+}
+
+pub fn Store.prior(s: Store, file: str, titles: Vec<str>, project: str, exclude: str, limit: u64 = 50) -> Vec<PriorPage>
+    needs { SQLite, std.sys.Fs } fails { Error } {
+    let rows = s.db.rows("""
+        SELECT t.run_id,p.page_id,r.started_at,t.status,t.duration_ms,p.opened_at,p.closed_at,t.test_id
+        FROM tests t JOIN runs r ON r.id=t.run_id JOIN pages p USING(run_id,test_id)
+        WHERE t.file=?1 AND t.title_path=?2 AND coalesce(t.project,'')=?3
+          AND t.run_id!=?4 AND p.frames>0 AND p.opened_at IS NOT NULL
+          AND r.started_at < coalesce((SELECT started_at FROM runs WHERE id=?4),1.0e16)
+        ORDER BY r.started_at DESC,t.run_id,p.opened_at DESC,p.rowid DESC
+        """, [file.clone(), std.json.encode(titles), project.clone(), exclude.clone()])?
+    let result: Vec<PriorPage> = []
+    for row in rows {
+        if result.len() >= limit { break }
+        // The last page may have been discarded after a passing retry.
+        // Take the newest retained page from each run.
+        if !result.is_empty() && result[result.len() - 1].run == row[0] { continue }
+        if !exists(frame_path(s.data, row[0], row[1])) { continue }
+        result.push(PriorPage {
+            run: row[0].clone(), page: row[1].clone(), start: row_time(row, 2), status: row[3].clone()
+            duration: row_time(row, 4), opened: row_time(row, 5), closed: row_time(row, 6), test_id: row[7].clone()
+        })
+    }
+    result
+}
+
+priv fn directory_size(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let total: u64 = 0
+    let entries = std.sys.Fs.list(path) catch {
+        e => { if e.kind is .NotFound { return 0 }; fail io_error(e) }
+    }
+    for f in entries {
+        let file = join(path, f.name)
+        if f.kind is .Dir { total += directory_size(file)? }
+        else if f.kind is .File {
+            let stat = std.sys.Fs.lstat(file) catch {
+                e => { if e.kind is .NotFound { continue }; fail io_error(e) }
+            }
+            total += stat.len
+        }
+    }
+    total
+}
+
+// Only finished runs belong to a deletion set. Check again at deletion so
+// another instance can start or finish runs while the dialog is open.
+pub fn Store.finished(s: Store, before: f64 = 1.0e16) -> Vec<str> needs { SQLite } fails { Error } {
+    let rows = s.db.rows("SELECT id FROM runs WHERE status!='running' AND started_at<? ORDER BY started_at DESC", ["$before"])?
+    let ids: Vec<str> = []
+    for row in rows { ids.push(row[0].clone()) }
+    ids
+}
+
+priv const DELETING: str = ".testudo-deleting-"
+
+priv fn restore_folder(staged: str, dir: str) needs { std.sys.Fs } fails { Error } {
+    if (std.sys.Fs.exists(dir) catch { e => fail io_error(e) }) {
+        fail Error { message: "Cannot restore $staged: $dir already exists." }
+    }
+    std.sys.Fs.rename(staged, dir) catch { e => fail io_error(e) }
+}
+
+// If the process died between rename and commit, SQLite rolled back the
+// deletion. Otherwise the staged directory is safe to finish removing.
+// Synchronize the decision with concurrent cleaners, never the tree walk.
+priv fn Store.recover_deletions(s: Store) needs { SQLite, std.sys.Fs } fails { Error } {
+    if s.db.readonly() { fail Error { message: "The history database is read-only." } }
+    let root = join(s.data, "runs")
+    let entries = std.sys.Fs.list(root) catch {
+        e => { if e.kind is .NotFound { return }; fail io_error(e) }
+    }
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        let id = entry.name.strip_prefix(DELETING) catch { NotFound { .. } => continue }
+        if !recording_id(id) { continue }
+        let staged = join(root, entry.name)
+        let remove = false
+        {
+            s.db.exec("BEGIN IMMEDIATE")?
+            defer { let _ = try s.db.exec("ROLLBACK") }
+            if !(std.sys.Fs.exists(staged) catch { e => fail io_error(e) }) { continue }
+            remove = s.db.scalar("SELECT 1 FROM runs WHERE id=?", [id.clone()])?.is_empty()
+            if !remove { restore_folder(staged, run_folder(s.data, id))? }
+        }
+        if remove { remove_dir(staged)? }
+    }
+}
+
+// Accumulate successes even if a later run fails. Only a same-directory
+// rename accompanies the row deletion under the writer lock. Both counting
+// and recursive removal can take seconds and must let recorders proceed.
+pub fn Store.delete(s: Store, ids: Vec<str>, mut report: Pruned) needs { SQLite, std.sys.Fs } fails { Error } {
+    s.recover_deletions()?
+    for id in ids {
+        if !recording_id(id) { fail Error { message: "Invalid recording id" } }
+        if s.db.scalar("SELECT 1 FROM runs WHERE id=? AND status!='running'", [id.clone()])?.is_empty() { continue }
+        let dir = run_folder(s.data, id)
+        let staged = join(s.data, "runs/$DELETING$id")
+        let bytes = directory_size(dir)?
+        let moved = false
+        {
+            s.db.exec("BEGIN IMMEDIATE")?
+            errdefer { let _ = try s.db.exec("ROLLBACK") }
+            let deleted = s.db.scalar("DELETE FROM runs WHERE id=? AND status!='running' RETURNING id", [id.clone()])?
+            if deleted.is_empty() { s.db.exec("ROLLBACK")?; continue }
+            if (std.sys.Fs.exists(dir) catch { e => fail io_error(e) }) {
+                std.sys.Fs.rename(dir, staged) catch { e => fail io_error(e) }
+                moved = true
+            }
+            s.db.exec("COMMIT") catch {
+                e => { if moved { restore_folder(staged, dir)? }; fail e }
+            }
+        }
+        report.runs.push(id.clone())
+        if moved { remove_dir(staged)? }
+        report.bytes += bytes
+    }
+}
+
+pub fn Store.prune_into(s: Store, policy: Retention, mut report: Pruned) needs { SQLite, std.sys.Fs } fails { Error } {
+    let finished = s.finished()?
+    let keep = std.num.min(finished.len(), policy.runs)
+    s.delete(finished.slice(keep, finished.len()), mut report)?
+    report.bytes = 0
+    let max_bytes = std.num.min(policy.frame_mb, std.u64.MAX / 1048576) * 1048576
+    let sizes: Vec<u64> = []
+    for i in 0..keep {
+        let size = directory_size(frames_folder(s.data, finished[i]))?
+        sizes.push(size)
+        report.bytes += size
+    }
+    // finished is newest first. Remove the oldest recordings first even
+    // when skipping a larger, more recent one would fit the budget.
+    while report.bytes > max_bytes {
+        let .Some(size) = sizes.try_pop() else { break }
+        if size == 0 { continue }
+        remove_dir(frames_folder(s.data, finished[sizes.len()]))?
+        report.bytes -= size
+        report.recordings.push(finished[sizes.len()].clone())
+    }
+}
+
+pub fn Store.prune(s: Store, policy: Retention) -> Pruned needs { SQLite, std.sys.Fs } fails { Error } {
+    let report = Pruned {}
+    s.prune_into(policy, mut report)?
+    report
+}

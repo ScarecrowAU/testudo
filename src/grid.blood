@@ -1,0 +1,263 @@
+namespace testudo
+
+@derive(Copy)
+priv struct Cell { w: f32, h: f32 }
+
+priv fn contain(w: f32, h: f32, ratio: f32) -> Cell {
+    if ratio * h <= w { Cell { w: h * ratio, h } }
+    else { Cell { w, h: w / ratio } }
+}
+
+// Comparison panels fit together in one viewport. Pick the orientation
+// yielding the largest frame, including the caption in each cell.
+priv fn best_columns(count: u64, w: f32, h: f32, ratio: f32, caption: f32) -> u64 {
+    let best: u64 = 1
+    let area: f32 = 0.0
+    for n in 1..=count {
+        let rows = (count + n - 1) / n
+        let cell_w = (w + 8.0) / n.to_f32() - 8.0
+        let cell_h = (h + 8.0) / rows.to_f32() - 8.0 - caption
+        if cell_w <= 0.0 || cell_h <= 0.0 { continue }
+        let frame = contain(cell_w, cell_h, ratio)
+        if frame.w * frame.h > area {
+            area = frame.w * frame.h
+            best = n
+        }
+    }
+    best
+}
+
+priv fn picture(mut v: ui.View<Action>, d: Desktop, run: str, id: str, w: f32, h: f32) {
+    let frame = v.open_col("frame", ui.Box {
+        h: .Fill, align: .Center, justify: .Center, style: surface(mut v, 0x090c10, 4.0)
+    })
+    let state = "Waiting for a frame"
+    for pic in d.pictures {
+        if pic.page != id || pic.run != run { continue }
+        if !pic.problem.is_empty() { state = pic.problem.clone(); break }
+        if pic.texture.is_none() || pic.h == 0 { break }
+        let size = contain(px(w, 1.0, 8192.0), px(h, 1.0, 8192.0), pic.w.to_f32() / pic.h.to_f32())
+        v.image("image", ui.Size { w: size.w, h: size.h }, pic.texture)
+        state = ""
+        break
+    }
+    if !state.is_empty() { label(mut v, state, MUTED, 12.0) }
+    v.end(move frame)
+}
+
+priv fn grid_view(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32, h: f32) {
+    let group = v.open_col("grid", ui.Box.fill())
+    if m.id.is_empty() && !d.replay {
+        blank(mut v, "Ready to run", "Choose a suite to configure it, or press its play button to run with defaults.")
+    } else if d.replay && d.history.player.full.id.is_empty() {
+        blank(mut v, "Run history", "Choose a run to replay its tests, browser pages and output.")
+    } else {
+        let output_h = px(h * 0.30, 164.0, 340.0)
+        v.row("head", ui.Box { gap: 9.0, pad: ui.Insets.xy(12.0, 6.0), align: .Center, h: fixed(41.0) }) { mut v =>
+            if d.replay {
+                transport(mut v, d.history.player.player, d.pane.focus, false, w - 190.0)
+                v.space()
+            } else {
+                flex(mut v, "suite", m.label, w - 330.0, INK, 14.0, ui.FACE_SEMIBOLD)
+                status_badge(mut v, m.status)
+            }
+            pages(mut v, d.pane.grid_page, (d.tiles.len() + GRID_LIMIT - 1) / GRID_LIMIT, true)
+            check_button(mut v, "hide", if w > 510.0 { "Hide completed" } else { "Hide done" }, d.pane.hide, .Hide)
+        }
+        if d.replay { run_timeline(mut v, d.history.player, w) }
+        let height = h - output_h - (if d.replay { 99.0 } else { 42.0 })
+        if d.tiles.is_empty() {
+            if d.pane.hide && m.end > 0.0 { blank(mut v, "No remaining tests", "Clear Hide completed to see all results.") }
+            else if d.replay && !d.history.player.player.playing { blank(mut v, "Ready to replay", "Press Space or drag the timeline to review this run.") }
+            else { blank(mut v, "Waiting for tests", "Browser pages and test logs will appear here.") }
+        } else {
+            tile_grid(mut v, d, m, w, height)
+        }
+        rule(mut v, "divider")
+        inspector(mut v, d, m, w, output_h, false)
+    }
+    v.end(move group)
+}
+
+priv fn tile_grid(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32, h: f32) {
+    let start = d.pane.grid_page * GRID_LIMIT
+    let n = std.num.min(d.tiles.len() - start, GRID_LIMIT)
+    let usable = px(w - 30.0, 64.0, 12000.0)
+    let columns = std.num.clamp(best_columns(n, usable, h - 20.0, 1.78, 56.0), 1, std.num.max(1, (usable / 258.0).to_u64()))
+    let rows = (n + columns - 1) / columns
+    let cell_w = (usable + 8.0) / columns.to_f32() - 8.0
+    let cell_h = px((h - 12.0) / rows.to_f32() - 8.0, 178.0, cell_w * 0.68 + 60.0)
+    v.scroll("pages-${m.id}-$start", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        for r in 0..rows {
+            v.row_ix(r, ui.Box { gap: 8.0, h: fixed(cell_h) }) { mut v =>
+                for i in start + r * columns..start + std.num.min(n, (r + 1) * columns) {
+                    grid_cell(mut v, d, m, d.tiles[i], i, cell_w, cell_h)
+                }
+            }
+        }
+    }
+}
+
+priv fn grid_cell(mut v: ui.View<Action>, d: Desktop, m: Model, tile: Tile, i: u64, w: f32, h: f32) {
+    let selected = !tile.page.is_empty() && d.pane.selected_page == tile.page
+    let card = v.open_col_ix(i, ui.Box {
+        w: fixed(w), h: .Fill, gap: 2.0, pad: ui.Insets.all(5.0)
+        style: surface(mut v, CARD, 7.0, if selected { BLUE } else { EDGE }, true)
+    })
+    let target = if !tile.page.is_empty() { TileTarget.Page(tile.page.clone()) }
+        else if !tile.file.is_empty() { TileTarget.File(tile.file.clone()) }
+        else { TileTarget.Test(m.tests[tile.tests[0]].id.clone()) }
+    v.on_click(.Tile { run: m.id.clone(), cycle: m.cycle, target })
+    let path = ""
+    if m.page_no(tile.page) is .Some(j) {
+        let page = m.pages[j]
+        let at = if d.replay { d.history.player.player.at } else { d.now }
+        path = page.url_at(at)
+        v.stack("preview", ui.Box.fill()) { mut v =>
+            picture(mut v, d, m.id, tile.page, w - 12.0, h - 58.0)
+            v.row("badge", ui.Box { w: .Hug, gap: 4.0, pad: ui.Insets.all(3.0), style: surface(mut v, BACK, 5.0) }) { mut v =>
+                status_badge(mut v, tile.status)
+                if !d.replay && page.closed == 0.0 { badge(mut v, "live", "● LIVE", RED) }
+            }
+        }
+        if m.page_case(page) is .Some(t) {
+            let note = t.note_for(page)
+            if !note.is_empty() { path = note }
+        }
+    } else {
+        let top = row(mut v, "kind", 8.0)
+        status_badge(mut v, tile.status)
+        mono(mut v, if tile.file.is_empty() { "test" } else { "file" })
+        v.end(move top)
+        v.col("terminal", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.all(4.0), style: surface(mut v, BACK, 5.0) }) { mut v =>
+            terminal(mut v, m, tile, w - 24.0, (px(h - 90.0, 20.0, 1800.0) / 18.0).to_u64())
+        }
+        let ms = 0.0
+        for j in tile.tests { ms += m.tests[j].duration }
+        path = if !tile.file.is_empty() { "${test_count(tile.tests.len())}  ·  ${duration(ms)}" }
+            else if !tile.tests.is_empty() && !m.tests[tile.tests[0]].note.is_empty() { m.tests[tile.tests[0]].note.clone() }
+            else { duration(ms) }
+    }
+    flex(mut v, "title", tile.title, w - 17.0, INK, 12.5, ui.FACE_SEMIBOLD)
+    flex(mut v, "path", path, w - 17.0, MUTED, 11.0)
+    v.end(move card)
+}
+
+priv struct PreviewLine { value: str, color: u32 }
+
+priv fn step_line(step: Step) -> PreviewLine {
+    if !step.error.is_empty() { return PreviewLine { value: "× ${step.title}", color: RED } }
+    PreviewLine { value: "› ${step.title}", color: MUTED }
+}
+
+priv fn terminal_lines(m: Model, tile: Tile, limit: u64) -> Vec<PreviewLine> {
+    let lines: Vec<PreviewLine> = []
+    let first_error = std.u64.MAX
+    for i in tile.tests {
+        let t = m.tests[i]
+        if failed(t.status) { first_error = std.num.min(first_error, lines.len()) }
+        if !tile.file.is_empty() {
+            let time = if t.end > 0.0 { " (${duration(t.duration)})" } else { "" }
+            lines.push(PreviewLine { value: "${test_icon(t.status)} ${t.title}$time", color: status_color(t.status) })
+        }
+        for line in t.lines {
+            lines.push(PreviewLine { value: "  ${line.value}", color: if line.source == "stderr" { GOLD } else { BODY } })
+        }
+        if t.output_count == 0 && tile.file.is_empty() {
+            for step in t.steps { lines.push(step_line(step)) }
+        }
+        if !t.note.is_empty() { lines.push(PreviewLine { value: t.note.clone(), color: GOLD }) }
+        if !t.error.is_empty() {
+            let error = t.error.trim().lines()
+            for line in error {
+                lines.push(PreviewLine { value: line.clone(), color: RED })
+                if !tile.file.is_empty() { break }
+            }
+        }
+    }
+    if lines.is_empty() { lines.push(PreviewLine { value: if tile.status == "running" { "Running…" } else { "No console output" }, color: MUTED }) }
+    if lines.len() <= limit { return lines }
+    let last = lines.len() - limit
+    let start = if tile.status == "running" || tile.file.is_empty() { last }
+        else if first_error == std.u64.MAX { 0u64 } else { std.num.min(last, first_error) }
+    lines.slice(start, start + limit)
+}
+
+priv fn terminal(mut v: ui.View<Action>, m: Model, tile: Tile, width: f32, limit: u64) {
+    let lines = terminal_lines(m, tile, limit)
+    for i in 0..lines.len() { flex(mut v, "$i", lines[i].value, width, lines[i].color, 11.0, ui.FACE_MONO) }
+}
+
+priv fn log_lines(mut v: ui.View<Action>, lines: Vec<Line>, first: u64, end: u64) {
+    for i in first..end {
+        mono(mut v, lines[i].value, if lines[i].source == "stderr" { GOLD } else { BODY }, 12.0)
+    }
+}
+
+priv fn log_output(mut v: ui.View<Action>, d: Desktop, t: Case) {
+    let log = d.pane.transcript
+    let waiting = !d.replay && d.unwritten.contains(d.model().id) && log.selected(t)
+    if log.matches(t) || (waiting && !log.lines.is_empty()) {
+        let first = std.num.min(log.page * LOG_PAGE, log.lines.len())
+        let end = std.num.min(first + LOG_PAGE, log.lines.len())
+        let controls = row(mut v, "pages")
+        if first > 0 { small(mut v, "earlier", "‹", .Transcript { id: t.id.clone(), page: log.page - 1 }, .Normal) }
+        mono(mut v, "${first + 1}–$end of ${log.lines.len()}")
+        if end < log.lines.len() { small(mut v, "later", "›", .Transcript { id: t.id.clone(), page: log.page + 1 }, .Normal) }
+        small(mut v, "latest", "Back to latest", .Transcript { id: "", page: 0 })
+        v.end(move controls)
+        log_lines(mut v, log.lines, first, end)
+        return
+    }
+    let available = d.recorded(d.model().id)
+    let n = if available { std.num.min(t.lines.len(), LOG_PAGE) } else { t.lines.len() }
+    if t.output_count > n {
+        let controls = row(mut v, "preview")
+        mono(mut v, "Latest $n of ${t.output_count} lines")
+        if waiting { label(mut v, "Loading full log…", MUTED, 11.0) }
+        else if available { small(mut v, "full", "Read full log", .Transcript { id: t.id.clone(), page: 0 }, .Normal) }
+        else { label(mut v, "Recording disabled", GOLD, 11.0) }
+        v.end(move controls)
+    }
+    log_lines(mut v, t.lines, t.lines.len() - n, t.lines.len())
+}
+
+priv fn log_view(mut v: ui.View<Action>, d: Desktop, m: Model, w: f32) {
+    let group = v.open_col("logs", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(16.0) })
+    let head = row(mut v, "header", 12.0)
+    button(mut v, "back", "← All tests", .Back)
+    let focus = d.pane.log_test
+    let path = d.pane.log_file
+    let title = if !focus.is_empty() && m.test_no(focus) is .Some(i) { m.tests[i].title.clone() } else { path.clone() }
+    flex(mut v, "title", title, w - 195.0, INK, 16.0, ui.FACE_SEMIBOLD)
+    v.end(move head)
+    let list = v.open_scroll("transcript-$path-$focus", ui.Box { h: .Fill, gap: 12.0 })
+    for t in m.tests {
+        if (!focus.is_empty() && focus != t.id) || (!path.is_empty() && path != t.file) { continue }
+        let card = panel(mut v, t.id)
+        let header = row(mut v, "heading", 10.0)
+        status_badge(mut v, t.status)
+        let rerun = t.line > 0 && !t.file.is_empty() && (m.runner == "playwright" || m.runner == "vitest")
+        flex(mut v, "name", t.title, w - (if rerun { 395.0 } else { 290.0 }), INK, 13.5, ui.FACE_MEDIUM)
+        if t.end > 0.0 { mono(mut v, duration(t.duration)) }
+        review_button(mut v, d, m, t)
+        if rerun { small(mut v, "retry", "Re-run test", .RerunTest(t.id.clone()), .Normal) }
+        v.end(move header)
+        if t.path.len() > 1 { mono(mut v, std.text.join(t.path.slice(0, t.path.len() - 1), " › ")) }
+        if !t.file.is_empty() { mono(mut v, "${t.file}:${t.line}") }
+        if !t.note.is_empty() { label(mut v, t.note, GOLD) }
+        if t.output_count == 0 {
+            for step in t.steps {
+                let line = step_line(step)
+                mono(mut v, line.value, line.color, 12.0)
+            }
+        } else { log_output(mut v, d, t) }
+        if !t.error.is_empty() {
+            mono(mut v, t.error, RED, 12.0)
+            small(mut v, "copy", "Copy error", .Copy(t.error.clone()), .Normal)
+        } else if t.output_count == 0 && t.steps.is_empty() && t.note.is_empty() { label(mut v, "No console output", DIM, 12.0) }
+        v.end(move card)
+    }
+    v.end(move list)
+    v.end(move group)
+}

@@ -1,0 +1,26 @@
+namespace testudo
+
+test "SQLite statement lifetime, text binding and JSON5 config" {
+    provide { SQLite } {
+        let db = Database.open(":memory:")?
+        defer db.close()
+        db.exec("CREATE TABLE t (s TEXT)")?
+        db.exec("INSERT INTO t VALUES (?)", ["can't; ✓"] )?
+        let rows = db.rows("SELECT s, json(?) FROM t", ["{rules:[{args:['a',],}],}"])?
+        assert rows[0][0] == "can't; ✓"
+        let obj = json(rows[0][1])?
+        assert keys(obj) == ["rules"]
+        let rules = entries(field(obj, "rules"))
+        assert string_list(field(rules[0], "args"))? == ["a"]
+    }
+}
+
+test "shell quoting and path boundaries" {
+    assert ancestors("/a/b") == ["/a/b", "/a", "/"]
+    assert under("/a", "/a/b")
+    assert !under("/a", "/ab")
+    assert safe_id("abc-3_0")
+    assert !safe_id("../abc")
+    assert quote("plain") == "plain"
+    assert quote("it's") == "'it'\\''s'"
+}

@@ -1,0 +1,242 @@
+namespace testudo
+
+priv fn capture_for(key: str, attempt: u64 = 1) -> std.json.Value fails { Error } {
+    json("""
+        {"suite":"vitest.config.js","baseline_key":"$key","project":"ui","story":"</script> & test",
+         "browser":"chromium","environment":"linux","attempt":$attempt,"artifact":"$key-$attempt",
+         "comparison":{"design":{"maxDiffPercent":100},"previous":{}},"previous":true,"design":"example.png","design_bytes":0}
+        """)?
+}
+
+priv fn capture_event(id: str, at: f64, v: Verdict) -> Message fails { Error } {
+    let raw = """
+        {"type":"visualComparison","testId":"t","artifact":${obj_string(v.artifact)},
+         "identity":${obj_string(v.identity)},"summary":${obj_string(v.summary)},"passed":${v.passed}}
+        """
+    Message.event(id, at, raw)?
+}
+
+priv fn save_capture(s: Store, id: str, start: f64, v: Verdict, failed_only: bool = false)
+    needs { SQLite, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let r = Recorder { policy: Retention { failed_only } }
+    let batch = sample_recording(id, start, if v.passed { "passed" } else { "failed" })?
+    batch.insert(6, capture_event(id, start + 5.5, v)?) catch { _ => fail Error { message: "missing sample" } }
+    r.save(s, batch)?
+}
+
+test "lossless review, stable retries, expired references and original verdict survive history changes" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let data = tmp.path()
+        let s = Store.open(data)?
+        defer s.close()
+        let red = png_bytes(solid(5, 3, 0xff0000ff))?
+        let blue = png_bytes(solid(5, 3, 0xffff0000))?
+        fixture(data, "baselines.json", freeze_baselines(data, ".", "10-1"))?
+        let a = evaluate(data, "10-1", data, true, capture_for("one")?, red, red)?
+        assert a.passed && a.summary.contains("No baseline")
+        save_capture(s, "10-1", 10.0, a)?
+        fixture(data, "baselines.json", freeze_baselines(data, ".", "20-1"))?
+        let b = evaluate(data, "20-1", data, true, capture_for("two")?, red, blue)?
+        assert !b.passed && b.summary.contains("Pass (within tolerance)") && b.summary.contains("Run 10-1: Fail")
+        save_capture(s, "20-1", 20.0, b)?
+        let group = visual_groups(s, "20-1")?[0].items.clone()
+        let html = report(s, "20-1", group, "/*CAPTURES*/")?
+        let content = read_text(html)?
+        assert !content.contains("</script>") && content.contains("\\u003c/script>")
+        assert content.contains("../../10-1/frames/visual-one-1/actual.png")
+        assert entries(field(entries(json(content)?)[0], "sources")).len() == 3
+        remove_dir(frames_folder(data, "10-1"))?
+        let retry = evaluate(data, "20-1", data, true, capture_for("two", 2)?, red, red)?
+        assert retry.passed && retry.summary.contains("Run 10-1: Pass")
+        let tall = png_bytes(solid(5, 4, 0xff0000ff))?
+        assert (try evaluate(data, "20-1", data, true, capture_for("two", 3)?, red, tall)).is_err()
+        fixture(data, "baselines.json", freeze_baselines(data, ".", "30-1"))?
+        let c = evaluate(data, "30-1", data, false, capture_for("three")?, red, red)?
+        assert !c.passed && c.summary.contains("Baseline 10-1 unavailable")
+        assert !exists(run_folder(data, "30-1"))
+        let new_review = read_text(report(s, "20-1", group, "/*CAPTURES*/")?)?
+        assert new_review.contains("unavailable") && new_review.contains("Run 10-1: Fail")
+    }
+}
+
+test "Vitest freezes absent and passing baselines at launch before the first capture" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let img = png_bytes(solid(2, 2, 0xff112233))?
+        let cmd = std.sys.command("vitest")
+        cmd.cwd = "."
+        let first = Ingest.bind("30-1")?
+        defer first.close()
+        let launch = Launch { cmd, args: [], adapters: "/adapters", vars: Map.new(), visuals: "{}" }
+        launch.instrument("vitest", Settings {}, first, s.data, true)?
+        // Late commits can carry a timestamp earlier than the new process.
+        for (id, start) in [("10-1", 10.0f64), ("20-1", 20.0f64)] {
+            let seed = evaluate(s.data, id, "", true, capture_for("seed")?, img, img)?
+            save_capture(s, id, start, seed)?
+        }
+        let absent = evaluate(s.data, first.id, first.scratch, true, capture_for("start")?, img, img)?
+        assert absent.passed && absent.summary.contains("No baseline")
+        let second = Ingest.bind("40-1")?
+        defer second.close()
+        launch.instrument("vitest", Settings {}, second, s.data, false)?
+        let removed = Pruned {}
+        s.delete(["20-1"], mut removed)?
+        assert removed.runs == ["20-1"]
+        let expired = evaluate(s.data, second.id, second.scratch, false, capture_for("later")?, img, img)?
+        assert !expired.passed && expired.summary.contains("Baseline 20-1 unavailable")
+        assert !expired.summary.contains("Run 10-1") && !expired.summary.contains("No baseline")
+        assert evaluate(s.data, "50-1", "", false, capture_for("fresh")?, img, img)?.summary.contains("Run 10-1: Pass")
+    }
+}
+
+test "failed-only retention saves only the passing baseline and no-record reports missing baselines" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let data = tmp.path()
+        let img = png_bytes(solid(1, 1, 0xff112233))?
+        let absent = evaluate(data, "1-1", "", false, capture_for("zero")?, img, img)?
+        assert !absent.passed && !exists(join(data, "testudo.db"))
+        let s = Store.open(data)?
+        defer s.close()
+        fixture(data, "baselines.json", freeze_baselines(data, ".", "10-1"))?
+        let a = evaluate(data, "10-1", data, true, capture_for("one")?, img, img)?
+        save_capture(s, "10-1", 10.0, a, true)?
+        assert !exists(visual_folder(data, "10-1", a.artifact))
+        fixture(data, "baselines.json", freeze_baselines(data, ".", "20-1"))?
+        let b = evaluate(data, "20-1", data, false, capture_for("two")?, img, img)?
+        assert b.passed && b.summary.contains("Run 10-1: Pass")
+        assert (try report(s, "10-1", visual_groups(s, "10-1")?[0].items, "/*CAPTURES*/")).is_err()
+        let d = Desktop {}
+        d.load(s, "10-1", 1.0)?
+        assert !d.can_review(d.model(), d.model().tests[0].visuals[0])
+        fixture(data, "baselines.json", freeze_baselines(data, ".", "30-1"))?
+        let c = evaluate(data, "30-1", data, true, capture_for("three")?, img, img)?
+        save_capture(s, "30-1", 30.0, c)?
+        let review = report(s, "30-1", visual_groups(s, "30-1")?[0].items, "/*CAPTURES*/")?
+        let sources = entries(field(entries(json(read_text(review)?)?)[0], "sources"))
+        assert sources.len() == 3 && !text(sources[2], "mask").is_empty()
+        let path = text(sources[2], "image")
+        assert path == "../../10-1/frames/visual-one-1.baseline.png"
+        assert read_bytes(join(frames_folder(data, "30-1"), path))? == img
+    }
+}
+
+test "failed-only retention keeps a failed visual attempt reviewable and seeds history with the passing retry" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let red = png_bytes(solid(2, 2, 0xff0000ff))?
+        let blue = png_bytes(solid(2, 2, 0xffff0000))?
+        save_capture(s, "10-1", 10.0, evaluate(s.data, "10-1", "", true, capture_for("seed")?, red, red)?)?
+        let id = "20-1"
+        fixture(s.data, "baselines.json", freeze_baselines(s.data, ".", id))?
+        let first = evaluate(s.data, id, s.data, true, capture_for("retry")?, red, blue)?
+        let last = evaluate(s.data, id, s.data, true, capture_for("retry", 2)?, red, red)?
+        assert !first.passed && last.passed
+        let batch = sample_recording(id, 20.0, "passed")?
+        // Vitest reuses a browser page with no test ID for both attempts.
+        batch[3] = Message.event(id, 23.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
+        batch.insert(6, capture_event(id, 25.2, first)?)?
+        batch.insert(7, capture_event(id, 25.4, last)?)?
+        let r = Recorder { policy: Retention { failed_only: true } }
+        r.save(s, batch)?
+        let failed_dir = visual_folder(s.data, id, first.artifact)
+        let passed_dir = visual_folder(s.data, id, last.artifact)
+        assert exists(frame_path(s.data, id, "p"))
+        assert read_bytes(join(failed_dir, "actual.png"))? == blue && !exists("$failed_dir.baseline.png")
+        assert !exists(passed_dir) && read_bytes("$passed_dir.baseline.png")? == red
+        let d = Desktop {}
+        d.load(s, id, 1.0)?
+        assert d.can_review(d.model(), d.model().tests[0].visuals[0])
+        assert !d.can_review(d.model(), d.model().tests[0].visuals[1])
+        let review = report(s, id, visual_groups(s, id)?[0].items, "/*CAPTURES*/")?
+        let items = entries(json(read_text(review)?)?)
+        assert items.len() == 1 && uint(items[0], "attempt") == 1
+        assert text(items[0], "actual") == "visual-retry-1/actual.png"
+        let next = evaluate(s.data, "30-1", "", false, capture_for("next")?, red, red)?
+        assert next.passed && next.summary.contains("Run 20-1: Pass")
+    }
+}
+
+test "a failed watch cycle remains reviewable when a later cycle passes under failed-only retention" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention { failed_only: true } }
+        let id = "10-1"
+        let img = png_bytes(solid(1, 1, 0xff112233))?
+        let batch: Vec<Message> = [Message.event(id, 10.0, r#"{"type":"runStarted","label":"watch","runner":"vitest","cwd":"/app"}"#)?]
+        for i in 0..3 {
+            let at = 11.0 + 10.0 * i.to_f64()
+            let status = if i == 1 { "failed" } else { "passed" }
+            batch.push(Message.event(id, at, r#"{"type":"runBegin"}"#)?)
+            batch.push(Message.event(id, at + 1.0, r#"{"type":"testBegin","testId":"t","title":"cart"}"#)?)
+            let v = evaluate(s.data, id, "", true, capture_for("cycle$i")?, img, img)?
+            batch.push(capture_event(id, at + 2.0, v)?)
+            batch.push(Message.event(id, at + 3.0, "{\"type\":\"testEnd\",\"testId\":\"t\",\"status\":\"$status\"}")?)
+            batch.push(Message.event(id, at + 4.0, "{\"type\":\"runEnd\",\"status\":\"$status\"}")?)
+        }
+        batch.push(Message.event(id, 36.0, r#"{"type":"processExited","code":0}"#)?)
+        r.save(s, batch)?
+        assert s.db.scalar("SELECT count(*) FROM visuals")? == "1"
+        assert s.db.scalar("SELECT artifact FROM visuals")? == "cycle2-1"
+        assert !exists(visual_folder(s.data, id, "cycle0-1"))
+        assert !exists(visual_folder(s.data, id, "cycle2-1"))
+        let groups = visual_groups(s, id)?
+        assert groups.len() == 3 && groups[1].test_id == "t" && groups[1].items.len() == 1
+        let html = report(s, id, groups[1].items, "/*CAPTURES*/")?
+        assert read_text(html)?.contains("visual-cycle1-1/actual.png")
+        let next = evaluate(s.data, "50-1", "", false, capture_for("next")?, img, img)?
+        assert next.passed && next.summary.contains("Run 10-1: Pass")
+    }
+}
+
+test "failed-only retention preserves the last capture on a missing or malformed snapshot and retries cleanup" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let img = png_bytes(solid(1, 1, 0xff112233))?
+        let a = evaluate(s.data, "10-1", "", true, capture_for("one")?, img, img)?
+        save_capture(s, "10-1", 10.0, a)?
+        let dir = visual_folder(s.data, "10-1", a.artifact)
+        let path = join(dir, "snapshot.json")
+        let good = read_text(path)?
+        remove_file(path)?
+        for bad in ["", "{", "{}", r#"{"identity":"i","capture":{}}"#, r#"{"identity":"i","capture":{"previous":0}}"#] {
+            if !bad.is_empty() { write_text(path, bad)? }
+            assert (try drop_passing(s, "10-1")).is_err()
+            assert read_bytes(join(dir, "actual.png"))? == img && !exists("$dir.baseline.png")
+        }
+        write_text(path, good)?
+        provide { RefuseCleanup(dir) } {
+            assert (try drop_passing(s, "10-1")).is_err()
+        }
+        assert is_dir(dir) && read_bytes("$dir.baseline.png")? == img
+        assert evaluate(s.data, "20-1", "", false, capture_for("two")?, img, img)?.passed
+        drop_passing(s, "10-1")?
+        assert !exists(dir) && read_bytes("$dir.baseline.png")? == img
+    }
+}
+
+test "legacy history has no visuals; policy validation rejects invalid options" {
+    provide { SQLite } {
+        let db = Database.open(":memory:")?
+        defer db.close()
+        db.exec("PRAGMA user_version=1")?
+        assert visual_history(db, "test", "100", true)?.is_empty()
+        assert (try policy_for(json(r#"{"previous":{"ignoreAntialiasing":1}}"#)?, "previous")).is_err()
+        assert (try policy_for(json(r#"{"design":{"colourThreshold":1.01}}"#)?, "design")).is_err()
+    }
+}

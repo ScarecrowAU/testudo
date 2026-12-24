@@ -155,7 +155,7 @@ function currentTest() {
   try {
     const req = createRequire(path.join(PROJECT_ROOT, 'package.json'));
     const info = req('@playwright/test').test.info();
-    return { testId: info.testId, workerIndex: info.workerIndex };
+    return { testId: info.testId, workerIndex: info.workerIndex, retry: info.retry };
   } catch {
     return undefined; // page opened outside a test (e.g. beforeAll, worker fixture)
   }
@@ -174,6 +174,10 @@ function instrumentPage(page, browserName) {
     type: 'pageOpened',
     pageId,
     testId: test?.testId,
+    // A Vitest Node worker can launch Playwright itself. Its pages are
+    // separate from the browser-mode provider in the coordinator.
+    vitestWorker: process.env.VITEST_WORKER_ID !== undefined || undefined,
+    retry: test?.retry,
     workerIndex: test?.workerIndex ?? numberOrUndefined(process.env.TEST_WORKER_INDEX),
     browser: browserName,
     url: page.url(),

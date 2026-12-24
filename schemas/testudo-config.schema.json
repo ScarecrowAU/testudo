@@ -51,6 +51,14 @@
     "Rule": {
       "additionalProperties": false,
       "description": "One rule. Every field is optional.",
+      "not": { "required": ["replaceGlobalArgs", "replace_global_args"] },
+      "if": {
+        "anyOf": [
+          { "required": ["replaceGlobalArgs"], "properties": { "replaceGlobalArgs": { "const": true } } },
+          { "required": ["replace_global_args"], "properties": { "replace_global_args": { "const": true } } }
+        ]
+      },
+      "then": { "required": ["path"], "properties": { "path": { "type": "string", "minLength": 1 } } },
       "properties": {
         "args": {
           "default": [],
@@ -61,6 +69,7 @@
           "type": "array"
         },
         "env": {
+          "propertyNames": { "minLength": 1, "not": { "pattern": "=" } },
           "additionalProperties": {
             "$ref": "#/definitions/Scalar"
           },
@@ -86,6 +95,10 @@
         "replaceGlobalArgs": {
           "default": false,
           "description": "On a local rule, one with `path`, drop the global rules' `args` for\nmatching suites.",
+          "type": "boolean"
+        },
+        "replace_global_args": {
+          "description": "Compatibility spelling of replaceGlobalArgs.",
           "type": "boolean"
         },
         "runner": {
@@ -115,10 +128,8 @@
       "type": "object"
     },
     "Runner": {
-      "enum": [
-        "playwright",
-        "vitest"
-      ],
+      "examples": ["playwright", "vitest"],
+      "pattern": "^(?:[Pp][Ll][Aa][Yy][Ww][Rr][Ii][Gg][Hh][Tt]|[Vv][Ii][Tt][Ee][Ss][Tt])$",
       "type": "string"
     },
     "Runners": {

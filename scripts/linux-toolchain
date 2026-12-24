@@ -1,0 +1,37 @@
+#!/bin/sh
+# Blood ui on Linux uses wgpu-native's v29 API. Stage just the headers and
+# static library here, without modifying /usr/local or needing root.
+set -eu
+prefix=$1
+version=v29.0.1.1
+arch=$(uname -m)
+case "$arch" in
+    x86_64) sha=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a ;;
+    aarch64) sha=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;;
+    *) echo "Unsupported Linux architecture: $arch" >&2; exit 1 ;;
+esac
+mkdir -p "$prefix/bin" "$prefix/include"
+cursor=$(dirname "$0")/../native/x11-cursor.h
+if ! cmp -s "$cursor" "$prefix/include/x11-cursor.h"; then
+    install -m 644 "$cursor" "$prefix/include/x11-cursor.h"
+fi
+wrapper=$(dirname "$0")/blood-cc
+if ! cmp -s "$wrapper" "$prefix/bin/blood-clang"; then
+    install -m 755 "$wrapper" "$prefix/bin/blood-clang"
+fi
+if [ -f "$prefix/$sha" ] && [ -s "$prefix/lib/libwgpu_native.a" ] &&
+   [ -s "$prefix/include/webgpu/webgpu.h" ] && [ -s "$prefix/include/webgpu/wgpu.h" ]; then
+    exit 0
+fi
+name=wgpu-linux-$arch-release.zip
+archive=$prefix/../$name
+if ! printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status 2>/dev/null; then
+    url=https://github.com/gfx-rs/wgpu-native/releases/download/$version/$name
+    echo "Downloading $url" >&2
+    trap 'rm -f "$archive.part.$$"' EXIT
+    curl -fsSL --retry 3 "$url" -o "$archive.part.$$"
+    printf '%s  %s\n' "$sha" "$archive.part.$$" | sha256sum --check
+    mv "$archive.part.$$" "$archive"
+fi
+unzip -oq "$archive" 'include/webgpu/*.h' lib/libwgpu_native.a -d "$prefix"
+touch "$prefix/$sha"

@@ -1,0 +1,444 @@
+namespace testudo
+
+priv fn wait_for_storage(q: StorageQueue, mut d: Desktop, mut runs: Runs, store: Store, wait_retry: bool = false)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, SQLite } fails { Error } {
+    let deadline = now_ms() + 6000
+    loop {
+        if q.receive(mut d, mut runs, store) && d.pending == 0 && !d.prefs.storage_busy && (!wait_retry || !d.delayed) { break }
+        if now_ms() >= deadline { fail Error { message: "No reply from the recording thread" } }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    assert runs.record && d.storage_error.is_empty()
+}
+
+test "a locked writer leaves Live and previews responsive, then refreshes History and the selected log" {
+    provide { std.sys.Host, SQLite, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let data = tmp.path().clone()
+        let store = Store.open(data)?
+        defer store.close()
+        let runs = Runs.new(data)
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        let d = Desktop { data: data.clone(), live: [Model { id: "r" }] }
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let owner = std.perf.thread_id()
+        scope {
+            let worker = fork { queue.work(data, Retention {}, true, owner) }
+            defer { queue.requests.close(); let _ = std.tasks.Task.join(move worker) }
+            wait_for_storage(queue, mut d, mut runs, store)?
+            let batch = sample_recording("r", 100.0, "failed")?
+            let start = batch.slice(0, 4)
+            queue.submit(mut d, store, move start)
+            wait_for_storage(queue, mut d, mut runs, store)?
+            assert store.run("r")?.status == "running"
+            let text = ""
+            for i in 0..2100 { text.push("line $i\n") }
+            let tail = batch.slice(4, 9)
+            tail.insert(1, Message.event("r", 104.5, "{\"type\":\"testOutput\",\"testId\":\"t\",\"text\":${obj_string(text)}}")?)?
+            store.db.exec("BEGIN IMMEDIATE")?
+            queue.submit(mut d, store, move tail)
+            assert d.pending > 0 && d.model().status == "failed"
+            assert d.previews.latest.get("r/p")?.bytes == std.bytes.of_str("fake jpeg")
+            let scene = ui.Scene.open<Action>(1024, 1320.0, 840.0)
+            let replay = ui.key("main").child("body").child("sidebar").child("runs").child("r").child("buttons").child("replay")
+            paint(mut scene, mut d)
+            assert scene.rect_of(replay).is_none()
+            d.open_log("t", "")
+            d.handle(.Transcript { id: "t", page: 0 }, store, mut runs, mut helpers)?
+            assert d.pane.transcript.id == "t" && d.pane.transcript.lines.is_empty()
+            d.handle(.Switch(true), store, mut runs, mut helpers)?
+            assert d.history.rows[0].status == "running"
+            store.db.exec("ROLLBACK")?
+            wait_for_storage(queue, mut d, mut runs, store, true)?
+            assert d.history.rows[0].status == "failed" && d.message.is_empty()
+            d.switch(false)
+            paint(mut scene, mut d)
+            assert scene.rect_of(replay).is_some()
+            assert d.previews.latest.is_empty() && d.previews.bytes == 0 && d.unwritten.is_empty()
+            assert d.pane.transcript.matches(d.model().tests[0])
+            assert d.pane.transcript.lines.len() == 2100 && d.pane.transcript.lines[200].value == "line 200"
+            assert store.events("r")?.len() == 9
+            assert Recording.open(frame_path(data, "r", "p"))?.frames.len() == 1
+        }
+    }
+}
+
+test "the recording thread retries a rejected final batch while idle and drains queued work before exit" {
+    provide { std.sys.Host, SQLite, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let data = tmp.path().clone()
+        let store = Store.open(data)?
+        defer store.close()
+        let runs = Runs.new(data)
+        defer runs.close()
+        let d = Desktop { data: data.clone(), replay: true }
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let owner = std.perf.thread_id()
+        scope {
+            let worker = fork { queue.work(data, Retention {}, true, owner) }
+            defer { queue.requests.close(); let _ = std.tasks.Task.join(move worker) }
+            wait_for_storage(queue, mut d, mut runs, store)?
+            store.db.exec("""
+                CREATE TRIGGER delay_exit BEFORE INSERT ON events
+                WHEN json_extract(NEW.json,'$.type')='processExited'
+                BEGIN SELECT RAISE(ABORT, 'pause'); END
+                """)?
+            d.pending += queue.enqueue(sample_recording("r", 100.0, "failed")?)
+            wait_for_storage(queue, mut d, mut runs, store)?
+            assert d.delayed && d.deferred_bytes > 0 && d.message.contains("pause") && d.history.rows.is_empty()
+            store.db.exec("DROP TRIGGER delay_exit")?
+            wait_for_storage(queue, mut d, mut runs, store, true)?
+            assert !d.delayed && d.deferred_bytes == 0 && d.message.is_empty() && d.history.rows[0].status == "failed"
+            assert store.events("r")?.len() == 8
+            assert Recording.open(frame_path(data, "r", "p"))?.frames.len() == 1
+            let next = sample_recording("last", 200.0, "passed")?
+            for m in move next { assert queue.enqueue([move m]) > 0 }
+        }
+        assert store.run("last")?.status == "passed" && store.events("last")?.len() == 8
+        assert store.pages("last")?[0][5] == "1"
+    }
+}
+
+test "History follows watch summaries and the next cycle before the process exits" {
+    provide { std.sys.Host, SQLite, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let data = tmp.path().clone()
+        let store = Store.open(data)?
+        defer store.close()
+        let runs = Runs.new(data)
+        defer runs.close()
+        let d = Desktop { data: data.clone(), replay: true, live: [Model { id: "watch" }] }
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let owner = std.perf.thread_id()
+        scope {
+            let worker = fork { queue.work(data, Retention {}, true, owner) }
+            defer { queue.requests.close(); let _ = std.tasks.Task.join(move worker) }
+            wait_for_storage(queue, mut d, mut runs, store)?
+            let batch = sample_recording("watch", 100.0, "failed")?
+            queue.submit(mut d, store, batch.slice(0, 3))
+            wait_for_storage(queue, mut d, mut runs, store)?
+            assert d.history.rows[0].failed == 0
+            queue.submit(mut d, store, batch.slice(6, 8))
+            wait_for_storage(queue, mut d, mut runs, store)?
+            assert d.history.rows[0].status == "running" && d.history.rows[0].failed == 1
+            let next = sample_recording("watch", 200.0, "passed")?
+            queue.submit(mut d, store, next.slice(1, 3))
+            wait_for_storage(queue, mut d, mut runs, store)?
+            assert d.history.rows[0].failed == 0 && d.history.rows[0].passed == 0
+            queue.submit(mut d, store, next.slice(6, 8))
+            wait_for_storage(queue, mut d, mut runs, store)?
+            assert d.history.rows[0].status == "running" && d.history.rows[0].passed == 1
+            queue.submit(mut d, store, next.slice(8, 9))
+        }
+        assert store.run("watch")?.status == "passed"
+    }
+}
+
+test "worker startup failure releases queued work and leaves storage settings usable" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let d = Desktop { live: [Model { id: "r" }] }
+        d.preferences(.Show, store, runs, mut helpers)?
+        queue.settings(mut d)
+        queue.submit(mut d, store, sample_recording("r", 100.0, "passed")?)
+        assert d.prefs.storage_busy && d.pending > 0
+        queue.work(tmp.path(), Retention {}, true, std.perf.thread_id())
+        assert queue.receive(mut d, mut runs, store)
+        assert !runs.record && !d.prefs.storage_busy && d.prefs.visible && d.pending == 0
+        assert d.unwritten.is_empty() && d.storage_error.contains("thread")
+        assert queue.requests.try_recv().is_err()
+        assert d.previews.latest.contains("r/p")
+        d.preferences(.Show, store, runs, mut helpers)?
+        assert d.prefs.storage_request.is_none() && !d.prefs.storage_busy
+    }
+}
+
+test "Settings reports partial deletion and disables Replay only for removed recordings" {
+    provide { std.sys.Host, SQLite, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let data = tmp.path().clone()
+        let store = Store.open(data)?
+        defer store.close()
+        let runs = Runs.new(data)
+        defer runs.close()
+        let d = Desktop { data: data.clone(), live: [Model { id: "old" }, Model { id: "keep" }] }
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let owner = std.perf.thread_id()
+        scope {
+            let worker = fork { queue.work(data, Retention {}, true, owner) }
+            defer { queue.requests.close(); let _ = std.tasks.Task.join(move worker) }
+            wait_for_storage(queue, mut d, mut runs, store)?
+            queue.submit(mut d, store, sample_recording("old", 10.0, "passed")?)
+            queue.submit(mut d, store, sample_recording("keep", 20.0, "passed")?)
+            wait_for_storage(queue, mut d, mut runs, store)?
+            d.load(store, "old")?
+            d.open("p")?
+            store.db.exec("""
+                CREATE TRIGGER protect BEFORE DELETE ON runs WHEN OLD.id='keep'
+                BEGIN SELECT RAISE(ABORT, 'keep this run'); END
+                """)?
+            d.prefs.storage_busy = true
+            d.prefs.storage_request = .Some(["old", "keep"])
+            queue.settings(mut d)
+            wait_for_storage(queue, mut d, mut runs, store)?
+            assert d.message.contains("Deleted 1") && d.message.contains("keep this run")
+            assert !d.recorded("old") && d.recorded("keep") && d.prefs.runs == 1
+            assert d.history.player.full.id.is_empty() && d.pane.focus.page.is_empty()
+            assert d.history.rows.len() == 1 && d.history.rows[0].id == "keep"
+            assert !exists(run_folder(data, "old")) && exists(frame_path(data, "keep", "p"))
+        }
+    }
+}
+
+test "truncated recording keeps the latest live JPEG until exit and preserves the saved prefix" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let d = Desktop { live: [Model { id: "busy" }] }
+        let r = Recorder { policy: Retention {}, retry_limit: 0 }
+        let batch = sample_recording("busy", 100.0, "passed")?
+        let start = batch.slice(0, 5)
+        d.receive(store, start, true)
+        r.write(store, start)
+        store.db.exec("PRAGMA query_only=ON")?
+        r.write(store, [Message.event("busy", 104.1, r#"{"type":"stdio","line":"overflow"}"#)?])
+        assert r.truncated.contains("busy")
+        let frame = batch.slice(4, 5)
+        frame[0].jpeg = [1, 2, 3]
+        d.receive(store, frame, true)
+        r.write(store, frame)
+        queue.acknowledge(mut r, 0, d.previews.ticket)
+        assert queue.receive(mut d, mut runs, store)
+        assert d.previews.latest.get("busy/p")?.bytes == [1, 2, 3] && d.recorded("busy")
+        store.db.exec("PRAGMA query_only=OFF")?
+        r.write(store, batch.slice(5, 9))
+        r.finish(store)
+        queue.acknowledge(mut r, 0, d.previews.ticket)
+        assert queue.receive(mut d, mut runs, store)
+        assert d.previews.latest.is_empty() && store.run("busy")?.status == "interrupted"
+        assert store.pages("busy")?[0][5] == "1"
+    }
+}
+
+test "omitted and immediately pruned runs leave no pending replay or log request" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let d = Desktop { live: [Model { id: "dropped" }, Model { id: "pruned" }, Model { id: "saved" }] }
+        let r = Recorder { policy: Retention { runs: 0 }, retry_limit: 1 }
+        let batch = sample_recording("dropped", 100.0, "passed")?
+        store.db.exec("PRAGMA query_only=ON")?
+        let start = batch.slice(0, 5)
+        d.receive(store, start, true)
+        r.write(store, start)
+        queue.acknowledge(mut r, 0, d.previews.ticket)
+        assert queue.receive(mut d, mut runs, store)
+        assert !d.recorded("dropped") && d.unwritten.is_empty() && !d.delayed
+        assert d.previews.latest.get("dropped/p")?.bytes == batch[4].jpeg
+        store.db.exec("PRAGMA query_only=OFF")?
+        let rest = batch.slice(5, 9)
+        rest.insert(0, Message.event("dropped", 104.5, r#"{"pageId":"p","ts":43}"#)?)?
+        rest[0].jpeg = [1, 2, 3]
+        rest.append_move(sample_recording("pruned", 200.0, "passed")?)
+        d.receive(store, rest, true)
+        r.write(store, rest)
+        queue.acknowledge(mut r, 0, d.previews.ticket)
+        assert queue.receive(mut d, mut runs, store)
+        assert !d.recorded("pruned") && d.unwritten.is_empty() && d.previews.latest.len() == 1
+        assert d.previews.latest.get("dropped/p")?.bytes == [1, 2, 3] && store.runs()?.is_empty()
+        r.policy.runs = 1
+        let saved = sample_recording("saved", 300.0, "passed")?
+        d.receive(store, saved, true)
+        r.write(store, saved)
+        queue.acknowledge(mut r, 0, d.previews.ticket)
+        assert queue.receive(mut d, mut runs, store)
+        assert store.finished()? == ["saved"] && d.recorded("saved") && d.unwritten.is_empty()
+        let scene = ui.Scene.open<Action>(1024, 1320.0, 840.0)
+        paint(mut scene, mut d)
+        let list = ui.key("main").child("body").child("sidebar").child("runs")
+        for m in d.live {
+            assert m.status == "passed"
+            assert scene.rect_of(list.child(m.id).child("buttons").child("replay")).is_some() == (m.id == "saved")
+        }
+    }
+}
+
+test "review waits for its capture and a queued Storybook run waits for the preceding exit" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let r = Recorder { policy: Retention {} }
+        let d = Desktop { live: [Model { id: "10-1" }] }
+        d.project.replace("/a", [
+            Suite { root: "/a", dir: "/a", kind: "vitest", label: "Stories", id: "stories" }
+            Suite { root: "/a", dir: "/a/other", kind: "vitest", label: "Other", id: "other" }
+        ])
+        d.project.enqueue_all("all")
+        let batch = sample_recording("10-1", 10.0, "passed")?
+        batch[0] = Message.event("10-1", 10.0, r#"{"type":"runStarted","label":"Stories","runner":"vitest","cwd":"/a"}"#)?
+        batch.insert(6, capture_event("10-1", 15.5, Verdict { identity: "story", artifact: "a", summary: "ok", passed: true })?)?
+        d.receive(s, batch, true)
+        d.open_log("t", "")
+        let scene = ui.Scene.open<Action>(1024, 1320.0, 840.0)
+        let body = ui.key("main").child("body")
+        let sidebar = body.child("sidebar").child("runs").child("10-1").index(0).child("t").child("visual").child("review")
+        let log = body.child("logs").child("transcript--t").child("t").child("heading").child("review")
+        paint(mut scene, mut d)
+        assert scene.rect_of(sidebar).is_none() && scene.rect_of(log).is_none()
+        assert !d.busy() && !d.can_dequeue() && !d.saving_baselines(d.project.suites[1])
+        d.dequeue(mut runs, 0)?
+        assert d.project.queue.len() == 2 && runs.jobs.is_empty_linear()
+        let suite = d.project.suites[0].clone()
+        let .Err(e) = try d.launch(mut runs, suite, []) else { assert false; return }
+        assert e.message.contains("Storybook")
+        r.save(s, batch.slice(0, 7))?
+        queue.acknowledge(mut r, 0, d.previews.ticket)
+        assert queue.receive(mut d, mut runs, s)
+        paint(mut scene, mut d)
+        assert scene.rect_of(sidebar).is_some() && scene.rect_of(log).is_some()
+        assert !d.can_dequeue() && visual_groups(s, "10-1")?[0].items[0].id == "a"
+        r.save(s, batch.slice(7, 10))?
+        queue.acknowledge(mut r, 0, 0)
+        assert queue.receive(mut d, mut runs, s)
+        assert d.can_dequeue() && s.finished()? == ["10-1"]
+        d.unwritten.insert("10-1", 1)
+        d.forget_recordings(["10-1"])
+        assert d.can_dequeue() && !d.can_review(d.model(), d.model().tests[0].visuals[0])
+    }
+}
+
+test "permanently rejected Storybook events release the queue and preserve the committed prefix" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let r = Recorder { policy: Retention {} }
+        let d = Desktop { live: [Model { id: "broken" }] }
+        d.project.replace("/a", [Suite { root: "/a", dir: "/a", kind: "vitest", label: "Stories", id: "stories" }])
+        d.project.enqueue_all("all")
+        let batch = sample_recording("broken", 10.0, "passed")?
+        batch[0] = Message.event("broken", 10.0, r#"{"type":"runStarted","label":"Stories","runner":"vitest","cwd":"/a"}"#)?
+        batch.insert(6, capture_event("broken", 15.5, Verdict { identity: "story", artifact: "a", summary: "ok", passed: true })?)?
+        d.receive(s, batch, true)
+        r.save(s, batch.slice(0, 3))?
+        queue.acknowledge(mut r, 0, 0)
+        assert queue.receive(mut d, mut runs, s) && !d.can_dequeue()
+        s.db.exec("CREATE TRIGGER reject BEFORE INSERT ON visuals BEGIN SELECT RAISE(ABORT,'bad capture'); END")?
+        assert (try r.save(s, batch.slice(3, 10))).is_err()
+        assert (try r.save(s, [])).is_err()
+        r.save(s, [])?
+        queue.acknowledge(mut r, 0, 0)
+        assert queue.receive(mut d, mut runs, s) && d.can_dequeue()
+        assert d.message.contains("bad capture") && !d.delayed && d.deferred_bytes == 0 && d.unwritten.is_empty()
+        assert s.run("broken")?.status == "interrupted" && s.events("broken")?.len() == 3
+        assert !d.recorded("broken") && d.model().status == "passed"
+        r.save(s, sample_recording("other", 100.0, "passed")?)?
+        assert s.run("other")?.status == "passed"
+    }
+}
+
+test "a full log can page through acknowledged bursts while newer output keeps arriving" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let recorder = Recorder { policy: Retention {} }
+        let d = Desktop { live: [Model { id: "r" }] }
+        let batch = sample_recording("r", 100.0, "passed")?.slice(0, 3)
+        for i in 0..3 {
+            let data = ""
+            for j in 0..2100 { data.push("$i:$j\n") }
+            batch.push(Message.event("r", 103.0 + i.to_f64(), "{\"type\":\"testOutput\",\"testId\":\"t\",\"text\":${obj_string(data)}}")?)
+        }
+        d.receive(store, batch, true)
+        d.open_log("t", "")
+        d.handle(.Transcript { id: "t", page: 0 }, store, mut runs, mut helpers)?
+        assert d.pane.transcript.lines.is_empty()
+        for i in 0..3 {
+            let start = if i == 0 { 0u64 } else { i + 3 }
+            recorder.save(store, batch.slice(start, i + 4))?
+            queue.acknowledge(mut recorder, 0, 0)
+            assert queue.receive(mut d, mut runs, store)
+            assert d.pane.transcript.lines.len() == (i + 1) * 2100
+            if i == 0 { d.handle(.Transcript { id: "t", page: 1 }, store, mut runs, mut helpers)? }
+            assert d.pane.transcript.page == 1 && d.pane.transcript.lines[200].value == "0:200"
+        }
+        assert d.pane.transcript.matches(d.model().tests[0]) && d.unwritten.is_empty()
+    }
+}
+
+test "a missing end of a transcript falls back to the live preview without duplicating output" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let recorder = Recorder { policy: Retention {} }
+        let batch = sample_recording("r", 10.0, "passed")?.slice(0, 3)
+        batch.push(Message.event("r", 13.0, r#"{"type":"testOutput","testId":"t","text":"saved"}"#)?)
+        recorder.save(store, batch)?
+        let d = Desktop { live: [Model { id: "r" }] }
+        d.receive(store, batch, true)
+        d.open_log("t", "")
+        let output = ""
+        for i in 0..2100 { output.push("$i\n") }
+        d.receive(store, [Message.event("r", 14.0, "{\"type\":\"testOutput\",\"testId\":\"t\",\"text\":${obj_string(output)}}")?], true)
+        d.pane.transcript = Transcript.load(store, "r", d.model().tests[0], 0)?
+        assert d.pane.transcript.selected(d.model().tests[0])
+        d.unwritten.clear()
+        d.refresh_live_log(store)
+        assert d.message.contains("no longer available") && d.pane.transcript.id.is_empty()
+        d.message = ""
+        d.refresh_live_log(store)
+        assert d.pane.transcript.lines.is_empty() && d.message.is_empty() && d.model().tests[0].lines.len() == 2000
+    }
+}

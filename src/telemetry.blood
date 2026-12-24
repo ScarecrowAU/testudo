@@ -1,0 +1,116 @@
+// Desktop diagnostics describe Testudo itself. Keep runner arguments, test
+// output, URLs, project paths and environment values out of exported records.
+namespace testudo
+
+priv layer TraceOnly: std.Log needs { std.Log } {
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, _msg: str, _fields: [std.log.Field]) {}
+    ..
+}
+
+priv fn minimum_level(filter: str) -> std.log.Level {
+    let spec = log.Filter.Spec.parse(filter)
+    for level in [std.log.Level.Trace, .Debug, .Info, .Warn] {
+        if spec.matches(level, "testudo") { return level }
+    }
+    .Error
+}
+
+priv fn local_logs(options: Startup)
+    needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.Log, std.tasks.Tasks } fails { Error } {
+    let level = minimum_level(env("TESTUDO_LOG", env("RUST_LOG", "info")))
+    let file = env("TESTUDO_LOG_FILE")
+    provide { log.Stderr(log.Stderr.Config { min_level: level }) } {
+        if !file.is_empty() {
+            try {
+                provide { log.File(log.File.Config { path: file.clone(), min_level: level, create_parent_dir: true }) } {
+                    desktop(options)?
+                    return
+                }
+            } catch {
+                std.sys.IoError { .. } => warn("Testudo: could not open TESTUDO_LOG_FILE")
+                Error { message } => fail Error { message }
+            }
+        }
+        desktop(options)?
+    }
+}
+
+priv fn collector_config(endpoint: str, token: str, filter: str) -> log.otlp.Config {
+    let cfg = log.otlp.Config {
+        endpoint: endpoint.clone(), service_name: "testudo", min_level: minimum_level(filter)
+        max_queue: 1024, batch_size: 128, max_retries: 1
+    }
+    if !token.is_empty() {
+        cfg.headers.push(log.otlp.Header { name: "Authorization", value: std.Redacted.new<str>("Bearer $token") })
+    }
+    cfg
+}
+
+priv fn observed_desktop(options: Startup)
+    needs { std.sys.Host, SQLite, Posix, ui.WindowHost, std.tasks.Tasks } fails { Error } {
+    let endpoint = env("TESTUDO_OTLP_ENDPOINT").trim()
+    provide { std.Log.Null } {
+        if endpoint.is_empty() { local_logs(options)?; return }
+        let cfg = collector_config(endpoint, env("TESTUDO_OTLP_TOKEN"), env("TESTUDO_OTLP_FILTER", "info"))
+        if (try cfg.validate()).is_err() {
+            warn("Testudo: invalid OTLP endpoint or header, continuing without export")
+            local_logs(options)?
+            return
+        }
+        let queue = log.otlp.Queue.new(cfg.max_queue)
+        defer queue.close()
+        let logs = env("TESTUDO_OTLP_LOGS") == "1"
+        // Only this dedicated client contacts the explicitly configured
+        // collector. Bind the client to the null logger to avoid recursion.
+        let client = http.ClientFetchConfig { allow_http: endpoint.starts_with("http://"), allow_private_ips: true }
+        provide { http.DnsLookup, http.ClientFetch(client) } {
+            let result = log.otlp.with_worker(queue, cfg) {
+                provide { log.otlp.Exporter(queue, cfg.min_level) } {
+                    if logs { try local_logs(options) }
+                    else { provide { TraceOnly } { try local_logs(options) } }
+                }
+            }
+            result?
+        }
+        if queue.failed() != 0 || queue.dropped() != 0 {
+            warn("Testudo: ${queue.failed()} diagnostics failed to export, ${queue.dropped()} dropped")
+        }
+    }
+}
+
+priv fn action_label(action: Action) -> str {
+    match action {
+        .Switch(_) => "switch_mode"
+        .Scan | .Choose => "scan"
+        .Worktree(_) => "select_worktree"
+        .Configure(_) | .Tags => "configure_suite"
+        .Start | .Queue(_) | .All | .Now(_) => "enqueue"
+        .Rerun(_) | .RerunTest(_) => "rerun"
+        .Stop(_) => "stop"
+        .Tile { .. } | .OpenTest { .. } => "focus"
+        .Replay(_) => "open_replay"
+        .Player(.Compare) | .Player(.Lanes { .. }) => "compare"
+        .Visual { .. } => "visual_review"
+        .Export { .. } => "export_mp4"
+        .Preferences(.Save) => "save_settings"
+        _ => ""
+    }
+}
+
+priv fn apply_action(mut d: Desktop, move action: Action, store: Store, mut runs: Runs, mut helpers: Helpers)
+    needs { std.sys.Host, SQLite, Posix, std.Log } {
+    let label = action_label(action)
+    if label.is_empty() {
+        d.handle(move action, store, mut runs, mut helpers) catch { Error { message } => d.message = message }
+        return
+    }
+    let span = std.Log.span(label)
+    defer span.end()
+    d.handle(move action, store, mut runs, mut helpers) catch {
+        Error { message } => {
+            d.message = message
+            span.mark_error()
+            std.Log.warn("Action failed", [.Str("action", label)])
+        }
+    }
+}

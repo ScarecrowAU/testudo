@@ -1,0 +1,1049 @@
+namespace testudo
+
+test "old runs use startup defaults; recorded empty argv and option boundaries survive reruns" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let dir = std.sys.Fs.resolve(".")?
+        let project = ProjectView { defaults: ["--workers=3"] }
+        project.suites.push(Suite { kind: "playwright", dir: dir.clone(), label: "shop", root: dir.clone(), id: "p" })
+        let m = Model {}
+        model_event(mut m, 1.0, r#"{"type":"runStarted","runner":"playwright","label":"shop","args":["--retries=1"]}"#)?
+        m.dir = dir.clone()
+        let (_, old, _) = rerun_target(m, project, "")?
+        assert old == ["--workers=3"]
+        model_event(mut m, 1.0, r#"{"type":"runStarted","runner":"playwright","label":"shop","userArgs":[]}"#)?
+        m.dir = dir.clone()
+        let (_, empty, _) = rerun_target(m, project, "")?
+        assert empty.is_empty()
+        model_event(mut m, 2.0, r#"{"type":"testBegin","testId":"t","title":"buy","file":"checkout.ts","line":42,"project":"desktop","grepTitle":"desktop checkout.ts buy @shop"}"#)?
+        model_event(mut m, 3.0, r#"{"type":"pageOpened","testId":"t","pageId":"p"}"#)?
+        m.user = .Some(["--workers=2", "--project", "mobile", "cart.ts", "--project=desktop", "--trace", "on",
+            "-g", "@shop", "--update-snapshots", "none", "--repeat-each=3", "--", "shipping.ts"])
+        let (_, single, selected) = rerun_target(m, project, "t")?
+        assert single == ["--workers=2", "--trace", "on", "--update-snapshots", "none", "--project=desktop",
+            "--repeat-each=1", r"--grep=/^desktop checkout\.ts buy @shop$/", r"(^|/)checkout\.ts$:42"]
+        assert selected == "t"
+    }
+}
+
+test "a repeated test follows the same location and title when Playwright changes the id" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let d = Desktop { live: [Model { id: "old" }, Model { id: "new" }] }
+        d.receive(store, [
+            Message.event("old", 1.0, r#"{"type":"testBegin","testId":"repeat1","title":"buy","file":"cart.ts","line":7,"project":"desktop","titlePath":["cart","buy"]}"#)?
+            Message.event("old", 2.0, r#"{"type":"pageOpened","pageId":"first","testId":"repeat1"}"#)?
+        ])
+        d.open("first")?
+        d.pane.focus.table.expanded = .Some(15)
+        d.pane.follow_run = "new"
+        d.receive(store, [
+            Message.event("new", 3.0, r#"{"type":"runStarted","selectedTest":"repeat1"}"#)?
+            Message.event("new", 4.0, r#"{"type":"testBegin","testId":"setup","title":"buy","file":"cart.ts","line":7,"project":"setup","titlePath":["cart","buy"]}"#)?
+            Message.event("new", 5.0, r#"{"type":"pageOpened","pageId":"other","testId":"setup"}"#)?
+            Message.event("new", 6.0, r#"{"type":"pageOpened","pageId":"second","testId":"once"}"#)?
+        ])
+        assert d.selected == 0 && d.pane.follow_run == "new"
+        d.receive(store, [
+            Message.event("new", 7.0, r#"{"type":"testBegin","testId":"once","title":"buy","file":"cart.ts","line":7,"project":"desktop","titlePath":["cart","buy"]}"#)?
+        ])
+        assert d.selected == 1 && d.pane.focus.page == "second" && d.pane.follow_run.is_empty()
+        assert d.pane.focus.table.expanded.is_none()
+    }
+}
+
+test "a focused rerun preserves comparisons when the user switches between Live and History" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let r = Recorder { policy: Retention {} }
+        r.save(store, sample_recording("older", 80.0, "passed")?)?
+        let old = sample_recording("old", 100.0, "failed")?
+        r.save(store, old)?
+        for history in [false, true] {
+            let d = Desktop { live: [Model { id: "old" }, Model { id: "new" }] }
+            d.receive(store, old)
+            if history { d.load(store, "old", 1.0)? }
+            d.open("p")?
+            d.pane.focus.player.speed = 1.5
+            d.pane.focus.table.tab = "Console"
+            d.pane.focus.compare = comparison_for(store, d.model(), "p", 1, false)?
+            d.pane.follow_run = "new"
+            d.switch(!history)
+            let next = sample_recording("new", 200.0, "passed")?
+            next[0] = Message.event("new", 200.0, r#"{"type":"runStarted","selectedTest":"t"}"#)?
+            d.receive(store, next)
+            assert d.replay == !history && d.selected == 1
+            d.switch(false)
+            assert d.pane.follow_run.is_empty() && d.pane.focus.page == "p" && d.model().id == "new"
+            assert d.pane.focus.player.speed == 1.5 && d.pane.focus.table.tab == "Console"
+            assert !d.pane.focus.compare.by_step && d.pane.focus.compare.lanes[0].info.run == "old"
+        }
+    }
+}
+
+test "single-test reruns replace project selectors and follow the requested test past setup pages" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        fixture(dir, "playwright.config.ts")?
+        fixture(dir, "node_modules/.bin/playwright")?
+        fixture(dir, ".testudo/config.json", "{rules:[{args:['--project=other','--workers','2','--grep-invert','buy','cart.ts','--update-snapshots','none','--','checkout.ts']}]}")?
+        let s = discover(dir)[0]
+        let launch = Launch.prepare(s, ["--project=desktop", "chosen.ts:42"], "/adapter", true)?
+        assert launch.args == ["chosen.ts:42", "--workers", "2", "--update-snapshots", "none", "--project=desktop"]
+        let bare = Launch.prepare(s, ["--shuffle", "chosen.ts:42"], "/adapter", true)?
+        assert bare.args == ["chosen.ts:42", "--workers", "2", "--update-snapshots", "none", "--shuffle"]
+        let store = Store.open(dir)?
+        defer store.close()
+        let d = Desktop { live: [Model { id: "old" }, Model { id: "new" }] }
+        d.pane.follow_run = "new"
+        d.receive(store, [
+            Message.event("new", 11.0, r#"{"type":"runStarted","selectedTest":"chosen"}"#)?
+            Message.event("new", 12.0, r#"{"type":"pageOpened","testId":"setup","pageId":"first"}"#)?
+        ])
+        assert d.pane.follow_run == "new" && d.selected == 0
+        d.receive(store, [Message.event("new", 13.0, r#"{"type":"pageOpened","testId":"chosen","pageId":"second"}"#)?])
+        assert d.selected == 1 && d.pane.focus.page == "second" && d.pane.follow_run.is_empty()
+    }
+}
+
+test "single Vitest reruns keep watch and dev commands ahead of the exact location" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        fixture(dir, "vitest.config.ts")?
+        fixture(dir, "node_modules/.bin/vitest")?
+        fixture(dir, ".testudo/config.json", "{rules:[{args:['watch','--retry=1','old.ts']}]}")?
+        let project = ProjectView { suites: discover(dir) }
+        let m = Model { runner: "vitest", dir: dir.clone(), label: project.suites[0].label.clone() }
+        model_event(mut m, 2.0, r#"{"type":"testBegin","testId":"t","title":"pay","file":"cart.ts","line":4,"project":"web"}"#)?
+        for command in ["", "dev", "run", "watch"] {
+            let user: Vec<str> = ["--project=other", "old.ts", "--update"]
+            if !command.is_empty() { user.insert(0, command.clone())? }
+            m.user = .Some(move user)
+            let (suite, args, _) = rerun_target(m, project, "t")?
+            let launch = Launch.prepare(suite, args, "/adapter", true)?
+            let mode = if command.is_empty() { "watch" } else { command.clone() }
+            assert launch.args == [mode.clone(), "cart.ts:4", "--retry=1", "--update", "--project=web", "--testNamePattern=^pay$"]
+            assert launch.cmd.args[0] == mode
+            assert launch.vars.get("TESTUDO_VITEST_RERUN")? == r#"["cart.ts:4","web"]"#
+        }
+    }
+}
+
+test "history resolves recorded configuration paths and refuses ambiguous legacy suite labels" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let dir = join(root, "apps/shop")
+        fixture(dir, "playwright.config.ts")?
+        fixture(dir, "playwright.mobile.config.ts")?
+        let m = Model { dir: dir.clone(), label: "apps/shop · Playwright (mobile)", runner: "playwright" }
+        assert (try run_suite(m, [])).is_err()
+        let suites = discover(root)
+        let chosen = run_suite(m, suites)?
+        assert chosen.config.ends_with("playwright.mobile.config.ts")
+        let start = Started {
+            label: m.label.clone(), runner: m.runner.clone(), cwd: dir.clone(), projectRoot: root.clone()
+            config: chosen.config.clone(), args: [], userArgs: [], selectedTest: "buy"
+        }
+        model_event(mut m, 1.0, std.json.encode(start))?
+        let rerun = run_suite(m, discover(dir))?
+        assert rerun.root == root && rerun.config == chosen.config && m.selected_test == "buy"
+        std.sys.Fs.remove(chosen.config)?
+        assert (try run_suite(m, [])).is_err()
+    }
+}
+
+test "automatic and manual starts preserve the queue during an update installation" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let runs = Runs.new("/app", false)
+        defer runs.close()
+        let d = Desktop {}
+        d.project.replace("/app", [command_suite("/app", "/bin/echo")])
+        d.project.enqueue(0, ["one"])
+        d.prefs.updates.installing = true
+        assert !d.can_dequeue()
+        d.next_run(mut runs)
+        d.dequeue(mut runs, 0)?
+        assert d.project.queue.len() == 1 && d.project.queue[0].args == ["one"]
+        assert runs.jobs.is_empty_linear()
+        d.prefs.updates.installing = false
+        assert d.can_dequeue()
+    }
+}
+
+test "same-root scans and invalid paths preserve a run; project switches cancel it without blocking the new queue" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let dir = join(root, "a")
+        let other = join(root, "b")
+        fixture(dir, "playwright.config.ts")?
+        fixture(dir, "node_modules/.bin/playwright")?
+        mkdir(other)?
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", root)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let store = Store.open(root)?
+            defer store.close()
+            let runs = Runs.new(root)
+            defer runs.close()
+            let recorder = Recorder { policy: Retention {} }
+            let d = Desktop { headless: true }
+            d.project.path = dir.clone()
+            d.scan(mut runs)?
+            d.launch(mut runs, command_suite(dir, "/bin/sleep"), ["30"])?
+            let id = d.live[0].id.clone()
+            d.project.enqueue_all("all")
+            d.scan(mut runs)?
+            assert d.busy() && d.project.queue.len() == 1 && runs.jobs[0].process.signal == 0
+            d.project.path = join(root, "missing")
+            assert (try d.scan(mut runs)).is_err()
+            assert d.project.path == dir && d.project.root == dir && d.project.queue.len() == 1
+            d.pane.focus.page = "stale"
+            d.project.path = other.clone()
+            d.scan(mut runs)?
+            assert d.live.is_empty() && d.pane.focus.page.is_empty() && d.project.queue.is_empty()
+            assert !d.busy() && runs.jobs[0].process.signal == 2
+            d.project.replace(other, [command_suite(other, "/bin/echo")])
+            d.project.enqueue_all("all")
+            d.next_run(mut runs)
+            assert d.busy() && runs.jobs.len_linear() == 2 && d.live.len() == 1
+            let deadline = now_ms() + 9000
+            while !runs.jobs.is_empty_linear() && now_ms() < deadline {
+                let _ = runs.advance()?
+                recorder.save(store, runs.batch)?
+                d.receive(store, runs.batch)
+                runs.batch.clear()
+                process_poll_interval(5)
+            }
+            assert store.run(id)?.status == "interrupted" && d.live.len() == 1 && d.model().status == "passed"
+        }
+    }
+}
+
+// Drive the same declarations and message routing as the native window with
+// an in-memory surface. No display, network, browser or user settings needed.
+priv fn test_draw(d: Desktop, mut v: ui.View<Action>) { draw(ui.app.MAIN, d, mut v) }
+
+priv fn test_action(mut d: Desktop, move msg: Action, move cmds: ui.Cmds<Action>) -> ui.Cmds<Action> {
+    on_action(mut d, move msg, mut cmds)
+    cmds
+}
+
+priv fn paint(mut scene: ui.Scene<Action>, mut d: Desktop) {
+    d.advance(0.0, false)
+    let sh = ui.Window.headless(.Dark)
+    scene.invalidate()
+    let _ = scene.step_with(d, mut sh, ui.OutlineText { advance: 6.5 }, test_draw)
+    assert scene.node_count() > 1
+}
+
+priv fn hit(mut scene: ui.Scene<Action>, mut d: Desktop, id: ui.Id) fails { Error } {
+    let .Some(r) = scene.rect_of(id) else { fail Error { message: "Missing control ${id.bits}" } }
+    assert r.w > 0.0 && r.h > 0.0
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    scene.input_with(mut d, .Down { x, y }, test_draw, test_action)
+    scene.input_with(mut d, .Up { x, y }, test_draw, test_action)
+}
+
+priv fn hover(mut scene: ui.Scene<Action>, mut d: Desktop, id: ui.Id) -> ui.PointerCursor fails { Error } {
+    let .Some(r) = scene.rect_of(id) else { fail Error { message: "Missing hover target ${id.bits}" } }
+    scene.input_with(mut d, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, test_draw, test_action)
+    pointer_cursor(scene)
+}
+
+test "cursor follows hover independently of focus and planned suites stay compact and inert" {
+    let d = Desktop {}
+    let planned = Suite { label: "Shop · Go", kind: "go", id: "go.mod", dir: "/app", root: "/app", problem: "Go test runner support is planned" }
+    let broken = Suite { label: "Shop · Vitest", kind: "vitest", id: "vitest", dir: "/app", root: "/app", problem: "Missing Vitest" }
+    d.project.replace("/app", [move planned, move broken])
+    let scene = ui.Scene.open<Action>(1024, 1320.0, 840.0)
+    paint(mut scene, mut d)
+    let bar = ui.key("main").child("bar")
+    let field = bar.child("project")
+    let suites = ui.key("main").child("body").child("sidebar").child("suites")
+    let go = suites.child("list").child("go.mod")
+    let vitest = suites.child("list").child("vitest")
+    assert scene.rect_of(suites.child("head").child("all")).is_none()
+    assert scene.rect_of(go) is .Some(a) && a.h == 33.0
+    assert scene.rect_of(vitest) is .Some(b) && b.h > 33.0
+    assert hover(mut scene, mut d, field)? == .Text
+    hit(mut scene, mut d, field)?
+    assert hover(mut scene, mut d, bar.child("scan"))? == .Pointer
+    assert hover(mut scene, mut d, bar.child("tortoise"))? == .Default
+    assert hover(mut scene, mut d, field)? == .Text
+    assert hover(mut scene, mut d, go.child("name"))? == .Default
+    hit(mut scene, mut d, go)?
+    d.project.enqueue_all("all")
+    assert d.actions.is_empty() && d.project.queue.is_empty()
+    hit(mut scene, mut d, vitest.child("suite").child("config"))?
+    assert d.actions.len() == 1 && d.actions[0] is .Configure(1)
+}
+
+test "pointer clicks select a suite, edit its argv, enqueue and switch panes through the desktop controls" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let h = Helpers.new()
+        defer h.close()
+        let d = Desktop { now: 2000.0, data: tmp.path().clone() }
+        let suite = Suite { label: "Store · Vitest", kind: "vitest", id: "shop", dir: "/app", root: "/app" }
+        d.project.replace("/app", [move suite])
+        let scene = ui.Scene.open<Action>(1024, 1320.0, 840.0)
+        paint(mut scene, mut d)
+        let main_id = ui.key("main")
+        let body = main_id.child("body")
+        let suites = body.child("sidebar").child("suites").child("list").child("shop").child("suite")
+        hit(mut scene, mut d, suites.child("config"))?
+        assert d.actions.len() == 1 && d.actions[0] is .Configure(0)
+        d.handle(d.actions.pop()?, store, mut runs, mut h)?
+        paint(mut scene, mut d)
+        let panel_id = body.child("config-shop").child("suite")
+        let editor = panel_id.child("editor").child("options")
+        hit(mut scene, mut d, editor.child("args"))?
+        scene.input_with(mut d, .Commit { text: "--retry=3" }, test_draw, test_action)
+        assert d.actions.len() == 1
+        let edit = d.actions.pop()?
+        d.handle(move edit, store, mut runs, mut h)?
+        assert d.project.drafts[0].raw == "--retry=3"
+        paint(mut scene, mut d)
+        hit(mut scene, mut d, editor.child("stop"))?
+        let stop = d.actions.pop()?
+        d.handle(move stop, store, mut runs, mut h)?
+        paint(mut scene, mut d)
+        hit(mut scene, mut d, panel_id.child("header").child("start"))?
+        let action = d.actions.pop()?
+        d.handle(move action, store, mut runs, mut h)?
+        assert d.project.queue[0].args == ["--retry=3", "--bail=1"]
+        paint(mut scene, mut d)
+        hit(mut scene, mut d, main_id.child("bar").child("history"))?
+        let change = d.actions.pop()?
+        d.handle(move change, store, mut runs, mut h)?
+        assert d.replay && d.project.queue.len() == 1
+        paint(mut scene, mut d)
+        hit(mut scene, mut d, main_id.child("bar").child("settings"))?
+        let show = d.actions.pop()?
+        d.handle(move show, store, mut runs, mut h)?
+        assert d.prefs.visible
+        paint(mut scene, mut d)
+        scene.input_with(mut d, .Key { key: .Escape }, test_draw, test_action)
+        assert d.actions.len() == 1 && d.actions[0] is .Back
+    }
+}
+
+test "queued terminal clicks cannot open logs from another run or watch cycle" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let store = Store.open("", false)?
+        defer store.close()
+        let runs = Runs.new("", false)
+        defer runs.close()
+        let h = Helpers.new()
+        defer h.close()
+        for kind in ["playwright", "vitest"] {
+            let d = Desktop { now: 3000.0, live: [Model { id: "r", runner: kind.clone() }, Model { id: "other" }] }
+            for m in mut d.live {
+                model_event(mut m, 1.0, r#"{"type":"testBegin","testId":"t","title":"cart","file":"cart.ts"}"#)?
+                model_event(mut m, 2.0, r#"{"type":"testEnd","testId":"t","status":"passed"}"#)?
+            }
+            let scene = ui.Scene.open<Action>(1024, 1320.0, 840.0)
+            paint(mut scene, mut d)
+            hit(mut scene, mut d, ui.key("main").child("body").child("grid").child("pages-r-0").index(0).index(0))?
+            let action = d.actions.pop()?
+            d.select(1)
+            d.handle(action.clone(), store, mut runs, mut h)?
+            assert !d.pane.reading_log()
+            d.select(0)
+            d.handle(action.clone(), store, mut runs, mut h)?
+            assert d.pane.reading_log()
+            d.pane.clear()
+            model_event(mut d.live[0], 3.0, r#"{"type":"runEnd","status":"passed"}"#)?
+            model_event(mut d.live[0], 4.0, r#"{"type":"runBegin"}"#)?
+            d.handle(move action, store, mut runs, mut h)?
+            assert !d.pane.reading_log()
+        }
+    }
+}
+
+test "terminal logs offer a location-based rerun for each Vitest or Playwright test" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.sys.Fs.resolve(".")?
+        for kind in ["vitest", "playwright"] {
+            let d = Desktop { now: 3000.0, live: [Model { id: "r", dir: dir.clone(), runner: kind.clone(), label: "suite" }] }
+            d.project.suites.push(Suite { kind: kind.clone(), dir: dir.clone(), root: dir.clone(), label: "suite", id: "p" })
+            model_event(mut d.live[0], 1.0, r#"{"type":"testBegin","testId":"t","title":"cart","file":"cart.ts","line":7}"#)?
+            model_event(mut d.live[0], 2.0, r#"{"type":"testEnd","testId":"t","status":"passed"}"#)?
+            if kind == "vitest" { d.open_log("", "cart.ts") } else { d.open_log("t", "") }
+            let scene = ui.Scene.open<Action>(1024, 760.0, 560.0)
+            paint(mut scene, mut d)
+            let list = ui.key("main").child("body").child("logs").child("transcript-${d.pane.log_file}-${d.pane.log_test}")
+            hit(mut scene, mut d, list.child("t").child("heading").child("retry"))?
+            let .RerunTest(id) = d.actions.pop()? else { assert false; return }
+            let (_, args, selected) = rerun_target(d.model(), d.project, id)?
+            assert selected == "t" && args[args.len() - 1].ends_with(":7")
+        }
+    }
+}
+
+test "long test logs load all recorded output on demand, including before retries and beyond the playhead" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        let batch: Vec<Message> = []
+        let data = ""
+        for i in 0..2010 { data.push("output $i\n") }
+        let lines: Vec<str> = [
+            r#"{"type":"runStarted","runner":"vitest","label":"shop","cwd":"/shop"}"#
+            r#"{"type":"testBegin","testId":"t","file":"cart.ts","title":"cart","line":7}"#
+            r#"{"type":"testOutput","testId":"t","stream":"stderr","text":"first attempt"}"#
+            r#"{"type":"testEnd","testId":"t","status":"failed"}"#
+            r#"{"type":"testBegin","testId":"t","file":"cart.ts","title":"cart","line":7}"#
+            "{\"type\":\"testOutput\",\"testId\":\"t\",\"stream\":\"stdout\",\"text\":${obj_string(data)}}"
+            r#"{"type":"testEnd","testId":"t","status":"passed"}"#
+            r#"{"type":"processExited","code":0}"#
+        ]
+        for i in 0..lines.len() { batch.push(Message.event("r", 100.0 + i.to_f64(), lines[i])?) }
+        let recorder = Recorder { policy: Retention {} }
+        recorder.save(store, batch)?
+        let d = Desktop {}
+        d.load(store, "r", 0.002)?
+        assert d.model().tests[0].lines.len() == 1
+        d.history.player.player.playing = true
+        d.handle(.OpenTest { run: "r", id: "t" }, store, mut runs, mut helpers)?
+        assert !d.playing() && d.model().tests[0].lines.len() == 2000 && d.model().tests[0].output_count == 2011
+        let scene = ui.Scene.open<Action>(1024, 760.0, 560.0)
+        scene.prefer(.Instant)
+        paint(mut scene, mut d)
+        let card = ui.key("main").child("body").child("logs").child("transcript--t").child("t")
+        hit(mut scene, mut d, card.child("preview").child("full"))?
+        d.handle(d.actions.pop()?, store, mut runs, mut helpers)?
+        assert d.pane.transcript.lines.len() == 2011
+        assert d.pane.transcript.lines[0].value == "first attempt" && d.pane.transcript.lines[0].source == "stderr"
+        assert d.pane.transcript.lines[1].value == "output 0" && d.pane.transcript.lines[2010].value == "output 2009"
+        paint(mut scene, mut d)
+        assert scene.node_count() < 700
+        hit(mut scene, mut d, card.child("pages").child("later"))?
+        d.handle(d.actions.pop()?, store, mut runs, mut helpers)?
+        assert d.pane.transcript.page == 1
+        d.back()
+        assert d.pane.transcript.lines.is_empty() && d.model().tests[0].lines.len() == 1
+        let report = Pruned {}
+        store.delete(["r"], mut report)?
+        assert (try Transcript.load(store, "r", d.history.player.full.tests[0])).is_err()
+    }
+}
+
+test "an expanded log follows later output in Live and History without changing the selected page" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        let r = Recorder { policy: Retention {} }
+        let d = Desktop { live: [Model { id: "job" }, Model { id: "other" }] }
+        let data = ""
+        for i in 0..2001 { data.push("line $i\n") }
+        let start: Vec<Message> = [
+            Message.event("job", 100.0, r#"{"type":"runStarted","runner":"vitest","label":"watch","cwd":"/app"}"#)?
+            Message.event("job", 101.0, r#"{"type":"runBegin"}"#)?
+            Message.event("job", 102.0, r#"{"type":"testBegin","testId":"t","file":"a.ts","title":"test"}"#)?
+            Message.event("job", 103.0, "{\"type\":\"testOutput\",\"testId\":\"t\",\"text\":${obj_string(data)}}")?
+        ]
+        r.save(store, start)?
+        d.receive(store, start)
+        d.open_log("t", "")
+        for replay in [false, true] {
+            if replay { d.load(store, "job", 0.002)?; d.open_log("", "a.ts") }
+            d.handle(.Transcript { id: "t", page: 0 }, store, mut runs, mut helpers)?
+            d.handle(.Transcript { id: "t", page: 10 }, store, mut runs, mut helpers)?
+            assert d.pane.transcript.page == 10 && d.pane.transcript.lines.len() == 2001
+        }
+        let late: Vec<Message> = [
+            Message.event("other", 104.0, r#"{"type":"testOutput","testId":"t","text":"unrelated"}"#)?
+            Message.event("job", 105.0, r#"{"type":"testOutput","testId":"t","text":"late\nfailure","stream":"stderr"}"#)?
+        ]
+        r.save(store, late)?
+        d.receive(store, late)
+        assert d.other.transcript.lines.len() == 2003 && d.pane.transcript.lines.len() == 2001
+        d.refresh_history(store)?
+        for replay in [true, false] {
+            d.switch(replay)
+            let log = d.pane.transcript
+            assert log.matches(d.model().tests[0]) && log.page == 10
+            assert log.lines.len() == 2003 && log.lines[2002].value == "failure" && log.lines[2001].source == "stderr"
+        }
+        let next: Vec<Message> = [
+            // A burst followed by a retry replaces the entire preview.
+            Message.event("job", 106.0, "{\"type\":\"testOutput\",\"testId\":\"t\",\"text\":${obj_string(data)}}")?
+            Message.event("job", 107.0, r#"{"type":"testEnd","testId":"t","status":"failed"}"#)?
+            Message.event("job", 108.0, r#"{"type":"testBegin","testId":"t","file":"a.ts","title":"test"}"#)?
+            Message.event("job", 109.0, r#"{"type":"testOutput","testId":"t","text":"final"}"#)?
+            Message.event("job", 110.0, r#"{"type":"processExited","code":1}"#)?
+        ]
+        r.save(store, next)?
+        d.receive(store, next)
+        d.refresh_history(store)?
+        assert d.pane.transcript.page == 10 && d.pane.transcript.lines.len() == 4005
+        assert d.other.transcript.page == 10 && d.other.transcript.lines.len() == 4005
+        assert d.pane.transcript.lines[2003].value == "line 0" && d.other.transcript.lines[4004].value == "final"
+        assert d.history.player.player.at == 102.0
+    }
+}
+
+test "a new Live watch cycle closes the previous file or test log even behind History" {
+    provide { std.sys.Host, SQLite } {
+        let s = Store.open("", false)?
+        defer s.close()
+        for hidden in [true, false] {
+            let d = Desktop { live: [Model { id: "watch" }] }
+            d.receive(s, sample_recording("watch", 100.0, "passed")?.slice(0, 8))
+            if hidden { d.open_log("", "a.ts") } else { d.open_log("t", "") }
+            assert d.pane.reading_log()
+            d.switch(hidden)
+            d.receive(s, [Message.event("watch", 120.0, r#"{"type":"runBegin"}"#)?,
+                Message.event("watch", 121.0, r#"{"type":"testBegin","testId":"t","title":"other"}"#)?])
+            assert d.replay == hidden
+            d.switch(false)
+            assert !d.pane.reading_log() && d.model().tests[0].title == "other"
+        }
+    }
+}
+
+test "reading the complete log at an earlier watch cycle never selects the next case with the same ID" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let recorder = Recorder { policy: Retention {} }
+        let batch: Vec<Message> = []
+        let events: Vec<str> = [
+            r#"{"type":"runStarted","runner":"vitest","label":"watch","cwd":"/app"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testBegin","testId":"t","title":"first"}"#
+            r#"{"type":"testOutput","testId":"t","text":"before edit"}"#
+            r#"{"type":"testEnd","testId":"t","status":"failed"}"#
+            r#"{"type":"runEnd","status":"failed"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testBegin","testId":"t","title":"second"}"#
+            r#"{"type":"testOutput","testId":"t","text":"after edit"}"#
+            r#"{"type":"testEnd","testId":"t","status":"passed"}"#
+            r#"{"type":"runEnd","status":"passed"}"#
+            r#"{"type":"processExited","code":0}"#
+        ]
+        for i in 0..events.len() { batch.push(Message.event("watch", 100.0 + i.to_f64(), events[i])?) }
+        recorder.save(s, batch.slice(0, 6))?
+        let d = Desktop {}
+        d.load(s, "watch", 0.002)?
+        d.open_log("t", "")
+        assert d.model().tests[0].status == "failed"
+        recorder.save(s, batch.slice(6, batch.len()))?
+        d.refresh_history(s)?
+        assert d.model().tests[0].title == "first" && d.model().tests[0].lines[0].value == "before edit"
+        d.back()
+        assert d.history.player.player.at == 102.0 && d.model().tests[0].lines.is_empty()
+        d.open_log("t", "")
+        assert d.model().tests[0].title == "first" && d.model().tests[0].status == "failed"
+        d.back()
+        d.history.player.player.seek(107.0)
+        d.history.player.sync()
+        d.open_log("t", "")
+        assert d.model().tests[0].title == "second" && d.model().tests[0].lines[0].value == "after edit"
+    }
+}
+
+test "watch pages keep their own steps, verdict and rerun target when a later cycle reuses the ID" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = Store.open(tmp.path())?
+        defer s.close()
+        let r = Recorder { policy: Retention { failed_only: true } }
+        let events: Vec<str> = [
+            r#"{"type":"runStarted","runner":"vitest","label":"watch","cwd":"/app"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testBegin","testId":"t","title":"before","file":"before.ts","line":9,"titlePath":["before"]}"#
+            r#"{"type":"pageOpened","pageId":"p","testId":"t"}"#
+            r#"{"type":"pageOpened","pageId":"shared"}"#
+            r#"{"type":"stepBegin","testId":"t","stepId":"click","title":"Click"}"#
+            r#"{"type":"pageClosed","pageId":"p"}"#
+            r#"{"type":"pageClosed","pageId":"shared"}"#
+            r#"{"type":"testEnd","testId":"t","status":"failed"}"#
+            r#"{"type":"runEnd","status":"failed"}"#
+            r#"{"type":"runBegin"}"#
+            r#"{"type":"testBegin","testId":"t","title":"after","file":"after.ts","line":11,"browserMode":true,"titlePath":["after"]}"#
+            r#"{"type":"stepBegin","testId":"t","stepId":"type","title":"Type"}"#
+            r#"{"type":"testEnd","testId":"t","status":"passed"}"#
+            r#"{"type":"runEnd","status":"passed"}"#
+            r#"{"type":"processExited","code":0}"#
+        ]
+        let batch: Vec<Message> = []
+        for i in 0..events.len() { batch.push(Message.event("watch", 100.0 + i.to_f64(), events[i])?) }
+        for page in ["p", "shared"] {
+            let frame = Message.event("watch", 105.5, "{\"pageId\":\"$page\"}")?
+            frame.jpeg = std.bytes.of_str("jpeg")
+            batch.insert(6, move frame)?
+        }
+        r.save(s, batch)?
+        let d = Desktop { live: [Model { id: "watch" }] }
+        d.receive(s, batch)
+        assert d.model().pages.len() == 2
+        for page in d.model().pages {
+            assert d.model().page_status(page) == "failed"
+            assert exists(frame_path(s.data, "watch", page.id))
+        }
+        assert page_for_test(d.model(), "t").is_empty()
+        let tiles = grid_tiles(d.model(), 116.0, false)
+        assert tiles.len() == 3 && tiles[0].title == "before" && tiles[2].file == "after.ts"
+        assert s.prior("after.ts", ["after"], "", "other")?.is_empty()
+        d.load(s, "watch", 0.004)?
+        assert page_for_test(d.model(), "t") == "p"
+        d.open("p")?
+        assert d.model().page_status(d.model().pages[0]) == "failed"
+        assert traces(d.model(), .Some(0), Table { tab: "Steps" }).rows[0].message == "Click"
+        d.project.suites.push(Suite { kind: "vitest", dir: "/app", label: "watch", root: "/app", id: "v" })
+        let (_, args, _) = rerun_target(d.model(), d.project, "t", d.pane.focus.page)?
+        assert args == ["--testNamePattern=^before$", "before.ts:9"]
+        d.back()
+        assert d.model().tests[0].title == "before" && d.model().tests[0].steps.is_empty()
+    }
+}
+
+test "refreshing an open recording picks up new events and frames without moving the playhead or focus" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let writer = Store.open(tmp.path())?
+        defer writer.close()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        let recorder = Recorder { policy: Retention {} }
+        let batch = sample_recording("growing", 100.0, "passed")?
+        recorder.save(writer, batch.slice(0, 4))?
+        let d = Desktop { now: 110.0 }
+        d.load(store, "growing", 0.002)?
+        d.history.player.player.speed = 1.5
+        d.history.player.player.playing = true
+        assert d.history.player.player.end == 103.0
+        recorder.save(writer, batch.slice(4, 5))?
+        d.handle(.Refresh, store, mut runs, mut helpers)?
+        assert d.history.player.player.at == 102.0 && d.history.player.player.end == 104.0
+        assert d.history.player.full.pages[0].last == 104.0 && d.history.player.full.pages[0].count == 1
+        recorder.save(writer, batch.slice(5, 6))?
+        d.handle(.Refresh, store, mut runs, mut helpers)?
+        assert d.history.player.player.at == 102.0 && d.history.player.player.end == 105.0
+        assert d.history.player.player.playing && d.history.player.player.speed == 1.5
+        assert d.history.player.full.pages[0].closed == 105.0 && d.history.player.current.pages.is_empty()
+        d.open("p")?
+        d.pane.focus.player.seek(104.0)
+        d.pane.focus.table.tab = "Network"
+        d.pictures.push(Picture { run: "growing", page: "p", recording: Recording { path: "p" }, attempted: true })
+        recorder.save(writer, batch.slice(6, batch.len()))?
+        d.refresh_history(store)?
+        d.advance(0.0, false)
+        assert d.model().status == "passed" && d.history.player.player.end == 108.0
+        assert d.history.player.spans[0].status == "passed" && d.history.player.current.tests[0].status == "running"
+        assert d.pane.focus.page == "p" && d.pane.focus.player.at == 104.0 && d.pane.focus.table.tab == "Network"
+        assert !d.pictures[0].attempted
+        let report = Pruned {}
+        writer.delete(["growing"], mut report)?
+        d.refresh_history(store)?
+        assert d.pane.focus.page.is_empty() && d.history.player.full.id.is_empty()
+    }
+}
+
+priv fn keyboard_press(mut scene: ui.Scene<Action>, mut d: Desktop, id: ui.Id, description: str) fails { Error } {
+    for _i in 0..scene.node_count() {
+        scene.input_with(mut d, .Key { key: .Tab }, test_draw, test_action)
+        if scene.focused() == id { break }
+    }
+    assert scene.focused() == id && scene.focus_visible()
+    scene.input_with(mut d, .Key { key: .Enter }, test_draw, test_action)
+    assert d.actions.len() == 1
+    let tree = scene.a11y.curr
+    let .Some(i) = tree.find(id) else { fail Error { message: "Missing accessible control: $description" } }
+    let node = tree.nodes[i]
+    assert node.role == .Button
+    let start = node.value_at.to_u64()
+    let value = std.text.from_utf8_lossy(tree.bytes.view_of()[start..start + node.value_len.to_u64()])
+    assert value.contains(description)
+}
+
+test "sidebar tests, recordings and flaky results have keyboard actions and accessible descriptions" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let recorder = Recorder { policy: Retention {} }
+        recorder.save(store, sample_recording("first", 100.0, "passed")?)?
+        recorder.save(store, sample_recording("second", 200.0, "failed")?)?
+        let d = Desktop { now: 1000.0 }
+        d.load(store, "second", 1.0)?
+        let scene = ui.Scene.open<Action>(1024, 1320.0, 840.0)
+        scene.prefer(.Instant)
+        paint(mut scene, mut d)
+        let side = ui.key("main").child("body").child("sidebar")
+        let history = side.child("history")
+        keyboard_press(mut scene, mut d, history.child("stats").index(1), "Flaky tests")?
+        assert d.actions.pop()? is .Flaky
+        keyboard_press(mut scene, mut d, history.child("recent").child("first"), "Example")?
+        assert d.actions.pop()? is .Replay("first")
+        keyboard_press(mut scene, mut d, side.child("tests").child("second").index(0).child("t").child("test"), "login")?
+        let .OpenTest { run, id } = d.actions.pop()? else { assert false; return }
+        assert run == "second" && id == "t"
+    }
+}
+
+test "history replay routes tile clicks, scrub drags, frame shortcuts, compare and wheel input" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let recorder = Recorder { policy: Retention {} }
+        recorder.save(store, sample_recording("first", 100.0, "passed")?)?
+        recorder.save(store, sample_recording("second", 200.0, "failed")?)?
+        let d = Desktop { now: 1000.0 }
+        d.load(store, "second", 0.004)?
+        assert d.history.rows.len() == 2
+        assert recent_results(store, d.history.player.full, "t")? == ["passed", "failed"]
+        let scene = ui.Scene.open<Action>(1024, 1320.0, 840.0)
+        paint(mut scene, mut d)
+        let body = ui.key("main").child("body")
+        let tile = body.child("grid").child("pages-second-0").index(0).index(0)
+        hit(mut scene, mut d, tile)?
+        let runs = Runs.new(tmp.path(), false)
+        defer runs.close()
+        let h = Helpers.new()
+        defer h.close()
+        d.handle(d.actions.pop()?, store, mut runs, mut h)?
+        assert d.pane.focus.page == "p"
+        paint(mut scene, mut d)
+        let player = body.child("split").child("player")
+        let .Some(timeline) = scene.rect_of(player.child("timeline")) else { assert false; return }
+        let x = timeline.x + timeline.w * 0.25
+        let y = timeline.y + timeline.h * 0.5
+        scene.input_with(mut d, .Down { x, y }, test_draw, test_action)
+        scene.input_with(mut d, .Move { x: x + timeline.w * 0.5, y }, test_draw, test_action)
+        scene.input_with(mut d, .Up { x: x + timeline.w * 0.5, y }, test_draw, test_action)
+        let .Player(.Ratio(ratio)) = d.actions.pop()? else { assert false; return }
+        assert (ratio - 0.75).abs() < 0.01
+        d.transport(store, .Ratio(ratio))?
+        assert (d.pane.focus.player.at - 204.5).abs() < 0.05
+        d.actions.clear()
+        let .Some(frame) = scene.rect_of(player.child("frame")) else { assert false; return }
+        scene.input_with(mut d, .Wheel { x: frame.x + 10.0, y: frame.y + 8.0, dy: -30.0 }, test_draw, test_action)
+        scene.input_with(mut d, .Key { key: .Right }, test_draw, test_action)
+        scene.input_with(mut d, .Key { key: .Space }, test_draw, test_action)
+        assert d.actions.len() == 3
+        assert d.actions[0] is .Player(.Scrub(_)) && d.actions[1] is .Player(.Step(1)) && d.actions[2] is .Player(.Toggle)
+        d.actions.clear()
+        hit(mut scene, mut d, player.child("metadata").child("compare"))?
+        assert d.actions[0] is .Player(.Compare)
+        d.transport(store, .Compare)?
+        paint(mut scene, mut d)
+        assert d.pane.focus.compare.lanes[0].info.run == "first"
+        d.switch(false)
+        assert d.pane.focus.page.is_empty()
+        d.switch(true)
+        assert d.pane.focus.compare.lanes.len() == 1
+        d.back()
+        assert d.pane.focus.page.is_empty() && d.history.player.player.at == 204.0
+    }
+}
+
+test "replay controls stay reachable at minimum size and Play excludes the paused interval" {
+    provide { std.sys.Host, SQLite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let recorder = Recorder { policy: Retention {} }
+        recorder.save(store, sample_recording("before", 100.0, "passed")?)?
+        recorder.save(store, sample_recording("after", 200.0, "passed")?)?
+        let d = Desktop { now: 300.0 }
+        d.project.trees = parse_worktrees("/linked", "worktree /main\n\nworktree /linked\nbranch refs/heads/long-feature-branch")
+        d.load(store, "after", 0.004)?
+        let body = ui.key("main").child("body")
+        let scene = ui.Scene.open<Action>(2048, 760.0, 560.0)
+        scene.prefer(.Instant)
+        paint(mut scene, mut d)
+        hit(mut scene, mut d, ui.key("main").child("bar").child("trees"))?
+        assert d.actions.pop()? is .Trees
+        hit(mut scene, mut d, body.child("grid").child("head").child("hide"))?
+        assert d.actions.pop()? is .Hide
+        d.open("p")?
+        d.transport(store, .Compare)?
+        paint(mut scene, mut d)
+        let player = body.child("stacked").child("player")
+        hit(mut scene, mut d, player.child("earlier").child("time"))?
+        assert d.actions.pop()? is .Player(.Align(false))
+        let play = player.child("controls").child("play")
+        for _i in 0..2 {
+            let before = d.pane.focus.player.at
+            let was_playing = d.playing()
+            assert !was_playing
+            hit(mut scene, mut d, play)?
+            let .Player(action) = d.actions.pop()? else { assert false; return }
+            d.transport(store, action)?
+            d.advance(60000.0, was_playing)
+            assert d.playing() && d.pane.focus.player.at == before
+            d.advance(0.25, true)
+            assert d.pane.focus.player.at == before + 0.25
+            d.transport(store, .Toggle)?
+            paint(mut scene, mut d)
+        }
+    }
+}
+
+test "scrolling a long list creates only nearby rows and opens the clicked test" {
+    let scene = ui.Scene.open<Action>(2048, 1320.0, 840.0)
+    scene.prefer(.Instant)
+    let d = Desktop { now: 5000.0, live: [Model { id: "job", label: "cart" }] }
+    for i in 10000..11000 {
+        d.live[0].tests.push(Case { id: "row-$i", title: "check $i" })
+    }
+    let list = ui.key("main").child("body").child("sidebar").child("runs")
+    let row = list.child("job").index(5).child("row-10160").child("test")
+    paint(mut scene, mut d)
+    if visible_tests(mut d, scene) { paint(mut scene, mut d) }
+    assert scene.node_count() < 800 && scene.rect_of(row).is_none()
+    let .Some(viewport) = scene.rect_of(list) else { assert false; return }
+    scene.input_with(mut d, .Wheel { x: viewport.x + 5.0, y: viewport.y + 20.0, dy: 4300.0 }, test_draw, test_action)
+    paint(mut scene, mut d)
+    assert visible_tests(mut d, scene)
+    paint(mut scene, mut d)
+    assert scene.node_count() < 800 && scene.scroll_of(list) > 4000.0
+    hit(mut scene, mut d, row)?
+    let .OpenTest { run, id } = d.actions.pop()? else { assert false; return }
+    assert run == "job" && id == "row-10160"
+}
+
+test "a growing sidebar reserves the full block and keeps expanded errors when filtering" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        let scene = ui.Scene.open<Action>(2048, 760.0, 560.0)
+        scene.prefer(.Instant)
+        let d = Desktop { now: 5000.0, live: [Model { id: "job", label: "checkout" }] }
+        let list = ui.key("main").child("body").child("sidebar").child("runs")
+        let job = list.child("job")
+        for i in 100..165 {
+            model_event(mut d.live[0], 1.0, "{\"type\":\"testBegin\",\"testId\":\"t$i\",\"title\":\"test $i\"}")?
+            model_event(mut d.live[0], 2.0, "{\"type\":\"testEnd\",\"testId\":\"t$i\",\"status\":\"passed\"}")?
+        }
+        paint(mut scene, mut d)
+        let _ = visible_tests(mut d, scene)
+        let .Some(tail) = scene.rect_of(job.index(2)) else { assert false; return }
+        for i in 165..196 {
+            model_event(mut d.live[0], 1.0, "{\"type\":\"testBegin\",\"testId\":\"t$i\",\"title\":\"test $i\"}")?
+            model_event(mut d.live[0], 2.0, "{\"type\":\"testEnd\",\"testId\":\"t$i\",\"status\":\"passed\"}")?
+        }
+        paint(mut scene, mut d)
+        let _ = visible_tests(mut d, scene)
+        let .Some(grown) = scene.rect_of(job.index(2)) else { assert false; return }
+        assert grown.h > tail.h * 25.0
+        let .Some(viewport) = scene.rect_of(list) else { assert false; return }
+        scene.input_with(mut d, .Wheel { x: viewport.x + 5.0, y: viewport.y + 20.0, dy: 4000.0 }, test_draw, test_action)
+        paint(mut scene, mut d)
+        assert visible_tests(mut d, scene)
+        paint(mut scene, mut d)
+        let .Some(last) = scene.rect_of(job.index(2).child("t195").child("test")) else { assert false; return }
+        assert last.y >= viewport.y && last.y < viewport.y + viewport.h
+        hit(mut scene, mut d, job.index(2).child("t195").child("test"))?
+        assert d.actions.len() == 1
+        d.handle(d.actions.pop()?, store, mut runs, mut helpers)?
+        assert d.pane.expanded.contains("job/0/t195") && d.pane.log_test == "t195"
+        d.live[0].tests[95].status = "failed"
+        d.live[0].tests[95].error = "unexpected price\nexpected 42\nreceived 50"
+        d.back()
+        d.handle(.Hide, store, mut runs, mut helpers)?
+        paint(mut scene, mut d)
+        if clamp_scroll(mut scene) { paint(mut scene, mut d) }
+        assert scene.rect_of(job.index(1)).is_none() && d.pane.blocks.is_empty()
+        assert scene.scroll_of(list) == 0.0
+        let row = job.index(0).child("t195")
+        let .Some(expanded) = scene.rect_of(row) else { assert false; return }
+        assert expanded.y >= viewport.y && expanded.y < viewport.y + viewport.h
+        hit(mut scene, mut d, row.child("test"))?
+        assert d.actions.len() == 1
+        d.handle(d.actions.pop()?, store, mut runs, mut helpers)?
+        paint(mut scene, mut d)
+        let .Some(closed) = scene.rect_of(row) else { assert false; return }
+        assert closed.h < expanded.h && !d.pane.expanded.contains("job/0/t195")
+    }
+}
+
+test "expanded details stay in view on the correct filtered page and narrow inspectors can unfold stderr" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        let d = Desktop { now: 2000.0, live: [Model { id: "run" }] }
+        for i in 0..300 {
+            let source = if i % 2 == 0 { "stdout" } else { "stderr" }
+            d.live[0].lines.push(Line { seq: i, at: i.to_f64(), source, value: "line $i" })
+        }
+        model_event(mut d.live[0], 1.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
+        d.open("p")?
+        d.pane.focus.table = Table { filter: "stderr" }
+        let scene = ui.Scene.open<Action>(2048, 1320.0, 840.0)
+        scene.prefer(.Instant)
+        paint(mut scene, mut d)
+        let inspector = ui.key("main").child("body").child("split").child("right").child("inspector")
+        assert scene.rect_of(inspector.child("filters0").child("dedup")).is_some()
+        hit(mut scene, mut d, inspector.child("events-Output-run-0").index(299).child("entry"))?
+        d.handle(d.actions.pop()?, store, mut runs, mut helpers)?
+        assert d.pane.focus.table.page == 1 && !d.pane.focus.table.follow && d.pane.focus.table.expanded == .Some(299)
+        paint(mut scene, mut d)
+        assert reveal_trace(mut d, mut scene)
+        paint(mut scene, mut d)
+        let list = inspector.child("events-Output-run-1")
+        let .Some(viewport) = scene.rect_of(list) else { assert false; return }
+        let .Some(detail) = scene.rect_of(list.index(299).child("detail")) else { assert false; return }
+        assert detail.y >= viewport.y && detail.y < viewport.y + viewport.h
+    }
+}
+
+test "unavailable history keeps live runs, browser previews and storage settings accessible" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let bad = join(root, "broken")
+        let next = join(root, "new")
+        fixture(bad, "testudo.db", "This is not a SQLite database")?
+        let patch = std.sys.EnvPatch.new().unset("TESTUDO_DATA_DIR")
+            .set("TESTUDO_CONFIG_DIR", join(root, "config"))?.set("TESTUDO_ADAPTERS_DIR", root)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let runs = Runs.new(bad)
+            defer runs.close()
+            let store = desktop_store(mut runs)?
+            defer store.close()
+            assert !runs.record && runs.storage_error.contains("SQLite")
+            let settings = Settings { recordings_dir: .Some(bad.clone()) }
+            let d = start_desktop(Startup { dir: root.clone(), replay: "missing" }, store, settings, mut runs)?
+            assert !d.replay && d.storage_error.contains("Recording disabled")
+            let h = Helpers.new()
+            defer h.close()
+            let scene = ui.Scene.open<Action>(1024, 760.0, 560.0)
+            paint(mut scene, mut d)
+            assert scene.rect_of(ui.key("main").child("message")).is_some()
+            hit(mut scene, mut d, ui.key("main").child("bar").child("settings"))?
+            d.handle(d.actions.pop()?, store, mut runs, mut h)?
+            assert d.prefs.visible && d.prefs.path == bad
+            d.edit("storage", next)?
+            d.preferences(.Save, store, runs, mut h)?
+            assert Settings.load().data_dir() == next && !runs.record
+            d.launch(mut runs, command_suite(root, "/bin/echo"), ["live output"])?
+            let id = d.model().id.clone()
+            let frame = Message.event(id, 2.0, r#"{"pageId":"p"}"#)?
+            frame.jpeg = [1, 2, 3]
+            d.receive(store, [Message.event(id, 1.0, r#"{"type":"pageOpened","pageId":"p"}"#)?, move frame])
+            assert d.previews.latest.get("$id/p")?.bytes == [1, 2, 3]
+            let deadline = now_ms() + 6000
+            while !runs.jobs.is_empty_linear() && now_ms() < deadline {
+                let _ = runs.advance()?
+                d.receive(store, runs.batch)
+                runs.batch.clear()
+                process_poll_interval(3)
+            }
+            assert d.model().status == "passed" && d.model().lines[0].value == "live output"
+            paint(mut scene, mut d)
+            let buttons = ui.key("main").child("body").child("sidebar").child("runs").child(id).child("buttons")
+            assert scene.rect_of(buttons.child("again")).is_some() && scene.rect_of(buttons.child("replay")).is_none()
+            assert store.runs()?.is_empty() && !exists(join(bad, "runs"))
+            assert read_text(join(bad, "testudo.db"))? == "This is not a SQLite database"
+            let restarted = Runs.new(Settings.load().data_dir())
+            defer restarted.close()
+            let fresh = desktop_store(mut restarted)?
+            defer fresh.close()
+            assert restarted.record && fresh.data == next && exists(join(next, "testudo.db"))
+        }
+    }
+}
+
+test "settings cleanup requires confirmation, spares unfinished runs and closes a deleted replay" {
+    provide { std.sys.Host, SQLite, Posix, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let recorder = Recorder { policy: Retention {} }
+        recorder.save(store, sample_recording("old", 100.0, "passed")?)?
+        let d = Desktop { now: 8640000000.0, data: tmp.path().clone(), live: [Model { id: "old" }] }
+        d.load(store, "old", 1.0)?
+        d.open("p")?
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let h = Helpers.new()
+        defer h.close()
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let data = tmp.path().clone()
+        let owner = std.perf.thread_id()
+        scope {
+            let worker = fork { queue.work(data, Retention {}, true, owner) }
+            defer { queue.requests.close(); let _ = std.tasks.Task.join(move worker) }
+            wait_for_storage(queue, mut d, mut runs, store)?
+            store.db.exec("INSERT INTO runs(id,started_at,status) VALUES('busy',300,'running')")?
+            d.preferences(.Show, store, runs, mut h)?
+            assert d.prefs.storage_busy && d.prefs.runs == 0
+            queue.settings(mut d)
+            wait_for_storage(queue, mut d, mut runs, store)?
+            assert d.prefs.runs == 1 && (d.prefs.bytes ?? 0) > 0
+            d.preferences(.Confirm(true), store, runs, mut h)?
+            assert d.prefs.deleting == ["old"]
+            d.back()
+            assert d.prefs.deleting.is_empty() && d.prefs.visible && store.runs()?.len() == 2
+            d.preferences(.Confirm(false), store, runs, mut h)?
+            d.preferences(.Delete, store, runs, mut h)?
+            assert d.prefs.storage_busy && store.runs()?.len() == 2
+            queue.settings(mut d)
+            wait_for_storage(queue, mut d, mut runs, store)?
+            assert d.message.contains("Deleted 1") && !d.recorded("old")
+        }
+        assert store.runs()?.len() == 1 && d.history.rows[0].id == "busy"
+        assert d.pane.focus.page.is_empty() && d.history.player.full.id.is_empty() && d.prefs.runs == 0
+    }
+}

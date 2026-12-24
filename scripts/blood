@@ -1,0 +1,33 @@
+#!/bin/sh
+# Run from either the checkout or the release staging directory. Keep native
+# headers in the compiler's include/ tree so Blood can verify the C depfiles.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+version=$(sed -n 's/^ *toolchain: "\([0-9.]*\)"/\1/p' "$repo/package.blood")
+if [ -z "${BLOOD:-}" ] && [ -x "$repo/target/blood-$version/blood" ]; then
+    BLOOD=$repo/target/blood-$version/blood
+fi
+if ! command -v "${BLOOD:-blood}" >/dev/null; then
+    echo "Run 'make toolchain' to install Blood $version in this checkout." >&2
+    exit 1
+fi
+if [ "$(uname -s)" = Linux ]; then
+    # Ubuntu 24.04's unversioned clang lacks C23 #embed, used by ui's shaders.
+    if [ -z "${CLANG:-}" ]; then
+        for cc in clang clang-20; do
+            if printf '#ifndef __has_embed\n#error\n#endif\n' | "$cc" -E -x c - >/dev/null 2>&1; then
+                export CLANG=$cc
+                break
+            fi
+        done
+        if [ -z "${CLANG:-}" ]; then
+            echo "Install clang-20 or set CLANG to a compiler with C23 #embed support." >&2
+            exit 1
+        fi
+    fi
+    prefix=$repo/target/wgpu
+    "$repo/scripts/linux-toolchain" "$prefix"
+    export BLOOD_CC="$prefix/bin/blood-clang"
+    export BLOOD_DIRECT_LD=0
+fi
+exec "${BLOOD:-blood}" "$@"

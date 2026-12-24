@@ -1,0 +1,110 @@
+namespace testudo
+
+test "inspector filters retain event identity and the original timestamp after sorting" {
+    let m = Model {}
+    model_event(mut m, 10.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
+    model_event(mut m, 12.0, r#"{"type":"network","pageId":"p","phase":"request","url":"https://shop/Z","resourceType":"fetch","requestId":"a","method":"PUT"}"#)?
+    model_event(mut m, 15.0, r#"{"type":"network","pageId":"p","phase":"response","status":502,"requestId":"a"}"#)?
+    model_event(mut m, 18.0, r#"{"type":"network","pageId":"p","phase":"request","url":"https://shop/A","resourceType":"script","requestId":"b","method":"GET"}"#)?
+    model_event(mut m, 20.0, r#"{"type":"console","pageId":"p","level":"warning","text":"Deprecation"}"#)?
+    let t = Table { tab: "Network", sort: "URL" }
+    let sorted = traces(m, .Some(0), t)
+    assert sorted.rows[0].index == 3 && sorted.rows[0].at == 18.0
+    assert sorted.counts.get("Errors")? == 1 && sorted.counts.get("Fetch")? == 1 && sorted.counts.get("JS")? == 1
+    t.filter = "Errors"
+    t.search = "SHOP"
+    let filtered = traces(m, .Some(0), t)
+    assert filtered.rows.len() == 1 && filtered.rows[0].at == 12.0 && filtered.rows[0].end == 15.0
+    assert trace_color(filtered.rows[0], t.tab, false, false) == RED && trace_color(filtered.rows[0], t.tab, false, true) == DIM
+    edit_table(mut t, .Tab("Console"))
+    assert t.search.is_empty() && t.sort == "Time" && t.filter == "All"
+    edit_table(mut t, .Filter("Warnings"))
+    assert traces(m, .Some(0), t).rows[0].message == "Deprecation"
+}
+
+test "inspector search and test ordering ignore case in non-ASCII text" {
+    let m = Model {}
+    model_event(mut m, 1.0, r#"{"type":"stdio","stream":"stdout","line":"Réglage Écran"}"#)?
+    let found = traces(m, .None, Table { tab: "Output", search: "RÉGLAGE écran" })
+    assert found.rows.len() == 1 && found.rows[0].message == "Réglage Écran"
+    m.tests.push(Case { id: "1", title: "Écran", status: "passed" })
+    m.tests.push(Case { id: "2", title: "éclair", status: "passed" })
+    assert test_order(m, false)[0].index == 1
+    assert grid_tiles(m, 1.0, false)[0].title == "éclair"
+}
+
+test "stderr folding leaves stdout and isolated failures intact" {
+    let m = Model {}
+    for i in 0..4 { m.lines.push(Line { seq: i, at: i.to_f64(), source: "stderr", value: "noise" }) }
+    m.lines.push(Line { seq: 4, at: 8.0, source: "stdout", value: "noise" })
+    m.lines.push(Line { seq: 5, at: 9.0, source: "stderr", value: "Error: timed out" })
+    let t = Table {}
+    let filtered = traces(m, .None, t)
+    assert filtered.folded == 3 && filtered.rows.len() == 3 && filtered.rows[0].index == 0
+    assert filtered.rows[0].repeats == 4 && filtered.rows[0].message == "noise" && filtered.rows[1].index == 4
+    assert looks_failed(filtered.rows[2].message) && !looks_failed(" summary: 0 failed")
+    edit_table(mut t, .Dedup)
+    edit_table(mut t, .Filter("stderr"))
+    assert traces(m, .None, t).rows.len() == 5
+    edit_table(mut t, .Sort("Message"))
+    assert !t.follow
+    edit_table(mut t, .Follow)
+    assert t.follow && !t.desc && t.sort == "Time"
+}
+
+test "output ignores zero counts without hiding larger counts or another failure on the line" {
+    for line in ["0 errors", "0 failed", "ok (0 failed, 0 errors)", "✓ 4 passed, 0 errors"] {
+        assert !looks_failed(line)
+    }
+    for line in ["10 errors", "100 errors", "20 failed", "3 failed, 0 errors", "0 failed, 2 errors",
+                 "0 errors, 1 exception", "0 errors; 10 errors later", "Échec: Error"] {
+        assert looks_failed(line)
+    }
+}
+
+test "eviction cannot move an expanded row to a different event at the same time" {
+    let m = Model {}
+    model_event(mut m, 1.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
+    let log = Message.event("1", 2.0, r#"{"type":"stdio","stream":"stdout","line":"output"}"#)?
+    let console = Message.event("1", 2.0, r#"{"type":"console","pageId":"p","level":"log","text":"log"}"#)?
+    let request = Message.event("1", 2.0, r#"{"type":"network","pageId":"p","phase":"request","url":"url","requestId":"r"}"#)?
+    for _i in 0..5000 { m.apply(log); m.apply(log); m.apply(console); m.apply(request) }
+    for tab in ["Output", "Console", "Network"] {
+        let t = Table { tab: tab.clone() }
+        let before = traces(m, .Some(0), t)
+        if tab == "Output" { m.apply(log) }
+        else if tab == "Console" { m.apply(console) }
+        else { m.apply(request) }
+        let after = traces(m, .Some(0), t)
+        assert before.rows.len() == after.rows.len()
+        assert before.rows[1].index == after.rows[0].index && before.rows[0].index != after.rows[0].index
+    }
+}
+
+test "API tests without console output show their steps and failed assertions" {
+    let m = Model { runner: "playwright" }
+    model_event(mut m, 1.0, r#"{"type":"testBegin","testId":"a","title":"login","titlePath":["api","login"]}"#)?
+    model_event(mut m, 2.0, r#"{"type":"stepBegin","testId":"a","stepId":"1","title":"GET /"}"#)?
+    model_event(mut m, 3.0, r#"{"type":"stepBegin","testId":"a","stepId":"2","title":"expect 200"}"#)?
+    model_event(mut m, 4.0, r#"{"type":"stepEnd","testId":"a","stepId":"2","error":"503"}"#)?
+    let tile = grid_tiles(m, 2000.0, false)
+    let preview = terminal_lines(m, tile[0], 3)
+    assert preview.len() == 2 && preview[0].value == "› GET /"
+    assert preview[1].value == "× expect 200" && preview[1].color == RED
+    model_event(mut m, 5.0, r#"{"type":"testOutput","testId":"a","text":"offline"}"#)?
+    assert terminal_lines(m, tile[0], 3)[0].value.trim() == "offline"
+}
+
+test "comparison layout uses the page aspect ratio and terminal previews keep failures visible" {
+    assert best_columns(2, 1000.0, 300.0, 1.6, 26.0) == 2
+    assert best_columns(2, 530.0, 900.0, 1.6, 26.0) == 1
+    assert best_columns(6, 1100.0, 590.0, 1.6, 26.0) == 3
+    assert timecode(72991.8) == "01:12.991"
+    let m = Model { runner: "vitest" }
+    for i in 0..6 {
+        m.tests.push(Case { id: "$i", file: "/demo/cart.test.ts", title: "test $i", status: if i == 3 { "failed" } else { "passed" } })
+    }
+    let tile = grid_tiles(m, 100.0, false)
+    let preview = terminal_lines(m, tile[0], 2)
+    assert preview.len() == 2 && preview[0].color == RED && preview[0].value.contains("test 3")
+}

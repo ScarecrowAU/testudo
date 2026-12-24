@@ -1,0 +1,158 @@
+// Project runners inherit the desktop session plus a login-shell PATH. Keep
+// this scoped to the Blood environment; never mutate the host process environ.
+namespace testudo
+
+priv fn host_vars() -> Map<str, str> needs { std.sys.Env } {
+    let vars: Map<str, str> = Map.new()
+    for (k, v) in std.sys.Env.vars() {
+        if !k.is_empty() && !k.starts_with("BLOOD_PROFILE_") { vars.insert(k.clone(), v.clone()) }
+    }
+    vars
+}
+
+priv fn merge_path(first: str, second: str) -> str {
+    let paths: Vec<str> = []
+    for item in "$first:$second".split(":") {
+        if !item.is_empty() && !paths.contains(item) { paths.push(item.clone()) }
+    }
+    std.text.join(paths, ":")
+}
+
+priv fn allocator_option(key: str) -> bool {
+    key == "MallocStackLogging" || key == "MallocStackLoggingNoCompact" || key == "MallocStackLoggingDirectory"
+}
+
+priv fn parse_login(source: str) -> std.sys.EnvPatch needs { std.sys.Env } {
+    let patch = std.sys.EnvPatch.new()
+    let begin = "__TESTUDO_ENV_START__"
+    let i = source.find(begin) catch { NotFound { .. } => return patch }
+    let j = source.rfind("__TESTUDO_ENV_END__") catch { NotFound { .. } => return patch }
+    if j <= i + begin.len() { return patch }
+    let skip: Vec<str> = ["_", "PWD", "OLDPWD", "SHLVL", "PS1", "PS2", "PROMPT_COMMAND"]
+    for pair in source[i + begin.len()..j].clone().split("\0") {
+        let eq = pair.find("=") catch { NotFound { .. } => continue }
+        let name = pair[0..eq].clone()
+        if name.is_empty() || skip.contains(name) || allocator_option(name) { continue }
+        let value = pair[eq + 1..pair.len()].clone()
+        if name == "PATH" { value = merge_path(value, env(name)) }
+        else if std.sys.Env.var(name).is_some() { continue }
+        patch = patch.set(name, value) catch { std.Malformed { .. } => return std.sys.EnvPatch.new() }
+    }
+    patch
+}
+
+priv fn login_shell() -> std.sys.EnvPatch needs { std.sys.Env, std.sys.Process } {
+    let shell = env("SHELL")
+    if shell.is_empty() || std.sys.Env.var("TESTUDO_NO_SHELL_ENV").is_some() { return std.sys.EnvPatch.new() }
+    let cmd = std.sys.command(shell)
+    cmd.args = ["-i", "-l", "-c", "printf '%s' __TESTUDO_ENV_START__; env -0; printf '%s' __TESTUDO_ENV_END__"]
+    cmd.timeout_ns = 5000000000
+    cmd.stderr = .Null
+    let output = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return std.sys.EnvPatch.new() }
+    parse_login(output.stdout)
+}
+
+priv fn child_vars(vars: Map<str, str>) -> Vec<str> {
+    let result: Vec<str> = []
+    for key in vars.keys_view() {
+        if allocator_option(key) || key.starts_with("TESTUDO_OTLP_") || key == "TESTUDO_LOG_FILE" || key == "TESTUDO_LOG" { continue }
+        if vars.get_view(key) is .Some(v) { result.push("$key=$v") }
+    }
+    result
+}
+
+priv fn file_url(path: str) -> str {
+    let url = "file://"
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '/' || b == '-' || b == '_' || b == '.' || b == '~' {
+            url.push(path[i..i + 1])
+        } else {
+            url.push("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}")
+        }
+    }
+    url
+}
+
+priv fn executable() -> str needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let path = std.sys.Process.self_path() catch { e => fail io_error(e) }
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+
+priv fn adapters_dir() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    if std.sys.Env.var("TESTUDO_ADAPTERS_DIR") is .Some(path) {
+        return std.sys.Fs.resolve(path) catch { e => fail io_error(e) }
+    }
+    let dir = std.path.parent(executable()?) ?? "."
+    for relative in ["adapters", "../lib/testudo/adapters", "../../adapters/js", "../adapters/js", "../../../adapters/js"] {
+        let folder = join(dir, relative)
+        if exists(join(folder, "preload.mjs")) { return std.sys.Fs.resolve(folder) ?? folder.clone() }
+    }
+    fail Error { message: "Cannot find Testudo adapters beside $dir. Set TESTUDO_ADAPTERS_DIR to adapters/js." }
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Version { major: u64, minor: u64 = 0, patch: u64 = 0 }
+
+priv fn version_parts(s: str) -> Vec<u64> {
+    let raw = s.trim()
+    let parts = (raw.strip_prefix("v") ?? raw.clone()).split(".")
+    let nums: Vec<u64> = []
+    if parts.len() > 3 { return [] }
+    for p in parts {
+        let n = std.num.parse_u64(p) catch { std.Malformed { .. } | std.Overflow { .. } => return [] }
+        nums.push(n)
+    }
+    nums
+}
+
+priv fn installed_node(want: Vec<u64>) -> (str, str, bool) needs { std.sys.Fs, std.sys.Env } {
+    let nvm = join(env("NVM_DIR", join(env("HOME"), ".nvm")), "versions/node")
+    let fnm = join(env("FNM_DIR", join(env("HOME"), ".local/share/fnm")), "node-versions")
+    let best = Version { major: 0 }
+    let found = ""
+    let bin = ""
+    let matched = false
+    for (root, suffix) in [(nvm, "bin"), (fnm, "installation/bin")] {
+        for entry in std.sys.Fs.list(root) ?? [] {
+            let numbers = version_parts(entry.name)
+            if numbers.len() != 3 || numbers[0] != want[0] { continue }
+            let path = join(join(root, entry.name), suffix)
+            if !exists(join(path, "node")) { continue }
+            let matches = (want.len() < 2 || want[1] == numbers[1]) && (want.len() < 3 || want[2] == numbers[2])
+            let current = Version { major: numbers[0], minor: numbers[1], patch: numbers[2] }
+            if found.is_empty() || (matches && !matched) || (matches == matched && current > best) {
+                matched = matches
+                best = current
+                found = entry.name.clone()
+                bin = path
+            }
+        }
+    }
+    (found, bin, matched && want.len() == 3)
+}
+
+priv fn node_path(dir: str, base: str, mut notes: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    for parent in ancestors(dir) {
+        for name in [".nvmrc", ".node-version"] {
+            let source = join(parent, name)
+            let desired = (read_text(source) ?? "").lines().get(0) ?? ""
+            desired = desired.trim()
+            if desired.is_empty() { continue }
+            let want = version_parts(desired)
+            if want.is_empty() {
+                notes.push("[testudo] $source asks for '$desired', which Testudo can't resolve (aliases are unsupported)")
+                return base.clone()
+            }
+            let (version, bin, exact) = installed_node(want)
+            if bin.is_empty() {
+                notes.push("[testudo] $source asks for Node $desired, but no matching nvm/fnm install was found; using PATH")
+                return base.clone()
+            }
+            let note = if exact { "" } else { "; closest installed" }
+            notes.push("[testudo] node $version ($source wants $desired$note)")
+            return merge_path(bin, base)
+        }
+    }
+    base.clone()
+}

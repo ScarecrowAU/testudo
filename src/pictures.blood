@@ -1,0 +1,182 @@
+// Keep only the visible page indices and GPU allocations. Repeated input
+// frames refer to the same offset, and need neither decoding nor uploading.
+namespace testudo
+
+// Show live frames without waiting for the writer. This also works when
+// history is unavailable. Keep one JPEG per page, bounded across all runs.
+priv struct Preview { bytes: Vec<u8>, ticket: u64 }
+
+pub struct Previews {
+    latest: Map<str, Preview> = Map.new()
+    bytes: u64 = 0
+    ticket: u64 = 0
+}
+
+pub fn Previews.remember(mut p: Previews, run: str, page: str, jpeg: Vec<u8>) {
+    if jpeg.is_empty() || jpeg.len() > MAX_MESSAGE { return }
+    let key = "$run/$page"
+    if p.latest.shift_remove(key) is .Some(old) { p.bytes -= old.bytes.len() }
+    while p.latest.len() >= GRID_LIMIT * 2 || p.bytes + jpeg.len() > MAX_MESSAGE {
+        let first = p.latest.keys_view()[0].clone()
+        if p.latest.shift_remove(first) is .Some(old) { p.bytes -= old.bytes.len() }
+    }
+    p.latest.insert(move key, Preview { bytes: jpeg.clone(), ticket: p.ticket })
+    p.bytes += jpeg.len()
+}
+
+// FIFO acknowledgments retire only previews that have reached the writer.
+// A newer frame for the same page can already be waiting behind that batch.
+pub fn Previews.retire(mut p: Previews, ticket: u64, unavailable: Set<str> = Set.new(), truncated: Set<str> = Set.new()) {
+    if ticket == 0 || p.latest.is_empty() { return }
+    let keys = p.latest.keys()
+    for key in keys {
+        if p.latest.get_view(key) is .Some(item) && item.ticket > ticket { break }
+        // A truncated run still has replayable history, but no new JPEGs on disk.
+        let run = key[0..(key.find("/") ?? 0)]
+        if unavailable.contains(run) || truncated.contains(run) { continue }
+        if p.latest.shift_remove(key) is .Some(old) { p.bytes -= old.bytes.len() }
+    }
+}
+
+priv struct Wanted {
+    run: str
+    page: str
+    at: f64
+    count: u64 = 0
+    small: bool = false
+    latest: bool = false
+}
+
+pub struct Picture {
+    run: str
+    page: str
+    recording: Recording
+    texture: ui.ImageId = ui.ImageId.none()
+    w: u32 = 0
+    h: u32 = 0
+    offset: u64 = 0
+    scale: u32 = 0
+    index: u64 = 0
+    attempted: bool = false
+    problem: str = ""
+}
+
+// Retention and explicit refresh can remove a file while its last frame
+// is still visible, including a comparison from a different run.
+pub fn Desktop.invalidate_pictures(mut d: Desktop) {
+    for pic in mut d.pictures {
+        pic.attempted = false
+        pic.index = 0
+        pic.offset = 0
+        pic.recording = Recording { path: pic.recording.path.clone() }
+    }
+}
+
+priv fn wanted(d: Desktop, m: Model) -> Vec<Wanted> {
+    let frames: Vec<Wanted> = []
+    if d.project.configuring.is_some() || d.prefs.visible || d.trees || d.picker.is_some() { return frames }
+    if d.pane.reading_log() { return frames }
+    if m.page_no(d.pane.focus.page) is .Some(i) {
+        let at = d.pane.focus.player.at
+        frames.push(Wanted {
+            run: m.id.clone(), page: m.pages[i].id.clone(), at, count: m.pages[i].count
+            latest: !d.replay && at >= m.pages[i].last
+        })
+        for lane in d.pane.focus.compare.lanes {
+            frames.push(Wanted { run: lane.info.run.clone(), page: lane.info.page.clone(), at: lane.at })
+        }
+    } else {
+        let start = d.pane.grid_page * GRID_LIMIT
+        for i in start..std.num.min(start + GRID_LIMIT, d.tiles.len()) {
+            let .Some(n) = m.page_no(d.tiles[i].page) else { continue }
+            let at = if d.replay { d.history.player.player.at } else { d.now }
+            frames.push(Wanted { run: m.id.clone(), page: m.pages[n].id.clone(), at, count: m.pages[n].count, small: true, latest: !d.replay })
+        }
+    }
+    frames
+}
+
+priv fn decode_frame(bytes: [u8], scale: u32, mut pixels: Vec<u8>) -> (u32, u32) fails { image.Error } {
+    // The decoder appends. Reuse capacity, never the preceding tile's pixels.
+    pixels.clear()
+    image.decode_jpeg_into(bytes, image.Caps { max_pixels: MAX_PIXELS }, image.JpegOptions { scale }, mut pixels)?
+}
+
+pub fn Picture.refresh(mut pic: Picture, mut window: ui.Window, req: Wanted, mut pixels: Vec<u8>)
+    needs { ui.WindowHost, std.sys.Fs } {
+    if !pic.attempted || req.count > pic.recording.frames.len() {
+        pic.attempted = true
+        pic.recording.refresh() catch { Error { .. } => { pic.problem = "No recording"; return } }
+    }
+    let .Some(i) = pic.recording.index_at(req.at) else {
+        pic.index = 0
+        pic.problem = "Waiting for the first frame"
+        return
+    }
+    let scale: u32 = if req.small { 4 } else { 8 }
+    pic.index = i + 1
+    let offset = pic.recording.frames[i].offset
+    if pic.offset == offset && pic.scale == scale { pic.problem = ""; return }
+    let bytes = pic.recording.read(i) catch { Error { .. } => { pic.problem = "Recording unavailable"; return } }
+    pic.display(mut window, bytes, scale, offset, mut pixels)
+}
+
+priv fn Picture.display(mut pic: Picture, mut window: ui.Window, bytes: [u8], scale: u32, offset: u64, mut pixels: Vec<u8>)
+    needs { ui.WindowHost } {
+    let (w, h) = decode_frame(bytes, scale, mut pixels) catch {
+        image.Error.PixelLimit { .. } => { pic.problem = "Frame exceeds pixel limit"; return }
+        image.Error.Malformed | image.Error.Unsupported => { pic.problem = "Could not decode this frame"; return }
+    }
+    let image_id = window.replace_image(pic.texture, pixels, w.to_u64(), h.to_u64())
+    if image_id.is_none() { pic.problem = "Could not display this frame"; return }
+    pic.texture = image_id
+    pic.w = w
+    pic.h = h
+    pic.offset = offset
+    pic.scale = scale
+    pic.problem = ""
+}
+
+priv fn sync_pictures(mut d: Desktop, mut window: ui.Window, mut pixels: Vec<u8>) needs { std.sys.Fs, ui.WindowHost } {
+    let requests = wanted(d, d.model())
+    let visible: Vec<Picture> = []
+    for req in requests {
+        let found: Option<Picture> = .None
+        for i in 0..d.pictures.len() {
+            if d.pictures[i].page == req.page && d.pictures[i].run == req.run {
+                found = d.pictures.try_remove(i)
+                break
+            }
+        }
+        let pic = move found ?? Picture {
+            run: req.run.clone(), page: req.page.clone(), recording: Recording { path: frame_path(d.data, req.run, req.page) }
+        }
+        if req.latest && d.previews.latest.get_view("${req.run}/${req.page}") is .Some(preview) {
+            let scale: u32 = if req.small { 4 } else { 8 }
+            // Use a distinct key from the real JPEG offset on disk.
+            let key = std.u64.MAX - req.count
+            if pic.offset != key || pic.scale != scale {
+                pic.display(mut window, preview.bytes.view_of(), scale, key, mut pixels)
+            }
+            pic.index = req.count
+        } else if d.recorded(req.run) { pic.refresh(mut window, req, mut pixels) }
+        // An old texture may still show a scrubbed frame from a deleted run.
+        else if req.count > 0 || !pic.texture.is_none() { pic.problem = "Preview unavailable" }
+        if !pic.problem.is_empty() && !pic.texture.is_none() {
+            window.release_image(pic.texture)
+            pic.texture = ui.ImageId.none()
+            pic.offset = 0
+        }
+        visible.push(move pic)
+    }
+    for old in d.pictures { if !old.texture.is_none() { window.release_image(old.texture) } }
+    d.pictures = move visible
+    if !d.pane.focus.page.is_empty() && !d.pictures.is_empty() {
+        d.pane.focus.index = d.pictures[0].index
+        d.pane.focus.count = std.num.max(d.pane.focus.index, d.pictures[0].recording.frames.len())
+    }
+    if !d.clipboard.is_empty() {
+        if !window.clipboard_write(d.clipboard) { d.message = "Clipboard unavailable." }
+        d.clipboard = ""
+    }
+}

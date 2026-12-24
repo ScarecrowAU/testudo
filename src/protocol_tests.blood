@@ -1,0 +1,211 @@
+namespace testudo
+
+priv fn wire_event(mut b: std.bytes.Bytes, raw: str) {
+    b.push_u32_be((raw.len() + 1).to_u32())
+    b.push_byte(1)
+    b.push_str(raw)
+}
+
+test "wire events and JPEGs reject identifiers that alias another recording" {
+    assert valid_event(json(r#"{"pageId":"page_1"}"#)?, "pageOpened")
+    assert !valid_event(json(r#"{"pageId":"page.1"}"#)?, "pageOpened")
+    assert !valid_event(json(r#"{"artifact":"a.b","identity":"","summary":"","testId":"t"}"#)?, "visualComparison")
+    let header = r#"{"pageId":"page.1","ts":1}"#
+    let body = std.bytes.Bytes.new()
+    body.push_byte(2)
+    body.push_u32_be(header.len().to_u32())
+    body.push_str(header)
+    body.push_byte(1)
+    assert decode_body("r", 1.0, body).is_none()
+}
+
+test "fragmented events, malformed bodies and binary frames keep wire synchronization" {
+    provide { std.sys.Clock.Live } {
+        let messages: Vec<Message> = []
+        let budget = Intake {}
+        let bytes = std.bytes.Bytes.new()
+        let hello = false
+        let first = r#"{"type":"hello","runId":"1","role":"reporter","runner":"vitest","pid":1,"protocol":1}"#
+        bytes.push_u32_be((first.len() + 1).to_u32())
+        bytes.push_byte(1)
+        assert decode_messages("1", mut bytes, mut hello, mut messages, mut budget)
+        assert !hello && messages.is_empty()
+        bytes.push_str(first)
+        wire_event(mut bytes, "{malformed")
+        wire_event(mut bytes, r#"{"type":"processExited","code":0}"#)
+        wire_event(mut bytes, r#"{"type":"futureEvent"}"#)
+        bytes.push_u32_be(6)
+        bytes.push_byte(2)
+        bytes.push_u32_be(1000)
+        bytes.push_byte(1)
+        let frame = r#"{"pageId":"42-1","ts":1234}"#
+        bytes.push_u32_be((frame.len() + 8).to_u32())
+        bytes.push_byte(2)
+        bytes.push_u32_be(frame.len().to_u32())
+        bytes.push_str(frame)
+        bytes.push_byte(255)
+        assert decode_messages("1", mut bytes, mut hello, mut messages, mut budget)
+        assert hello && messages.len() == 1
+        bytes.push_byte(216)
+        bytes.push_byte(0)
+        wire_event(mut bytes, r#"{"type":"testEnd","testId":"foo","status":"passed"}"#)
+        assert decode_messages("1", mut bytes, mut hello, mut messages, mut budget)
+        assert messages.len() == 3 && messages[1].jpeg == [255, 216, 0]
+        assert text(messages[2].obj, "status") == "passed"
+        assert bytes.is_empty()
+    }
+}
+
+test "reject invalid message lengths and unbound or mismatched peers" {
+    provide { std.sys.Clock.Live } {
+        let batch: Vec<Message> = []
+        let bytes = std.bytes.Bytes.new()
+        let hello = false
+        let budget = Intake {}
+        for size in [0u32, 67108865u32] {
+            bytes.clear()
+            bytes.push_u32_be(size)
+            assert !decode_messages("x", mut bytes, mut hello, mut batch, mut budget)
+        }
+        for raw in [r#"{"type":"runBegin"}"#, r#"{"type":"hello","runId":"other"}"#] {
+            bytes.clear()
+            wire_event(mut bytes, raw)
+            assert !decode_messages("x", mut bytes, mut hello, mut batch, mut budget)
+        }
+        assert batch.is_empty()
+    }
+}
+
+test "read-only accept keeps buffered data and marks the descriptor close-on-exec" {
+    provide { std.sys.Host, Posix } {
+        let s = Ingest.bind("reader")?
+        defer s.close()
+        let client = std.sys.Unix.connect(s.path)?
+        let sent = try std.sys.Net.send(client, b"final")
+        std.sys.Net.close_quiet(move client)
+        sent?
+        let fd = accept_reader(s.listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let get_fd_flags = 1i32 // F_GETFD on both supported platforms
+        let flags = Posix.fcntl(fd.borrow().raw_fd(), get_fd_flags, 0)?
+        assert (flags & std.os.FD_CLOEXEC) != 0
+        let bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv(fd, mut bytes)? == 5 && bytes.to_str()? == "final"
+        assert std.sys.Net.recv(fd, mut bytes)? == 0
+        let extra = accept_reader(s.listener) catch {
+            std.sys.IoError { kind, .. } => { assert kind is .WouldBlock; return }
+        }
+        std.sys.Net.close_quiet(move extra)
+        assert false
+    }
+}
+
+test "a delayed poll after runner exit drains bounded reads before timing out an idle reporter" {
+    provide { std.sys.Host, Posix } {
+        let s = Ingest.bind("late")?
+        defer s.close()
+        let fd = std.sys.Unix.connect(s.path)?
+        defer std.sys.Net.close_quiet(move fd)
+        let b = std.bytes.Bytes.new()
+        wire_event(mut b, r#"{"type":"hello","runId":"late"}"#)
+        wire_event(mut b, r#"{"type":"runEnd","status":"failed"}"#)
+        std.sys.Net.send(fd, b)?
+        let batch: Vec<Message> = []
+        provide { std.sys.Clock.Test } {
+            let ended = 1u64
+            // Simulate slow storage between short turns without sleeping.
+            for _ in 0..16 {
+                std.sys.Clock.Test.advance(std.time.millis(4000))
+                let budget = Intake { read: 7 }
+                s.receive(mut batch, mut budget, ended)?
+                if batch.len() == 2 { break }
+                assert s.peers.len_linear() == 1
+            }
+            assert batch.len() == 2 && text(batch[1].obj, "status") == "failed"
+            std.sys.Clock.Test.advance(std.time.millis(3000))
+            let budget = Intake {}
+            s.receive(mut batch, mut budget, ended)?
+            assert s.peers.is_empty_linear()
+        }
+    }
+}
+
+test "a surviving reporter cannot keep extending shutdown by sending occasional messages" {
+    provide { std.sys.Host, Posix } {
+        let s = Ingest.bind("slow")?
+        defer s.close()
+        let fd = std.sys.Unix.connect(s.path)?
+        defer std.sys.Net.close_quiet(move fd)
+        let b = std.bytes.Bytes.new()
+        wire_event(mut b, r#"{"type":"hello","runId":"slow"}"#)
+        std.sys.Net.send(fd, b)?
+        let batch: Vec<Message> = []
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let budget = Intake {}
+            s.receive(mut batch, mut budget, 1)?
+            assert s.peers.len_linear() == 1
+            b.clear()
+            wire_event(mut b, r#"{"type":"adapterLog"}"#)
+            for _ in 0..3 {
+                std.sys.Clock.Test.advance(std.time.millis(1000))
+                std.sys.Net.send(fd, b)?
+                s.receive(mut batch, mut budget, 1)?
+            }
+            assert batch.len() == 4 && s.peers.is_empty_linear() && !s.accepting
+        }
+    }
+}
+
+test "Unix ingestion drains multiple reporters that close before accept and cleans up the socket" {
+    provide { std.sys.Host, Posix } {
+        let s = Ingest.bind("run")?
+        errdefer s.close()
+        let dir = s.scratch.clone()
+        let batch: Vec<Message> = []
+        let b = std.bytes.Bytes.new()
+        wire_event(mut b, r#"{"type":"hello","runId":"run"}"#)
+        wire_event(mut b, r#"{"type":"runBegin"}"#)
+        for _i in 0..3 {
+            let fd = std.sys.Unix.connect(s.path)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, b)?
+        }
+        let budget = Intake {}
+        s.receive(mut batch, mut budget)?
+        assert batch.len() == 6
+        assert s.peers.is_empty_linear()
+        s.close()
+        assert !exists(dir)
+    }
+}
+
+test "reporters share one turn and resume already buffered packets after disconnect" {
+    provide { std.sys.Host, Posix } {
+        let s = Ingest.bind("run")?
+        defer s.close()
+        for i in 0..3 {
+            let fd = std.sys.Unix.connect(s.path)?
+            defer std.sys.Net.close_quiet(move fd)
+            let bytes = std.bytes.Bytes.new()
+            wire_event(mut bytes, "{\"type\":\"hello\",\"runId\":\"run\",\"pid\":$i}")
+            for j in 0..8 { wire_event(mut bytes, "{\"type\":\"adapterLog\",\"message\":\"$i:$j\"}") }
+            std.sys.Net.send(fd, bytes)?
+        }
+        let batch: Vec<Message> = []
+        let seen: Set<str> = Set.new()
+        for turn in 0..32 {
+            let before = batch.len()
+            let budget = Intake { events: 2, bytes: if turn < 3 { 1u64 } else { 2048u64 } }
+            s.receive(mut batch, mut budget, 1)?
+            assert batch.len() - before <= 2
+            if turn < 3 {
+                assert batch.len() == turn + 1 && text(batch[turn].obj, "type") == "hello"
+                assert seen.insert("pid-${uint(batch[turn].obj, "pid")}")
+            }
+            if s.peers.is_empty_linear() { break }
+        }
+        assert batch.len() == 27 && s.peers.is_empty_linear()
+        for i in 3..batch.len() { assert seen.insert(text(batch[i].obj, "message")) }
+    }
+}

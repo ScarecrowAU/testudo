@@ -1,0 +1,65 @@
+// The CLI and desktop read the same settings, including older partial files.
+namespace testudo
+
+@derive(std.Json, Eq)
+pub struct Settings {
+    frame_max_px: u64 = 1024
+    frame_rate: u64 = 60
+    recordings_dir: Option<str> = .None
+    check_updates: bool = true
+    update_channel: str = "stable"
+    last_project_dir: Option<str> = .None
+}
+
+priv fn settings_file() -> str needs { std.sys.Env } {
+    let config = env("XDG_CONFIG_HOME", join(env("HOME"), ".config"))
+    join(env("TESTUDO_CONFIG_DIR", join(config, "testudo")), "settings.json")
+}
+
+pub fn Settings.load() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    settings_from(read_text(settings_file()) ?? "")
+}
+
+priv fn settings_from(data: str) -> Settings {
+    let obj = json(data) ?? .Null
+    let channel = text(obj, "update_channel")
+    Settings {
+        frame_max_px: std.num.clamp(uint(obj, "frame_max_px", 1024), 160, 4096)
+        frame_rate: std.num.clamp(uint(obj, "frame_rate", 60), 1, 60)
+        recordings_dir: field(obj, "recordings_dir").as_str()
+        check_updates: flag(obj, "check_updates", true)
+        update_channel: if channel == "bleeding-edge" { channel } else { "stable" }
+        last_project_dir: field(obj, "last_project_dir").as_str()
+    }
+}
+
+pub fn Settings.save(s: Settings) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let file = settings_file()
+    mkdir(std.path.parent(file) ?? ".")?
+    let data = std.json.encode(s)
+    write_text(file, std.json.format_pretty(data) ?? data.clone())?
+}
+
+pub fn Settings.data_dir(s: Settings) -> str needs { std.sys.Fs, std.sys.Env } {
+    let base = env("XDG_DATA_HOME", join(env("HOME"), ".local/share"))
+    let path = env("TESTUDO_DATA_DIR", s.recordings_dir ?? join(base, "testudo"))
+    // A missing component before ".." can prevent resolution until mkdir.
+    // The visual worker starts in the suite, so even the fallback must be absolute.
+    if !path.is_empty() && !path.starts_with("/") { path = join(std.sys.Fs.resolve(".") ?? "", path) }
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+
+@derive(Copy)
+pub struct Retention {
+    runs: u64 = 200
+    frame_mb: u64 = 5120
+    failed_only: bool = false
+}
+
+pub fn Retention.load() -> Retention needs { std.sys.Env } {
+    Retention {
+        runs: std.num.parse_u64(env("TESTUDO_KEEP_RUNS")) ?? 200
+        frame_mb: std.num.parse_u64(env("TESTUDO_MAX_FRAMES_MB")) ?? 5120
+        failed_only: std.text.lower(env("TESTUDO_KEEP_FRAMES")) == "failed"
+    }
+}

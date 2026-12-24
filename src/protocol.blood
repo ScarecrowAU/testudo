@@ -1,0 +1,230 @@
+// Mirrors adapters/js/transport.mjs. Integers on the wire are big-endian:
+// u32 size | u8 kind | JSON event, or u32 header size | JSON header | JPEG.
+// Each runner has its own private listener, and every peer still introduces
+// itself with a hello for the matching run.
+namespace testudo
+
+// One turn shares both read and decode limits across all runners. An
+// individual packet may exceed the byte target; finish it, then yield.
+@derive(Copy)
+pub struct Intake {
+    read: u64 = 2097152
+    bytes: u64 = 2097152
+    events: u64 = 512
+}
+
+pub fn Intake.full(b: Intake) -> bool { b.events == 0 || b.bytes == 0 }
+
+pub fn Intake.consume(mut b: Intake, size: u64) {
+    b.events -= 1
+    b.bytes -= std.num.min(b.bytes, size)
+}
+
+pub struct Peer {
+    fd: std.os.Fd
+    bytes: std.bytes.Bytes
+    hello: bool = false
+    drained: u64 = 0
+}
+
+pub struct Ingest {
+    id: str
+    scratch: str
+    path: str
+    listener: std.os.Fd
+    peers: Vec<Peer>
+    accepting: bool = true
+    priv cursor: u64 = 0
+}
+
+priv fn scratch_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let base = env("XDG_RUNTIME_DIR", std.sys.temp_dir())
+    // This path can also host Vitest reporter modules, so it must work as a Vite URL.
+    let (pid, nonce) = std.sys.Fs.temp_seed("testudo")
+    if !base.starts_with("/") || join(base, "testudo-$pid-$nonce-63/events").len() > std.os.UNIX_PATH_MAX ||
+        base.contains("#") || base.contains("?") || !is_dir(base) { base = "/tmp" }
+    for counter in 0..64 {
+        let dir = join(base, "testudo-$pid-$nonce-$counter")
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), 448) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists { continue }
+                fail Error { message: "Creating $dir: ${kind.message()}" }
+            }
+        }
+        return dir
+    }
+    fail Error { message: "No temporary directory available in $base" }
+}
+
+pub fn Ingest.bind(id: str) -> Ingest needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { Error } {
+    let scratch = scratch_dir()?
+    errdefer cleanup(scratch)
+    let path = join(scratch, "events")
+    let listener = std.sys.Unix.listen(path, 128) catch { e => fail io_error(e) }
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { e => fail io_error(e) }
+    Ingest { id: id.clone(), scratch, path, listener: move listener, peers: Vec.new_linear() }
+}
+
+pub fn Peer.close(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Ingest.close(move server: Ingest) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let Ingest { peers, listener, scratch, .. } = move server
+    peers.drain_with { move p => p.close() }
+    std.sys.Net.close_quiet(move listener)
+    cleanup(scratch)
+}
+
+priv fn valid_event(obj: std.json.Value, kind: str) -> bool {
+    let test_id = !text(obj, "testId").is_empty()
+    let page = recording_id(text(obj, "pageId"))
+    match kind {
+        "hello" => !text(obj, "runId").is_empty() && uint(obj, "protocol", 1) == 1
+        "runBegin" | "adapterLog" => true
+        "runEnd" => field(obj, "status").is_str()
+        "testBegin" | "testQueued" => test_id && field(obj, "title").is_str()
+        "testEnd" => test_id && field(obj, "status").is_str()
+        "testOutput" | "stepBegin" | "stepEnd" => test_id
+        "visualComparison" => test_id && recording_id(text(obj, "artifact")) && field(obj, "identity").is_str() && field(obj, "summary").is_str()
+        "pageOpened" | "pageClosed" | "navigated" | "console" | "network" => page
+        // processExited, stdio and runStarted are exclusively host events.
+        _ => false
+    }
+}
+
+priv fn decode_body(id: str, at: f64, body: [u8]) -> Option<Message> {
+    if body.is_empty() { return .None }
+    let start: u64 = 1
+    let end = body.len()
+    if body[0] == 2 {
+        if end < 6 { return .None }
+        start = 5
+        end = 5 + std.bytes.load_u32_be(body, 1).to_u64()
+        if end >= body.len() { return .None }
+    } else if body[0] != 1 { return .None }
+    let raw = std.text.from_utf8_slice(body[start..end]) catch { std.Malformed { .. } => return .None }
+    let obj = json(raw) catch { Error { .. } => return .None }
+    let jpeg = std.bytes.Bytes.new()
+    if body[0] == 2 {
+        if !recording_id(text(obj, "pageId")) || !field(obj, "ts").is_number() { return .None }
+        jpeg.push_bytes(body[end..body.len()])
+    } else if !valid_event(obj, text(obj, "type")) { return .None }
+    .Some(Message { run: id.clone(), at, obj, raw, jpeg: jpeg.into_vec() })
+}
+
+// Consume malformed bodies as a unit; a bad length loses framing and closes
+// just that peer. Keep partial messages until the next nonblocking read.
+priv fn decode_messages(id: str, mut bytes: std.bytes.Bytes, mut hello: bool, mut batch: Vec<Message>, mut budget: Intake) -> bool
+    needs { std.sys.Clock } {
+    let pos: u64 = 0
+    while !budget.full() && pos + 4 <= bytes.len() {
+        let len = std.bytes.load_u32_be(bytes, pos).to_u64()
+        if len == 0 || len > MAX_MESSAGE { return false }
+        if pos + 4 + len > bytes.len() { break }
+        budget.consume(len + 4)
+        let start = pos + 4
+        pos = start + len
+        let .Some(msg) = decode_body(id, timestamp(), bytes.view_of()[start..pos]) else {
+            if !hello { return false }
+            continue
+        }
+        let intro = text(msg.obj, "type") == "hello"
+        if !hello {
+            if !intro || text(msg.obj, "runId") != id || !msg.jpeg.is_empty() { return false }
+            hello = true
+        } else if intro { return false }
+        batch.push(move msg)
+    }
+    if pos > 0 { bytes.consume(pos) }
+    true
+}
+
+priv fn read_peer(mut peer: Peer, id: str, mut batch: Vec<Message>, ended: u64, mut budget: Intake) -> bool needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        // An earlier turn can have stopped in the middle of a block. Empty
+        // the buffered packets before reading again, even at EOF.
+        if !decode_messages(id, mut peer.bytes, mut peer.hello, mut batch, mut budget) { return false }
+        if budget.full() || budget.read == 0 { return true }
+        // Allow one maximum-size packet after exit. A surviving helper
+        // cannot keep shutdown busy indefinitely.
+        if peer.drained >= MAX_MESSAGE + 4 { return false }
+        let limit = std.num.min(std.sys.READ_SPARE, std.num.min(budget.read, MAX_MESSAGE + 4 - peer.drained))
+        let n = std.sys.Net.recv_upto(peer.fd, mut peer.bytes, limit) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { return false }
+                // Check for idle peers only after draining the socket. Time
+                // spent waiting for storage does not consume the read budget.
+                return ended == 0 || now_ms() < ended + 3000
+            }
+        }
+        if n == 0 { return false }
+        budget.read -= n
+        if ended != 0 { peer.drained += n }
+    }
+}
+
+// A short-lived reporter may have sent all its data and exited before we
+// accept it. On Darwin Unix.accept sets SO_NOSIGPIPE after accept(2), which
+// fails with EINVAL on that disconnected socket and discards the queued bytes.
+// Ingest only reads. Keep close-on-exec without setting a write-side option.
+priv fn accept_reader(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, Posix } fails { std.sys.IoError } {
+    let raw = loop {
+        let fd = Posix.accept(listener.borrow().raw_fd(), 0, 0) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.sys.io_of(code, "")
+            }
+        }
+        break fd
+    }
+    let peer = std.os.from_raw(raw)
+    errdefer std.sys.Net.close_quiet(move peer)
+    loop {
+        let _ = Posix.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.sys.io_of(code, "")
+            }
+        }
+        break
+    }
+    move peer
+}
+
+pub fn Ingest.receive(mut s: Ingest, mut batch: Vec<Message>, mut budget: Intake, ended: u64 = 0)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, Posix } fails { Error } {
+    for _ in s.peers.len_linear()..512 {
+        if !s.accepting { break }
+        let fd = try {
+            if std.os.macos() { accept_reader(s.listener)? } else { std.sys.Unix.accept(s.listener)? }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { break }
+                if kind is .Other { code } && code == std.os.ECONNABORTED { continue }
+                fail Error { message: "Adapter connection: ${kind.message()}" }
+            }
+        }
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+        }
+        s.peers.push_linear(Peer { fd: move fd, bytes: std.bytes.Bytes.new() })
+    }
+    // Give already queued connections one last accept, including on a
+    // delayed poll, but never extend shutdown for a reconnecting helper.
+    if ended != 0 && now_ms() >= ended + 3000 { s.accepting = false }
+    for _ in 0..s.peers.len_linear() {
+        if budget.full() || budget.read == 0 { break }
+        if s.cursor >= s.peers.len_linear() { s.cursor = 0 }
+        let i = s.cursor
+        if !read_peer(mut s.peers[i], s.id, mut batch, ended, mut budget) {
+            let peer = s.peers.swap_remove(i) catch { NotFound { .. } => continue }
+            peer.close()
+        } else { s.cursor += 1 }
+    }
+}

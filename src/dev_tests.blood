@@ -1,0 +1,11 @@
+namespace testudo
+
+test "dev only loads Testudo settings, prefers the shell and rotates its own log" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("TESTUDO_DATA_DIR", "existing")
+    dev_vars(mut vars, "HOME=/other\nTESTUDO_DATA_DIR=new\nTESTUDO_FRAME_MAX=640\nTESTUDO_LOG_FILE=wrong", "/dev-log")
+    assert vars.get("TESTUDO_DATA_DIR")? == "existing"
+    assert vars.get("TESTUDO_FRAME_MAX")? == "640"
+    assert vars.get("TESTUDO_LOG_FILE")? == "/dev-log"
+    assert !vars.contains("HOME")
+}

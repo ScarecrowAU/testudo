@@ -1,0 +1,208 @@
+namespace testudo
+
+test "login environment ignores shell noise and combines PATH without duplicates" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/bin:/usr/bin")
+        std.sys.Env.Test.set("FOO", "present")
+        let patch = parse_login("noise__TESTUDO_ENV_START__PATH=/brew:/bin\0FOO=changed\0BAR=x=y\0PWD=/old\0MallocStackLogging=0\0__TESTUDO_ENV_END__bye")
+        provide { std.sys.Env.Overlay(move patch) } {
+            assert env("PATH") == "/brew:/bin:/usr/bin"
+            assert env("FOO") == "present" && env("BAR") == "x=y"
+            assert env("PWD") == "" && env("MallocStackLogging") == ""
+        }
+        assert env("PATH") == "/bin:/usr/bin"
+        assert parse_login("broken").is_empty()
+    }
+}
+
+test "select nearest nvm or fnm version, then newest same major" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("NVM_DIR", "/nvm")
+        std.sys.Env.Test.set("FNM_DIR", "/fnm")
+        for name in ["v24.1.0", "v26.9.0", "v26.10.1", "v27.0.0"] {
+            fixture("/nvm", "versions/node/$name/bin/node")?
+        }
+        fixture("/fnm", "node-versions/v26.8.1/installation/bin/node")?
+        fixture("/repo", ".nvmrc", "26.12.1\n")?
+        let notes: Vec<str> = []
+        assert node_path("/repo/sub", "/bin", mut notes) == "/nvm/versions/node/v26.10.1/bin:/bin"
+        fixture("/repo/sub", ".node-version", "v26.8")?
+        assert node_path("/repo/sub", "/bin", mut notes) == "/fnm/node-versions/v26.8.1/installation/bin:/bin"
+        fixture("/repo/sub", ".node-version", "lts/*")?
+        assert node_path("/repo/sub", "/bin", mut notes) == "/bin"
+        assert notes[2].contains("unsupported")
+    }
+}
+
+test "worktree selector keeps the opened subdirectory and skips unavailable roots" {
+    let w = parse_worktrees("/repo/work/two words/apps", """
+        worktree /repo
+        HEAD 012345678
+        branch refs/heads/main
+
+        worktree /repo/work/two words
+        HEAD 1234abcd
+        detached
+
+        worktree /repo/bare
+        bare
+
+        worktree /repo/missing
+        prunable stale
+        """)
+    assert w.items.len() == 2 && w.current == 1
+    assert w.items[1].label == "detached 1234abc"
+    assert w.items[0].label == "main"
+    assert w.folder(0) == "/repo/apps"
+    assert w.folder(1) == "/repo/work/two words/apps"
+    let project = ProjectView { root: w.folder(1), trees: w.clone() }
+    assert project.display_path("/repo") == "~/apps"
+    let rescanned = parse_worktrees("/repo/libs", "worktree /repo\n\nworktree /elsewhere\n\nworktree /repo/work/two words")
+    rescanned.reselect(w)
+    assert rescanned.current == 2 && rescanned.folder(2) == "/repo/work/two words/libs"
+    let explicit = parse_worktrees("/elsewhere", "worktree /repo\n\nworktree /elsewhere\n\nworktree /repo/work/two words")
+    explicit.reselect(w)
+    assert explicit.current == 1
+    provide { std.sys.Host } { assert worktrees("/no/such/repo").items.is_empty() }
+}
+
+test "runner env and tag listing isolate host settings while keeping project variables" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        fixture(dir, "playwright.config.ts")?
+        fixture(dir, "node_modules/.bin/playwright")?
+        fixture(dir, ".testudo/config.json", """
+            {rules:[{args:['--project','chromium'],env:{
+                MY_VALUE:'fixture-env-value',TESTUDO_OTLP_TOKEN:'omitted',TESTUDO_LOG:'debug',TESTUDO_LOG_FILE:'local',MallocStackLogging:0,
+                PATH:'/usr/bin',NODE_OPTIONS:'--trace-warnings',PW_TEST_REPORTER:'unexpected',PWTEST_WATCH:'1'
+            }}]}
+            """)?
+        let s = discover(dir)[0].clone()
+        let a = "/tmp/some path/μ#1"
+        let l = Launch.prepare(s, ["--retries=2"], a)?
+        let server = Ingest.bind("123-4")?
+        defer server.close()
+        l.instrument(s.kind, Settings {}, server, dir, true)?
+        assert l.cmd.args == ["test","-c",s.config.clone(),"--project","chromium","--retries=2"]
+        let vars = l.cmd.env ?? []
+        assert vars.contains("TESTUDO_RUN_ID=123-4") && vars.contains("MY_VALUE=fixture-env-value")
+        assert vars.contains("NODE_OPTIONS=--import file:///tmp/some%20path/%CE%BC%231/preload.mjs --trace-warnings")
+        assert vars.contains("PW_TEST_REPORTER=$a/playwright-reporter.mjs")
+        assert !vars.contains("TESTUDO_OTLP_TOKEN=omitted") && !vars.contains("MallocStackLogging=0")
+        assert !vars.contains("TESTUDO_LOG_FILE=local") && !vars.contains("TESTUDO_LOG=debug")
+        // On macOS the displayed runner path can start with /private/var.
+        let notes = std.text.join(l.notes, " ")
+        assert notes.contains("MY_VALUE") && !notes.contains("fixture-env-value")
+        let cmd = tag_command(s, a)?
+        assert cmd.args == ["test","--list","-c",s.config.clone(),"--project","chromium","--reporter=$a/playwright-tags.mjs"]
+        let listing = cmd.env ?? []
+        assert !listing.contains("PW_TEST_REPORTER=unexpected") && !listing.contains("PWTEST_WATCH=1")
+        assert !listing.contains("TESTUDO_OTLP_TOKEN=omitted") && !listing.contains("TESTUDO_LOG_FILE=local")
+    }
+}
+
+test "tag listing accepts split UTF-8, bounds the payload and ignores false markers inside long lines" {
+    let tags = TagListing {}
+    let bytes = std.bytes.Bytes.new()
+    for b in std.bytes.of_str("banner\nTESTUDO_TAGS=[\"@Café\",\"@slow\"]\r\n") {
+        bytes.push_byte(b)
+        tags.consume(mut bytes, false)
+    }
+    assert tags.result()? == ["@Café", "@slow"]
+    bytes.push_str("TESTUDO_TAGS=")
+    for _ in 0..1025 { bytes.push_bytes([0u8; 1024]) }
+    tags.consume(mut bytes, false)
+    assert bytes.is_empty() && (try tags.result()).is_err()
+    bytes.push_str("TESTUDO_TAGS=[]\n")
+    tags.consume(mut bytes, false)
+    assert (try tags.result()).is_err()
+    bytes.push_str("TESTUDO_TAGS=[]")
+    tags.consume(mut bytes, true)
+    assert tags.result()?.is_empty()
+}
+
+test "tag discovery drains verbose project output around a small reporter payload" {
+    provide { std.sys.Host, Posix, SQLite } {
+        let h = Helpers.new()
+        defer h.close()
+        let d = Desktop {}
+        d.project.replace("/app", [Suite { dir: "/app", root: "/app", label: "a", id: "a", kind: "playwright" }])
+        d.project.drafts[0].loading = true
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", """
+            dd if=/dev/zero bs=65536 count=145 2>/dev/null
+            printf 'TESTUDO_TAGS=["@ignore"]\\nTESTUDO_TAGS=["@smoke"]\\n'
+            dd if=/dev/zero bs=65536 count=145 >&2 2>/dev/null
+            """]
+        h.items.push_linear(Helper { process: Process.spawn(cmd)?, task: .Tags { revision: d.project.revision, index: 0 } })
+        let deadline = now_ms() + 15000
+        while !h.items.is_empty_linear() && now_ms() < deadline {
+            let _ = h.advance(mut d)?
+            process_poll_interval(1)
+        }
+        assert !d.project.drafts[0].loading && d.project.drafts[0].problem.is_empty()
+        assert d.project.drafts[0].tags == ["@smoke"]
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        d.project.drafts[0].raw = "--workers=2"
+        d.project.suites[0].problem = "changed suite configuration"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TESTUDO_ADAPTERS_DIR", tmp.path())
+            d.handle(.Configure(0), store, mut runs, mut h)?
+        }
+        assert d.project.drafts[0].problem == "changed suite configuration"
+        assert d.project.drafts[0].raw == "--workers=2"
+    }
+}
+
+test "Vitest reporter injection respects overrides and preserves the subcommand" {
+    let suite = Suite { dir: "/a", root: "/a", label: "a", config: "/a/vitest.config.ts", id: "vitest.config.ts", kind: "vitest" }
+    assert runner_args(suite, [], "/adapters") == ["run", "--config=/a/vitest.config.ts", "--reporter=default", "--reporter=/adapters/vitest-reporter.mjs", "--includeTaskLocation"]
+    assert runner_args(suite, ["watch", "--config=other.ts", "--includeTaskLocation=false"], "/a") ==
+        ["watch", "--reporter=default", "--reporter=/a/vitest-reporter.mjs", "--config=other.ts", "--includeTaskLocation=false"]
+    suite.config = "/a/vitest.workspace.ts"
+    assert runner_args(suite, [], "/a") == ["run", "--reporter=default", "--reporter=/a/vitest-reporter.mjs", "--includeTaskLocation"]
+    assert runner_args(suite, ["--workspace", "other.ts"], "/a") ==
+        ["run", "--reporter=default", "--reporter=/a/vitest-reporter.mjs", "--includeTaskLocation", "--workspace", "other.ts"]
+}
+
+test "Vitest commands precede project defaults, filters and runner separators" {
+    let suite = Suite { dir: "/a", root: "/a", label: "a", id: "a", kind: "vitest" }
+    for command in ["run", "watch", "dev", "related", "bench"] {
+        let args = merge_args("vitest", ["--retry=2", "--", "project"], [command.clone(), "cart", "--", "tail"])?
+        assert args == [command.clone(), "--retry=2", "cart", "--", "project", "tail"]
+        assert runner_args(suite, args, "/a")[0] == command
+    }
+    assert merge_args("vitest", ["watch", "--retry=2"], ["run", "--retry=0"])? == ["run", "--retry=0"]
+    assert merge_args("vitest", ["watch", "--retry=2"], ["--project", "run"])? == ["watch", "--retry=2", "--project", "run"]
+    assert merge_args("vitest", ["--project", "watch"], ["--", "related"])? == ["--project", "watch", "--", "related"]
+    assert merge_args("playwright", ["--retries=2"], ["watch"])? == ["--retries=2", "watch"]
+}
+
+test "Vitest can load a portable install whose path contains URL delimiters" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = join(tmp.path(), "Testudo #1?/adapters")
+        let scratch = join(tmp.path(), "private")
+        mkdir(scratch)?
+        for file in ["vitest-reporter.mjs", "transport.mjs", "storybook.mjs", "storybook-setup.mjs", "preload.mjs", "notes.txt"] {
+            fixture(dir, file, file)?
+        }
+        assert run_adapters("playwright", dir, scratch)? == dir
+        assert run_adapters("vitest", "/my apps/adapters", scratch)? == "/my apps/adapters"
+        assert std.sys.Fs.list(scratch)?.is_empty()
+        let copy = run_adapters("vitest", dir, scratch)?
+        assert under(scratch, copy) && !copy.contains("#") && !copy.contains("?")
+        for file in ["vitest-reporter.mjs", "transport.mjs", "storybook.mjs", "storybook-setup.mjs", "preload.mjs"] {
+            assert read_text(join(copy, file))? == file
+        }
+        assert !exists(join(copy, "notes.txt"))
+    }
+}
