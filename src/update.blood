@@ -248,6 +248,24 @@ priv fn build_checkout(dir: str, sha: str) -> Bundle needs { std.sys.Host } fail
 
 pub struct Install { bin: str, adapters: str }
 
+priv const UPDATE_DIR: str = ".testudo-update"
+
+// Probe both layouts without Install.at's write test or a dependency on
+// preload.mjs being present during replacement. Only confirmed absence is safe.
+priv fn update_pending(exe: str) -> bool needs { std.sys.Fs } {
+    let .Ok(bin) = try std.path.parent(exe) else { return true }
+    for dir in [join(bin, "adapters"), join(bin, "../lib/testudo/adapters"), bin.clone()] {
+        let _ = std.sys.Fs.lstat(join(dir, UPDATE_DIR)) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { continue }
+                return true
+            }
+        }
+        return true
+    }
+    false
+}
+
 pub fn Install.at(bin: str) -> Install needs { std.sys.Fs } fails { Error } {
     if exists(join(bin, "../../package.blood")) || exists(join(bin, "../package.blood")) {
         fail Error { message: "This is a development build. Update its checkout instead." }
@@ -276,7 +294,7 @@ pub fn Install.detect() -> Install needs { std.sys.Fs, std.sys.Process } fails {
 priv struct Replacement { path: str, staged: str, original: str }
 
 priv fn update_dir(parent: str) -> str needs { std.sys.Fs } fails { Error } {
-    let dir = join(parent, ".testudo-update")
+    let dir = join(parent, UPDATE_DIR)
     std.sys.Fs.create_dir_mode(dir, 448) catch {
         e => {
             if e.kind is .Exists {

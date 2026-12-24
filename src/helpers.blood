@@ -38,6 +38,16 @@ pub fn Updates.probe(mut u: Updates, path: str, time: u64) -> bool needs { std.s
     if time < u.next_probe || u.installing { return false }
     u.next_probe = time + 1000
     let stamp = build_stamp(path)
+    // The CLI can pause between renames or leave backups after a failed
+    // rollback. Withdraw an earlier offer and sample afresh after cleanup.
+    if (u.ready || stamp != u.observed) && update_pending(path) {
+        u.candidate = .None
+        if !u.ready { return false }
+        u.ready = false
+        u.observed = u.running
+        u.status = ""
+        return true
+    }
     // A linker may remove, truncate or rewrite the output before publishing it.
     if stamp.is_none() || stamp == u.observed { u.candidate = .None; return false }
     if u.running.is_none() { u.running = stamp; u.observed = stamp; return false }
@@ -184,6 +194,11 @@ priv fn complete_helper(item: Helper, mut d: Desktop) needs { std.sys.Fs } fails
             if rev != d.prefs.updates.generation { return }
             d.prefs.updates.installing = false
             if !success { d.prefs.updates.status = error.clone(); fail Error { message: error } }
+            d.prefs.updates.available = .None
+            if update_pending(d.exe) {
+                d.prefs.updates.status = "Update cleanup is incomplete. Restart is unavailable."
+                return
+            }
             d.prefs.updates.ready = true
             d.prefs.updates.observed = build_stamp(d.exe)
             d.prefs.updates.candidate = .None

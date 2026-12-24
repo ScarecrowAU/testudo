@@ -1,5 +1,53 @@
 namespace testudo
 
+test "restart waits for binary and adapter cleanup and rechecks an already visible offer" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let bin = tmp.join("bin")?
+        mkdir(bin)?
+        let path = join(bin, "testudo")
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        for adapters in [join(bin, "adapters"), tmp.join("lib/testudo/adapters")?] {
+            mkdir(adapters)?
+            let _ = std.sys.Fs.copy_file("/usr/bin/true", path)?
+            let d = Desktop { exe: path.clone() }
+            d.prefs.updates.watch(path)
+            let binaries = update_dir(bin)?
+            let scripts = update_dir(adapters)?
+            let replacement = join(bin, "new")
+            let _ = std.sys.Fs.copy_file(path, replacement)?
+            std.sys.Fs.rename(replacement, path)?
+            for time in [0u64, 1000, 2000] {
+                let _ = d.prefs.updates.probe(path, time)
+                assert !d.prefs.updates.ready
+            }
+            remove_dir(binaries)?
+            for time in [3000u64, 4000] {
+                let _ = d.prefs.updates.probe(path, time)
+                assert !d.prefs.updates.ready
+            }
+            remove_dir(scripts)?
+            assert !d.prefs.updates.probe(path, 5000)
+            assert d.prefs.updates.probe(path, 6000) && d.prefs.updates.ready
+            let _ = update_dir(adapters)?
+            assert (try d.preferences(.Restart, store, runs, mut helpers)).is_err() && !d.quit
+            remove_dir(scripts)?
+            let _ = update_dir(bin)?
+            assert (try d.preferences(.Restart, store, runs, mut helpers)).is_err() && !d.quit
+            let _ = d.prefs.updates.probe(path, 7000)
+            assert !d.prefs.updates.ready
+            remove_dir(binaries)?
+            remove_file(path)?
+        }
+    }
+}
+
 test "external builds prompt once per replacement and restart only the observed build when idle" {
     provide { std.sys.Host, SQLite, Posix } {
         let tmp = std.r#test.TempDir.new()?
@@ -193,6 +241,7 @@ test "a late update failure restores replaced files and removes newly installed 
             assert e.message.contains("Could not restore ${dest.bin}/testudo-cli") && e.message.contains("Previous files kept")
         }
         let backup = tmp.join("bin/.testudo-update/testudo-cli")?
+        assert update_pending(tmp.join("bin/testudo")?)
         assert read_text(tmp.join("bin/testudo")?)? == "old bin/testudo"
         assert read_text(backup)? == "old bin/testudo-cli"
         assert (try dest.replace(bundle)).is_err()
