@@ -70,17 +70,18 @@ test "short output lines share a budget across jobs and streams, and only stoppi
     }
 }
 
-priv fn recorded_suite(mut runs: Runs, s: Store, suite: Suite, args: Vec<str>, selected: str = "") -> Model
+priv fn recorded_suite(mut runs: Runs, s: Store, suite: Suite, args: Vec<str>, selected: str = "",
+    expected_code: u8 = 0, failed_only: bool = false) -> Model
     needs { std.sys.Host, SQLite, Posix } fails { Error } {
     let id = runs.start(suite, args, Settings {}, selected)?
-    let recorder = Recorder { policy: Retention {} }
+    let recorder = Recorder { policy: Retention { failed_only } }
     let deadline = now_ms() + 20000
     while !runs.jobs.is_empty_linear() {
         if now_ms() > deadline { fail Error { message: "${suite.kind} timed out" } }
         let completed = runs.advance()?
         recorder.save(s, runs.batch)?
         for done in completed {
-            if done.code != 0 {
+            if done.code != expected_code {
                 for event in s.events(id)? {
                     let line = text(json(event[1])?, "line")
                     if !line.is_empty() { warn(line) }
@@ -229,6 +230,64 @@ test "Vitest browser reruns select one case despite source maps and overlapping 
             let .Some(i) = rerun.test_no(chosen) else { fail Error { message: "Missing browser test" } }
             assert rerun.counts().passed == 1 && rerun.tests[i].status == "passed"
             assert rerun.tests.len() == 2 && rerun.counts().skipped == 1
+        }
+    }
+}
+
+test "mixed Vitest reruns keep shared recordings when browser setup also fails" {
+    // A watch cycle can fail before the reporter sends a new module verdict.
+    let watch = Model { runner: "vitest" }
+    model_event(mut watch, 1.0, r#"{"type":"runBegin"}"#)?
+    model_event(mut watch, 2.0, r#"{"type":"pageOpened","pageId":"first"}"#)?
+    model_event(mut watch, 2.1, r#"{"type":"pageOpened","pageId":"node","vitestWorker":true}"#)?
+    model_event(mut watch, 3.0, r#"{"type":"pageClosed","pageId":"first"}"#)?
+    model_event(mut watch, 3.1, r#"{"type":"pageClosed","pageId":"node"}"#)?
+    model_event(mut watch, 4.0, r#"{"type":"runEnd","status":"failed","nodeOnlyFailure":true}"#)?
+    model_event(mut watch, 5.0, r#"{"type":"runBegin"}"#)?
+    model_event(mut watch, 6.0, r#"{"type":"pageOpened","pageId":"second"}"#)?
+    model_event(mut watch, 7.0, r#"{"type":"processExited","code":1}"#)?
+    assert watch.status == "failed"
+    assert watch.page_status(watch.pages[0]) == "passed"
+    assert watch.page_status(watch.pages[1]) == "failed"
+    assert watch.page_status(watch.pages[2]) == "failed"
+
+    provide { std.sys.Host, SQLite, Posix } {
+        let .Some(modules) = std.sys.Env.var("TESTUDO_BROWSER_MODULES") else { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.symlink(std.sys.Fs.resolve(modules)?, join(dir, "node_modules"))?
+        fixture(dir, "package.json", r#"{"type":"module","private":true}"#)?
+        fixture(dir, "vitest.config.mjs", """
+            import { playwright } from '@vitest/browser-playwright'
+            export default {test:{projects:[
+              {test:{name:'server', include:['server.test.js']}},
+              {test:{name:'client', include:['client.test.js'], setupFiles:['./setup.js'], browser:{
+                enabled:true, headless:true, provider:playwright(), instances:[{browser:'chromium'}]
+              }}}
+            ]}}
+            """)?
+        fixture(dir, "server.test.js", "import {test} from 'vitest'; test('api', () => { throw Error('server') })")?
+        fixture(dir, "client.test.js", "import {test} from 'vitest'; test('client', () => {})")?
+        let patch = std.sys.EnvPatch.new().set("TESTUDO_ADAPTERS_DIR", std.sys.Fs.resolve("adapters/js")?)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let store = Store.open(dir)?
+            defer store.close()
+            let runs = Runs.new(dir)
+            defer runs.close()
+            let suite = discover(dir)[0]
+            for broken in [false, true] {
+                let setup = "document.body.textContent = 'setup'; await new Promise(r => setTimeout(r, 250));"
+                if broken { setup.push("throw Error('browser setup')") }
+                fixture(dir, "setup.js", setup)?
+                let m = recorded_suite(mut runs, store, suite, [], "", 1, true)?
+                assert m.status == "failed" && m.counts().failed == 1
+                assert m.counts().passed == (if broken { 0 } else { 1 })
+                let pages = store.pages(m.id)?
+                assert pages.len() == 1 && row_count(pages[0], 5) > 0
+                assert (m.page_status(m.pages[0]) == "failed") == broken
+                assert exists(frame_path(dir, m.id, pages[0][0])) == broken
+            }
         }
     }
 }

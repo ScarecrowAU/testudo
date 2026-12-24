@@ -169,7 +169,7 @@ If another process is writing to the database, Testudo keeps showing live output
 | `TESTUDO_CONFIG_DIR` | `~/.config/testudo` | Where settings live. |
 | `TESTUDO_KEEP_RUNS` | 200 | Delete whole runs beyond the newest N. |
 | `TESTUDO_MAX_FRAMES_MB` | 5120 | Cap on recorded frames. The oldest runs lose their frames first and keep their results. |
-| `TESTUDO_KEEP_FRAMES` | `all` | `failed` keeps failed attempts even when a retry passes. Shared browser recordings stay available if they covered a failure. Stories with `compareToPrevious` keep their final passing PNG as a baseline until frame or run pruning. |
+| `TESTUDO_KEEP_FRAMES` | `all` | `failed` keeps failed attempts even when a retry passes. In mixed Vitest runs, shared browser recordings are kept unless Vitest confirms that browser mode passed and only Node tests failed. Pages opened directly by failing Node workers are kept. Stories with `compareToPrevious` keep their final passing PNG as a baseline until frame or run pruning. |
 
 To apply retention immediately, run `testudo-cli prune [--keep N] [--max-frames-mb N]`. Omitted limits use the settings above. **This deletes data without prompting.** `--keep 0` deletes all finished runs. `--max-frames-mb 0` removes their recordings, including Storybook baselines. Active runs are always skipped.
 

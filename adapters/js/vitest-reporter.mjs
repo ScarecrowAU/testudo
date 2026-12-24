@@ -43,6 +43,26 @@ function details(testCase) {
   };
 }
 
+// Setup, collection and teardown can fail without a failed test case. Check
+// the complete module results before declaring shared browser footage safe
+// to discard. Vitest's ok() alone also accepts unfinished modules.
+function onlyNodeFailures(modules) {
+  let failed = false;
+  let browserPassed = false;
+  for (const mod of modules) {
+    const browser = mod.project.config.browser?.enabled;
+    if (!mod.ok()) {
+      if (browser !== false) return false;
+      failed = true;
+    } else {
+      const state = mod.state();
+      if ((state !== 'passed' && state !== 'skipped') || mod.errors().length) return false;
+      if (browser && state === 'passed') browserPassed = true;
+    }
+  }
+  return failed && browserPassed;
+}
+
 export default class TestudoVitestReporter {
   constructor() {
     this.t = connect({ role: 'reporter', runner: 'vitest' });
@@ -69,6 +89,7 @@ export default class TestudoVitestReporter {
       for (const spec of specifications)
         if (spec.project.config.browser?.enabled) spec.testLines = undefined;
     }
+    this.expectedModules = specifications.length;
     this.queued.clear(); // watch mode: each run starts fresh
     this.begun.clear();
     this.visual?.reset();
@@ -121,12 +142,15 @@ export default class TestudoVitestReporter {
     });
   }
 
-  async onTestRunEnd(_modules, _errors, reason) {
-    if ((reason === 'passed' || reason === 'failed') && this.visual?.unmatched()) {
+  async onTestRunEnd(modules, errors, reason) {
+    const unmatched = (reason === 'passed' || reason === 'failed') && this.visual?.unmatched();
+    if (unmatched) {
       reason = 'failed';
       process.exitCode = 1;
     }
-    this.t.send({ type: 'runEnd', status: reason });
+    const nodeOnlyFailure = reason === 'failed' && !unmatched && !errors.length &&
+      modules.length === this.expectedModules && onlyNodeFailures(modules);
+    this.t.send({ type: 'runEnd', status: reason, nodeOnlyFailure: nodeOnlyFailure || undefined });
     // Flush, don't close: in watch mode another run follows on the same connection.
     await this.t.flush();
   }

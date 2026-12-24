@@ -414,12 +414,14 @@ test "shared pages preserve failed browser attempts even when Vitest reports onl
         let s = Store.open(tmp.path())?
         defer s.close()
         let recorder = Recorder { policy: Retention { failed_only: true } }
-        for id in ["retry", "flaky", "node", "passing"] {
+        for id in ["retry", "flaky", "node", "node-browser", "passing"] {
             let batch = sample_recording(id, 100.0, "passed")?
             batch[0] = Message.event(id, 100.0, r#"{"type":"runStarted","runner":"vitest","label":"shop","cwd":"/app"}"#)?
-            let web = id != "node"
+            let web = id != "node" && id != "node-browser"
             batch[2] = Message.event(id, 102.0, "{\"type\":\"testBegin\",\"testId\":\"t\",\"title\":\"buy\",\"browserMode\":$web}")?
-            batch[3] = Message.event(id, 103.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
+            batch[3] = if id == "node-browser" {
+                Message.event(id, 103.0, r#"{"type":"pageOpened","pageId":"p","vitestWorker":true}"#)?
+            } else { Message.event(id, 103.0, r#"{"type":"pageOpened","pageId":"p"}"#)? }
             if id == "retry" {
                 batch.insert(5, Message.event(id, 104.1, r#"{"type":"testEnd","testId":"t","status":"failed"}"#)?)?
                 batch.insert(6, Message.event(id, 104.2, batch[2].raw)?)?
@@ -428,7 +430,7 @@ test "shared pages preserve failed browser attempts even when Vitest reports onl
             }
             recorder.save(s, batch)?
             assert s.run(id)?.status == "passed" && s.run(id)?.passed == 1
-            let keep = id == "retry" || id == "flaky"
+            let keep = id == "retry" || id == "flaky" || id == "node-browser"
             let replay = Replay.load(s, id)?
             assert (replay.full.page_status(replay.full.pages[0]) == "failed") == keep
             assert exists(frame_path(s.data, id, "p")) == keep
@@ -443,13 +445,23 @@ test "failed-only retention separates Node failures from browser and unattribute
         let s = Store.open(tmp.path())?
         defer s.close()
         let r = Recorder { policy: Retention { failed_only: true } }
-        for id in ["node", "setup", "browser"] {
+        for id in ["node", "setup", "browser", "mixed-setup", "unknown"] {
             let batch = sample_recording(id, 100.0, "failed")?
             batch[0] = Message.event(id, 100.0, r#"{"type":"runStarted","runner":"vitest","label":"shop","cwd":"/app"}"#)?
             batch[2] = Message.event(id, 102.0, r#"{"type":"testBegin","testId":"t","title":"buy","browserMode":true}"#)?
             batch[3] = Message.event(id, 103.0, r#"{"type":"pageOpened","pageId":"p"}"#)?
-            if id != "browser" { batch[6] = Message.event(id, 106.0, r#"{"type":"testEnd","testId":"t","status":"passed"}"#)? }
-            if id != "setup" {
+            if id == "mixed-setup" {
+                // Browser setup failed before Vitest could announce a test.
+                batch[2] = Message.event(id, 102.0, r#"{"type":"testBegin","testId":"t","title":"api","browserMode":false}"#)?
+            } else if id != "browser" {
+                batch[6] = Message.event(id, 106.0, r#"{"type":"testEnd","testId":"t","status":"passed"}"#)?
+            }
+            // A passing browser test cannot rule out another module failing
+            // during collection or teardown. Only the reporter can confirm it.
+            if id == "node" {
+                batch[7] = Message.event(id, 107.0, r#"{"type":"runEnd","status":"failed","nodeOnlyFailure":true}"#)?
+            }
+            if id != "setup" && id != "mixed-setup" {
                 batch.insert(7, Message.event(id, 106.1, r#"{"type":"testBegin","testId":"n","title":"api","browserMode":false}"#)?)?
                 batch.insert(8, Message.event(id, 106.2, r#"{"type":"testEnd","testId":"n","status":"failed"}"#)?)?
             }

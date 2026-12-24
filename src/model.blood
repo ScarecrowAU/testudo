@@ -68,6 +68,7 @@ pub struct Page {
     priv cycle_status: str = ""
     priv past_test: Option<u64> = .None
     priv shared_failure: bool = false
+    priv vitest_worker: bool = false
     browser: str = ""
     opened: f64
     closed: f64 = 0.0
@@ -102,6 +103,7 @@ pub struct Model {
     priv test_index: Map<str, u64> = Map.new()
     priv page_index: Map<str, u64> = Map.new()
     priv past_tests: Vec<Case> = []
+    priv node_only_failure: bool = false
     priv next_seq: u64 = 0
 }
 
@@ -114,12 +116,11 @@ pub fn Model.page_no(m: Model, id: str) -> Option<u64> { m.page_index.lookup(id)
 // of pages, without retaining the old cycle's terminal previews or test list.
 priv fn Model.archive_cycle(mut m: Model) {
     let saved: Map<str, u64> = Map.new()
-    let shared = m.shared_status()
     for p in mut m.pages {
         if !p.cycle_status.is_empty() { continue }
         // Vitest can reuse an open, unassociated browser for the next edit.
         if p.test_id.is_empty() && p.closed == 0.0 { continue }
-        p.cycle_status = if p.test_id.is_empty() { shared.clone() } else { m.status.clone() }
+        p.cycle_status = p.run_status(m.status, m.node_only_failure)
         let id = p.test_id.clone()
         let .Some(j) = m.test_index.lookup(id) else { continue }
         if !saved.contains(id) {
@@ -136,8 +137,9 @@ priv fn Model.archive_cycle(mut m: Model) {
 
 // A shared recording may span a failed visual check, a passing retry and
 // several watch cycles. No single test ID identifies the frames to keep.
-priv fn Model.mark_shared_failure(mut m: Model, since: f64 = 0.0) {
+priv fn Model.mark_shared_failure(mut m: Model, since: f64 = 0.0, node_only: bool = false) {
     for p in mut m.pages {
+        if node_only && !p.vitest_worker { continue }
         if p.test_id.is_empty() && p.cycle_status.is_empty() && (p.closed == 0.0 || p.closed >= since) {
             p.shared_failure = true
         }
@@ -177,15 +179,12 @@ pub fn Page.url_at(p: Page, at: f64) -> str {
     p.url.clone()
 }
 
-// A Node failure can fail a mixed workspace without failing its browser
-// tests. Keep the run verdict for unattributed failures (e.g. setup errors).
-priv fn Model.shared_status(m: Model) -> str {
-    if failed(m.status) {
-        for t in m.tests {
-            if failed(t.status) && t.browser_mode is .Some(false) { return "passed" }
-        }
-    }
-    m.status.clone()
+// Only the Vitest reporter sees module failures outside individual tests.
+// Its Node-only verdict exempts the shared browser-mode pages, but a Node
+// worker can also launch Playwright directly. Keep those on failure.
+priv fn Page.run_status(p: Page, status: str, node_only: bool) -> str {
+    if node_only && failed(status) && p.test_id.is_empty() && !p.vitest_worker { "passed" }
+    else { status.clone() }
 }
 
 pub fn Model.page_status(m: Model, p: Page) -> str {
@@ -193,7 +192,7 @@ pub fn Model.page_status(m: Model, p: Page) -> str {
     if m.page_case(p) is .Some(t) { return t.status_for(p) }
     if p.shared_failure { return "failed" }
     if !p.cycle_status.is_empty() { return p.cycle_status.clone() }
-    if m.end > 0.0 { return m.shared_status() }
+    if m.end > 0.0 { return p.run_status(m.status, m.node_only_failure) }
     "closed"
 }
 
@@ -337,6 +336,7 @@ pub fn Model.apply(mut m: Model, event: Message) {
             m.page_index.insert(page.clone(), m.pages.len())
             m.pages.push(Page {
                 id: page, test_id, attempt, opened: at
+                vitest_worker: flag(event.obj, "vitestWorker")
                 browser: text(event.obj, "browser"), url: text(event.obj, "url")
             })
         } else if m.page_no(page) is .Some(i) { apply_page(mut m.pages[i], event, kind, seq) }
@@ -357,12 +357,11 @@ pub fn Model.apply(mut m: Model, event: Message) {
         }
         if m.test_no(id) is .Some(i) {
             apply_case(mut m.tests[i], event, kind, seq)
-            // Older adapters omit browserMode. Preserve potentially relevant
-            // footage, excluding known Node tests in a mixed workspace.
-            if kind == "testEnd" && m.tests[i].browser_mode != .Some(false) &&
-                (failed(m.tests[i].status) || flag(event.obj, "flaky")) {
+            // Older adapters omit browserMode. Preserve potentially relevant footage.
+            if kind == "testEnd" && (failed(m.tests[i].status) || flag(event.obj, "flaky")) {
                 let start = m.tests[i].start
-                m.mark_shared_failure(start)
+                let node = m.tests[i].browser_mode == .Some(false)
+                m.mark_shared_failure(start, node)
             }
         }
         return
@@ -381,12 +380,14 @@ pub fn Model.apply(mut m: Model, event: Message) {
         "runBegin" => {
             if m.status != "running" { m.archive_cycle() }
             m.status = "running"
+            m.node_only_failure = false
             m.cycle = seq
             m.total = uint(event.obj, "totalTests")
         }
         "runEnd" => {
             m.status = text(event.obj, "status", "failed")
-            if failed(m.shared_status()) { m.mark_shared_failure() }
+            m.node_only_failure = m.status == "failed" && flag(event.obj, "nodeOnlyFailure")
+            if failed(m.status) { m.mark_shared_failure(0.0, m.node_only_failure) }
         }
         "processExited" => {
             m.status = final_status(m.status, event.obj)

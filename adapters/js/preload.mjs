@@ -174,6 +174,9 @@ function instrumentPage(page, browserName) {
     type: 'pageOpened',
     pageId,
     testId: test?.testId,
+    // A Vitest Node worker can launch Playwright itself. Its pages are
+    // separate from the browser-mode provider in the coordinator.
+    vitestWorker: process.env.VITEST_WORKER_ID !== undefined || undefined,
     retry: test?.retry,
     workerIndex: test?.workerIndex ?? numberOrUndefined(process.env.TEST_WORKER_INDEX),
     browser: browserName,
