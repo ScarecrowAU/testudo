@@ -1,5 +1,5 @@
 #!/bin/sh
-# Blood 0.0.19's Linux UI emits optional .deplibs records using GNU inline
+# Blood's Linux UI emits optional .deplibs records using GNU inline
 # assembly. External Blood packages cannot use inline assembly. Select the
 # portable (no autolinking) branch and link the libraries in package.blood.
 # Installed in the build-local toolchain prefix beside include/ and lib/.
@@ -10,6 +10,10 @@ for arg do
     case "$arg" in
         */linux/*_linux.c)
             set -- -I"$prefix/include" -U__ELF__ "$@"
+            case "$arg" in
+                */linux/shell_linux.c)
+                    set -- -I"${arg%/*}" -include x11-cursor.h "$@" ;;
+            esac
             break
             ;;
         -fuse-ld=*|--ld-path=*) linker=$arg ;;

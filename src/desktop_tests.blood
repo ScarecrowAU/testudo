@@ -224,7 +224,7 @@ test "same-root scans and invalid paths preserve a run; project switches cancel 
                 recorder.save(store, runs.batch)?
                 d.receive(store, runs.batch)
                 runs.batch.clear()
-                std.sys.Clock.sleep(std.time.millis(5))
+                process_poll_interval(5)
             }
             assert store.run(id)?.status == "interrupted" && d.live.len() == 1 && d.model().status == "passed"
         }
@@ -255,6 +255,40 @@ priv fn hit(mut scene: ui.Scene<Action>, mut d: Desktop, id: ui.Id) fails { Erro
     let y = r.y + r.h * 0.5
     scene.input_with(mut d, .Down { x, y }, test_draw, test_action)
     scene.input_with(mut d, .Up { x, y }, test_draw, test_action)
+}
+
+priv fn hover(mut scene: ui.Scene<Action>, mut d: Desktop, id: ui.Id) -> ui.PointerCursor fails { Error } {
+    let .Some(r) = scene.rect_of(id) else { fail Error { message: "Missing hover target ${id.bits}" } }
+    scene.input_with(mut d, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, test_draw, test_action)
+    pointer_cursor(scene)
+}
+
+test "cursor follows hover independently of focus and planned suites stay compact and inert" {
+    let d = Desktop {}
+    let planned = Suite { label: "Shop · Go", kind: "go", id: "go.mod", dir: "/app", root: "/app", problem: "Go test runner support is planned" }
+    let broken = Suite { label: "Shop · Vitest", kind: "vitest", id: "vitest", dir: "/app", root: "/app", problem: "Missing Vitest" }
+    d.project.replace("/app", [move planned, move broken])
+    let scene = ui.Scene.open<Action>(1024, 1320.0, 840.0)
+    paint(mut scene, mut d)
+    let bar = ui.key("main").child("bar")
+    let field = bar.child("project")
+    let suites = ui.key("main").child("body").child("sidebar").child("suites")
+    let go = suites.child("list").child("go.mod")
+    let vitest = suites.child("list").child("vitest")
+    assert scene.rect_of(suites.child("head").child("all")).is_none()
+    assert scene.rect_of(go) is .Some(a) && a.h == 33.0
+    assert scene.rect_of(vitest) is .Some(b) && b.h > 33.0
+    assert hover(mut scene, mut d, field)? == .Text
+    hit(mut scene, mut d, field)?
+    assert hover(mut scene, mut d, bar.child("scan"))? == .Pointer
+    assert hover(mut scene, mut d, bar.child("tortoise"))? == .Default
+    assert hover(mut scene, mut d, field)? == .Text
+    assert hover(mut scene, mut d, go.child("name"))? == .Default
+    hit(mut scene, mut d, go)?
+    d.project.enqueue_all("all")
+    assert d.actions.is_empty() && d.project.queue.is_empty()
+    hit(mut scene, mut d, vitest.child("suite").child("config"))?
+    assert d.actions.len() == 1 && d.actions[0] is .Configure(1)
 }
 
 test "pointer clicks select a suite, edit its argv, enqueue and switch panes through the desktop controls" {
@@ -952,7 +986,7 @@ test "unavailable history keeps live runs, browser previews and storage settings
                 let _ = runs.advance()?
                 d.receive(store, runs.batch)
                 runs.batch.clear()
-                std.sys.Clock.sleep(std.time.millis(3))
+                process_poll_interval(3)
             }
             assert d.model().status == "passed" && d.model().lines[0].value == "live output"
             paint(mut scene, mut d)

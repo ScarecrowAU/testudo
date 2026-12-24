@@ -13,7 +13,7 @@ priv fn watched_files(dir: str, mut paths: Vec<str>) needs { std.sys.Fs } {
 
 priv fn dev_snapshot() -> Vec<str> needs { std.sys.Fs } {
     let paths: Vec<str> = ["package.blood", "package.lock", "scripts/blood", "scripts/blood-cc",
-        "scripts/linux-toolchain", "scripts/build", "dev/.env"]
+        "scripts/linux-toolchain", "native/x11-cursor.h", "scripts/build", "dev/.env"]
     watched_files("src", mut paths)
     paths.sort()
     let result: Vec<str> = []

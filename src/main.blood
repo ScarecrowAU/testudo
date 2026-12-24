@@ -168,6 +168,7 @@ priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, queue: Storage
         if !runner.next(mut d, shell, draw, on_action) { break }
         if runner.take_slot(0) is .Some(slot) {
             defer runner.restore_slot(0, move slot)
+            if !capture { let _ = slot.sh.set_cursor(pointer_cursor(slot.session.scene)) }
             if visible_tests(mut d, slot.session.scene) { dirty = true }
             if reveal_trace(mut d, mut slot.session.scene) { dirty = true }
             if clamp_scroll(mut slot.session.scene) { dirty = true }

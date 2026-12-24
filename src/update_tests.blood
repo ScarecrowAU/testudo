@@ -210,7 +210,7 @@ test "closing the desktop lets an install helper finish cleanup on interrupt" {
             let deadline = now_ms() + 6000
             while h.items[0].process.stdout.is_empty() && now_ms() < deadline {
                 assert !h.items[0].process.advance()?
-                std.sys.Clock.sleep(std.time.millis(5))
+                process_poll_interval(5)
             }
             assert h.items[0].process.stdout.to_str()? == "ready\n"
         }
@@ -231,12 +231,12 @@ test "a slow installation survives the desktop shutdown deadline and completes i
             defer helper.close(1000000)
             while helper.process.stdout.is_empty() && now_ms() < deadline {
                 assert !helper.process.advance()?
-                std.sys.Clock.sleep(std.time.millis(5))
+                process_poll_interval(5)
             }
             assert helper.process.stdout.to_str()? == "ready\n"
         }
         let file = tmp.join("finished")?
-        while !exists(file) && now_ms() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
+        while !exists(file) && now_ms() < deadline { process_poll_interval(10) }
         assert read_text(file)? == "restored\n"
     }
 }

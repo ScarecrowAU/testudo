@@ -35,6 +35,7 @@ jobs:
           filters: |
             code:
               - "src/**"
+              - "native/**"
               - "adapters/**"
               - "examples/acme-shop/**"
               - "examples/storybook-demo/**"

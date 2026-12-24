@@ -1,5 +1,14 @@
 namespace testudo
 
+priv fn pointer_cursor(scene: ui.Scene<Action>) -> ui.PointerCursor {
+    let id = scene.hovered()
+    if id.is_none() { return .Default }
+    let .Some(hit) = scene.control(id) else { return .Default }
+    if hit.target.action == ui.engine.Action.Field.to_u32() { return .Text }
+    if hit.target.action == ui.engine.Action.Press.to_u32() { return .Pointer }
+    .Default
+}
+
 // A filter, a collapsed run or a backwards seek can shorten any scroll
 // view. Blood retains the old offset until the next wheel event, even if
 // that leaves all the remaining content above the viewport.

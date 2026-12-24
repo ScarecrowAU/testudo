@@ -17,6 +17,8 @@ pub struct Suite {
     install: str = ""
 }
 
+pub fn Suite.planned(s: Suite) -> bool { s.kind == "go" }
+
 pub fn Suite.matches(s: Suite, filter: str) -> bool {
     let f = std.text.lower(filter)
     f == "all" || f == s.kind || std.text.lower(s.label).contains(f) || std.text.lower(s.id).contains(f)
@@ -173,7 +175,7 @@ priv fn make_suite(root: str, path: str, kind: str, project: Result<Option<Proje
     let label = "$folder · $tool"
     if suffix != "" && suffix != "workspace" { label.push(" ($suffix)") }
     let s = Suite { root: root.clone(), dir: dir.clone(), id: std.path.relative(root, path), label, kind: kind.clone() }
-    if kind == "go" {
+    if s.planned() {
         s.problem = "Go test runner support is planned"
         return s
     }

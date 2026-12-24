@@ -140,7 +140,7 @@ test "tag discovery drains verbose project output around a small reporter payloa
         let deadline = now_ms() + 15000
         while !h.items.is_empty_linear() && now_ms() < deadline {
             let _ = h.advance(mut d)?
-            std.sys.Clock.sleep(std.time.millis(1))
+            process_poll_interval(1)
         }
         assert !d.project.drafts[0].loading && d.project.drafts[0].problem.is_empty()
         assert d.project.drafts[0].tags == ["@smoke"]

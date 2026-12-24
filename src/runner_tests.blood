@@ -1,5 +1,11 @@
 namespace testudo
 
+// Subprocesses, signals and filesystem changes advance on the host clock.
+// Yield between probes; the callers bound their waits with real deadlines.
+priv fn process_poll_interval(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
 test "run IDs separate simultaneous processes without changing the timestamp and numeric suffix" {
     assert run_id(1000, 123, 11) == "1000-000000012311"
     assert run_id(1000, 123, 11) != run_id(1000, 1231, 1)
@@ -313,7 +319,7 @@ test "runner captures both streams, partial lines and exact exit codes across si
                 for done in runs.advance()? { codes.insert(done.id.clone(), done.code) }
                 recorder.save(s, runs.batch)?
                 runs.batch.clear()
-                std.sys.Clock.sleep(std.time.millis(2))
+                process_poll_interval(2)
             }
             assert codes.get(id)? == 7 && codes.get(id2)? == 0
             assert s.run(id2)?.status == "passed" && s.run(id)?.status == "failed"
@@ -353,7 +359,7 @@ test "a database write failure preserves live output and runner exit codes" {
                 recorder.write(s, runs.batch)
                 for event in runs.batch { lines.push(text(event.obj, "line")) }
                 runs.batch.clear()
-                std.sys.Clock.sleep(std.time.millis(2))
+                process_poll_interval(2)
             }
             assert recorder.retry_error.contains("SQLite")
             assert lines.contains("one") && lines.contains("two")
@@ -399,7 +405,7 @@ test "interrupt gives the runner time to flush and records an interrupted exit" 
                 }
                 runs.batch.clear()
                 if stop { runs.stop(id) }
-                std.sys.Clock.sleep(std.time.millis(5))
+                process_poll_interval(5)
             }
             assert cleanup
             assert s.run(id)?.status == "interrupted"
@@ -426,11 +432,11 @@ test "closing a reaped runner kills a same-group helper that ignores interrupt a
             group = runner.pid
             while pid == 0 && now_ms() < deadline {
                 pid = parse_pid((read_text(ready) ?? "").trim())
-                std.sys.Clock.sleep(std.time.millis(5))
+                process_poll_interval(5)
             }
             assert pid > 1 && pid != group && Posix.signal(pid, 0) == 0
             runner.stop()
-            while !runner.advance()? && now_ms() < deadline { std.sys.Clock.sleep(std.time.millis(5)) }
+            while !runner.advance()? && now_ms() < deadline { process_poll_interval(5) }
             assert runner.exit.is_some() && Posix.signal(pid, 0) == 0
         }
         // A container's PID 1 may not reap immediately. A zombie is no
@@ -439,7 +445,7 @@ test "closing a reaped runner kills a same-group helper that ignores interrupt a
             let alive = for p in process_list() { if p.pid == pid && p.group == group { break true } } else { false }
             if !alive { break }
             assert now_ms() < deadline
-            std.sys.Clock.sleep(std.time.millis(5))
+            process_poll_interval(5)
         }
     }
 }
@@ -466,19 +472,19 @@ test "stopping a runner finds and terminates an uncooperative helper in another 
         let pid: i32 = 0
         while pid == 0 && now_ms() < deadline {
             pid = parse_pid((read_text(ready) ?? "").trim())
-            std.sys.Clock.sleep(std.time.millis(5))
+            process_poll_interval(5)
         }
         assert pid > 1 && pid != runner.pid
         runner.stop()
         let detached = for p in runner.snapshot { if p.pid == pid && p.group == pid { break true } } else { false }
         assert detached
-        while !runner.advance()? && now_ms() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
+        while !runner.advance()? && now_ms() < deadline { process_poll_interval(10) }
         assert runner.exit.is_some() && !runner.survivors
         loop {
             let alive = for p in process_list() { if p.pid == pid && p.group == pid { break true } } else { false }
             if !alive { break }
             assert now_ms() < deadline
-            std.sys.Clock.sleep(std.time.millis(10))
+            process_poll_interval(10)
         }
     }
 }

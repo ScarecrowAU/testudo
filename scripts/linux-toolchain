@@ -10,7 +10,11 @@ case "$arch" in
     aarch64) sha=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;;
     *) echo "Unsupported Linux architecture: $arch" >&2; exit 1 ;;
 esac
-mkdir -p "$prefix/bin"
+mkdir -p "$prefix/bin" "$prefix/include"
+cursor=$(dirname "$0")/../native/x11-cursor.h
+if ! cmp -s "$cursor" "$prefix/include/x11-cursor.h"; then
+    install -m 644 "$cursor" "$prefix/include/x11-cursor.h"
+fi
 wrapper=$(dirname "$0")/blood-cc
 if ! cmp -s "$wrapper" "$prefix/bin/blood-clang"; then
     install -m 755 "$wrapper" "$prefix/bin/blood-clang"

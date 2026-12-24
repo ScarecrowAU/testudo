@@ -62,7 +62,7 @@ The Blood build uses SQLite 3.42 or newer. The Linux desktop needs Wayland or X1
 To build from source, install the [build dependencies](CONTRIBUTING.md#setting-up), then run:
 
 ```sh
-make toolchain                   # checksum-verified Blood 0.0.19 under target/
+make toolchain                   # checksum-verified Blood 0.0.21 under target/
 make install                     # into ~/.local, with a desktop entry
 make install PREFIX=/usr/local   # if you have write access to /usr/local
 make uninstall                   # run history is kept

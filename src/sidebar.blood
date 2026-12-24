@@ -36,7 +36,12 @@ priv fn suite_list(mut v: ui.View<Action>, d: Desktop, w: f32, h: f32) {
     heading(mut v, "Suites")
     label(mut v, "${p.suites.len()}", MUTED, 12.0)
     v.space()
-    if !p.suites.is_empty() { button(mut v, "all", "Run all", .All, .Primary) }
+    for s in p.suites {
+        if s.problem.is_empty() {
+            button(mut v, "all", "Run all", .All, .Primary)
+            break
+        }
+    }
     v.end(move header)
     if p.suites.is_empty() {
         label(mut v, if p.root.is_empty() { "Choose a project to scan for tests." } else { "No Playwright or Vitest configs found." }, MUTED, 12.5)
@@ -56,6 +61,16 @@ priv fn suite_list(mut v: ui.View<Action>, d: Desktop, w: f32, h: f32) {
 }
 
 priv fn suite_row(mut v: ui.View<Action>, d: Desktop, s: Suite, i: u64, w: f32) {
+    if s.planned() {
+        let disabled = v.open_row(s.id, ui.Box {
+            h: fixed(33.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: surface(mut v, CARD, 6.0)
+        })
+        flex(mut v, "name", s.label, w - 80.0, DIM, 12.0, ui.FACE_MEDIUM)
+        v.describe(ui.DISABLED, s.problem)
+        label(mut v, "Planned", DIM, 11.0)
+        v.end(move disabled)
+        return
+    }
     let selected = d.project.configuring == .Some(i)
     let block = v.open_col(s.id, ui.Box { gap: 5.0, pad: ui.Insets.xy(5.0, 4.0), style: surface(mut v, if selected { ACTIVE } else { CARD }, 6.0) })
     let g = row(mut v, "suite", 4.0)
