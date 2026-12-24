@@ -14,6 +14,7 @@ priv fn build_stamp(path: str) -> Option<BuildStamp> needs { std.sys.Fs } {
 }
 
 pub struct Updates {
+    priv adapters: Option<str> = .None
     priv running: Option<BuildStamp> = .None
     priv observed: Option<BuildStamp> = .None
     priv candidate: Option<BuildStamp> = .None
@@ -32,6 +33,16 @@ pub struct Updates {
 pub fn Updates.watch(mut u: Updates, path: str) needs { std.sys.Fs } {
     u.running = build_stamp(path)
     u.observed = u.running
+    // Pin the installer's choice before publication can change preload.mjs.
+    if installed_adapters(std.path.parent(path) ?? "/") is .Some(root) {
+        u.adapters = .Some(std.sys.Fs.resolve(root) ?? root.clone())
+    }
+}
+
+pub fn Updates.pending(u: Updates, exe: str) -> bool needs { std.sys.Fs } {
+    let .Ok(bin) = try std.path.parent(exe) else { return true }
+    if u.adapters is .Some(dir) && has_update_marker(dir) { return true }
+    has_update_marker(bin)
 }
 
 pub fn Updates.probe(mut u: Updates, path: str, time: u64) -> bool needs { std.sys.Fs } {
@@ -40,7 +51,7 @@ pub fn Updates.probe(mut u: Updates, path: str, time: u64) -> bool needs { std.s
     let stamp = build_stamp(path)
     // The CLI can pause between renames or leave backups after a failed
     // rollback. Withdraw an earlier offer and sample afresh after cleanup.
-    if (u.ready || stamp != u.observed) && update_pending(path) {
+    if (u.ready || stamp != u.observed) && u.pending(path) {
         u.candidate = .None
         if !u.ready { return false }
         u.ready = false
@@ -195,7 +206,7 @@ priv fn complete_helper(item: Helper, mut d: Desktop) needs { std.sys.Fs } fails
             d.prefs.updates.installing = false
             if !success { d.prefs.updates.status = error.clone(); fail Error { message: error } }
             d.prefs.updates.available = .None
-            if update_pending(d.exe) {
+            if d.prefs.updates.pending(d.exe) {
                 d.prefs.updates.status = "Update cleanup is incomplete. Restart is unavailable."
                 return
             }

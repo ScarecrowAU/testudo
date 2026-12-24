@@ -250,29 +250,28 @@ pub struct Install { bin: str, adapters: str }
 
 priv const UPDATE_DIR: str = ".testudo-update"
 
-// Probe both layouts without Install.at's write test or a dependency on
-// preload.mjs being present during replacement. Only confirmed absence is safe.
-priv fn update_pending(exe: str) -> bool needs { std.sys.Fs } {
-    let .Ok(bin) = try std.path.parent(exe) else { return true }
-    for dir in [join(bin, "adapters"), join(bin, "../lib/testudo/adapters"), bin.clone()] {
-        let _ = std.sys.Fs.lstat(join(dir, UPDATE_DIR)) catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .NotFound { continue }
-                return true
-            }
-        }
-        return true
+// Select the install layout without the updater's write test. A standalone
+// development binary may have no installed adapters.
+priv fn installed_adapters(bin: str) -> Option<str> needs { std.sys.Fs } {
+    for path in ["adapters", "../lib/testudo/adapters"] {
+        let root = join(bin, path)
+        if exists(join(root, "preload.mjs")) { return .Some(root) }
     }
-    false
+    .None
+}
+
+priv fn has_update_marker(dir: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(join(dir, UPDATE_DIR)) catch {
+        std.sys.IoError { kind, .. } => return !(kind is .NotFound)
+    }
+    true
 }
 
 pub fn Install.at(bin: str) -> Install needs { std.sys.Fs } fails { Error } {
     if exists(join(bin, "../../package.blood")) || exists(join(bin, "../package.blood")) {
         fail Error { message: "This is a development build. Update its checkout instead." }
     }
-    for path in ["adapters", "../lib/testudo/adapters"] {
-        let root = join(bin, path)
-        if !exists(join(root, "preload.mjs")) { continue }
+    if installed_adapters(bin) is .Some(root) {
         let adapters = std.sys.Fs.resolve(root) catch { e => fail io_error(e) }
         for dir in [bin.clone(), adapters.clone()] {
             let probe = std.sys.AtomicFile.create(join(dir, ".testudo-write-test"), 384) catch {

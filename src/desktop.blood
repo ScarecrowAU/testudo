@@ -779,7 +779,7 @@ pub fn Desktop.preferences(mut d: Desktop, cmd: Preference, store: Store, runs: 
                 if stamp.is_none() || stamp != d.prefs.updates.observed {
                     fail Error { message: "The Testudo binary changed again or is unavailable. Wait for the build to finish." }
                 }
-                if update_pending(d.exe) {
+                if d.prefs.updates.pending(d.exe) {
                     fail Error { message: "Update in progress or incomplete. Wait for cleanup before restarting Testudo." }
                 }
                 relaunch(d.exe, d.project.root)?
