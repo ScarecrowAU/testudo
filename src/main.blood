@@ -51,6 +51,7 @@ priv fn start_desktop(dirs: Startup, store: Store, settings: Settings, mut runs:
         zone: std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
         headless: dirs.headless, project: ProjectView { path: short_path(root, home), defaults: dirs.args.clone() }
     }
+    if !d.headless { d.prefs.updates.watch(d.exe) }
     if root != "/" && root != (std.sys.Fs.resolve(home) ?? home.clone()) {
         d.scan(mut runs) catch { Error { message } => d.message = message }
     }
@@ -112,6 +113,7 @@ priv fn window_loop(mut d: Desktop, store: Store, mut runs: Runs, queue: Storage
             dirty = true
         }
         if d.quit { break }
+        if !d.headless && d.prefs.updates.probe(d.exe, time) { dirty = true }
         if !d.headless && d.settings.check_updates && !d.prefs.updates.ready &&
             (d.prefs.updates.checked == 0 || time >= d.prefs.updates.checked + 86400000) {
             helpers.update(mut d.prefs.updates, d.settings.update_channel, false) catch { Error { message } => d.prefs.updates.status = message }

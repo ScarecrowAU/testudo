@@ -74,6 +74,8 @@ MP4 export needs `ffmpeg`. Update checks use `curl`, and installing a stable upd
 
 ### Updates
 
+If a local build or CLI update replaces the running desktop executable, Testudo offers to restart and reopen your project, even with GitHub checks disabled. Dismiss the banner to keep working and restart later from Settings → Updates.
+
 Testudo checks GitHub for a newer version at startup and once a day, and offers to install it in place; restart to use it. Pick the channel in Settings or with `testudo-cli update --channel`:
 
 | Channel | Follows | Installs |

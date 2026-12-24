@@ -2,7 +2,22 @@
 // result belongs to one scan and an update answer to one channel generation.
 namespace testudo
 
+// Watch the launch path, since self_path() can point at a deleted inode
+// after an atomic install. Ignore ctime: making a rollback hard link changes it.
+@derive(Copy, Eq)
+priv struct BuildStamp { device: u64, inode: u64, modified: i64, size: u64 }
+
+priv fn build_stamp(path: str) -> Option<BuildStamp> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(s.kind is .File) || s.len == 0 || s.mode & 0o111 == 0 { return .None }
+    .Some(BuildStamp { device: s.dev, inode: s.inode, modified: s.modified.ns, size: s.len })
+}
+
 pub struct Updates {
+    priv running: Option<BuildStamp> = .None
+    priv observed: Option<BuildStamp> = .None
+    priv candidate: Option<BuildStamp> = .None
+    priv next_probe: u64 = 0
     generation: u64 = 0
     checked: u64 = 0
     status: str = ""
@@ -12,6 +27,30 @@ pub struct Updates {
     dismissed: bool = false
     available: Option<Update> = .None
     reason: str = ""
+}
+
+pub fn Updates.watch(mut u: Updates, path: str) needs { std.sys.Fs } {
+    u.running = build_stamp(path)
+    u.observed = u.running
+}
+
+pub fn Updates.probe(mut u: Updates, path: str, time: u64) -> bool needs { std.sys.Fs } {
+    if time < u.next_probe || u.installing { return false }
+    u.next_probe = time + 1000
+    let stamp = build_stamp(path)
+    // A linker may remove, truncate or rewrite the output before publishing it.
+    if stamp.is_none() || stamp == u.observed { u.candidate = .None; return false }
+    if u.running.is_none() { u.running = stamp; u.observed = stamp; return false }
+    if stamp != u.candidate { u.candidate = stamp; return false }
+    u.candidate = .None
+    u.observed = stamp
+    u.generation += 1
+    u.checking = false
+    u.available = .None
+    u.dismissed = false
+    u.ready = stamp != u.running
+    u.status = if u.ready { "New build detected. Restart Testudo to use it." } else { "" }
+    true
 }
 
 priv fn update_helper(args: Vec<str>) needs { std.sys.Host } fails { Error } {
@@ -114,7 +153,7 @@ priv fn tail_line(text: str) -> str {
     lines.try_pop() ?? ""
 }
 
-priv fn complete_helper(item: Helper, mut d: Desktop) fails { Error } {
+priv fn complete_helper(item: Helper, mut d: Desktop) needs { std.sys.Fs } fails { Error } {
     let stdout = item.process.stdout.to_str() ?? ""
     let stderr = item.process.stderr.to_str() ?? ""
     let success = item.process.exit is .Some(.Code(0))
@@ -146,6 +185,9 @@ priv fn complete_helper(item: Helper, mut d: Desktop) fails { Error } {
             d.prefs.updates.installing = false
             if !success { d.prefs.updates.status = error.clone(); fail Error { message: error } }
             d.prefs.updates.ready = true
+            d.prefs.updates.observed = build_stamp(d.exe)
+            d.prefs.updates.candidate = .None
+            d.prefs.updates.dismissed = false
             d.prefs.updates.status = "Update installed. Restart Testudo to use it."
         }
         .Check(rev) => {

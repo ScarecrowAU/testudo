@@ -774,7 +774,14 @@ pub fn Desktop.preferences(mut d: Desktop, cmd: Preference, store: Store, runs: 
                 fail Error { message: "Finish active and queued runs before updating." }
             }
             if cmd is .Install { helpers.update(mut d.prefs.updates, d.settings.update_channel, true)? }
-            else if d.prefs.updates.ready { relaunch(d.exe, d.project.root)?; d.quit = true }
+            else if d.prefs.updates.ready {
+                let stamp = build_stamp(d.exe)
+                if stamp.is_none() || stamp != d.prefs.updates.observed {
+                    fail Error { message: "The Testudo binary changed again or is unavailable. Wait for the build to finish." }
+                }
+                relaunch(d.exe, d.project.root)?
+                d.quit = true
+            }
         }
         .Notes => { if d.prefs.updates.available is .Some(u) { open_external(u.url)? } }
         .Dismiss => d.prefs.updates.dismissed = true

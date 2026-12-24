@@ -177,7 +177,7 @@ priv fn update_view(mut v: ui.View<Action>, d: Desktop) {
     } else {
         label(mut v, "Installs signed releases. Verification requires minisign.", MUTED, 12.0)
     }
-    if p.draft.update_channel != d.settings.update_channel { label(mut v, "Save to switch channels.", GOLD) }
+    if !p.updates.ready && p.draft.update_channel != d.settings.update_channel { label(mut v, "Save to switch channels.", GOLD) }
     else {
         let actions = row(mut v, "actions", 10.0)
         if !p.updates.checking && !p.updates.installing && !p.updates.ready {

@@ -1,5 +1,56 @@
 namespace testudo
 
+test "external builds prompt once per replacement and restart only the observed build when idle" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let path = tmp.join("testudo")?
+        let original = tmp.join("original")?
+        let _ = std.sys.Fs.copy_file("/usr/bin/true", path)?
+        let d = Desktop { exe: path.clone() }
+        d.settings.check_updates = false
+        d.prefs.updates.watch(path)
+        assert !d.prefs.updates.probe(path, 0)
+        std.sys.Fs.rename(path, original)?
+        assert !d.prefs.updates.probe(path, 1000)
+        let _ = std.sys.Fs.copy_file(original, path)?
+        d.prefs.updates.checking = true
+        d.prefs.updates.dismissed = true
+        assert !d.prefs.updates.probe(path, 2000)
+        assert !d.prefs.updates.probe(path, 2100)
+        assert d.prefs.updates.probe(path, 3000)
+        assert d.prefs.updates.ready && !d.prefs.updates.dismissed && !d.prefs.updates.checking
+        assert d.prefs.updates.generation == 1 && !d.quit
+        let scene = ui.Scene.open<Action>(1024, 1320.0, 840.0)
+        let banner = ui.key("main").child("update")
+        paint(mut scene, mut d)
+        hit(mut scene, mut d, banner.child("restart"))?
+        assert d.actions.pop()? is .Preferences(.Restart)
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let helpers = Helpers.new()
+        defer helpers.close()
+        d.project.queue.push(Waiting { id: "pending", args: [] })
+        assert (try d.preferences(.Restart, store, runs, mut helpers)).is_err() && !d.quit
+        d.project.queue.clear()
+        d.preferences(.Dismiss, store, runs, mut helpers)?
+        assert !d.prefs.updates.probe(path, 4000)
+        paint(mut scene, mut d)
+        assert scene.rect_of(banner).is_none() && d.prefs.updates.ready
+        let next = tmp.join("new")?
+        let _ = std.sys.Fs.copy_file(original, next)?
+        std.sys.Fs.rename(next, path)?
+        assert (try d.preferences(.Restart, store, runs, mut helpers)).is_err() && !d.quit
+        assert !d.prefs.updates.probe(path, 5000)
+        assert d.prefs.updates.probe(path, 6000) && !d.prefs.updates.dismissed
+        std.sys.Fs.rename(original, path)?
+        assert !d.prefs.updates.probe(path, 7000)
+        assert d.prefs.updates.probe(path, 8000) && !d.prefs.updates.ready
+    }
+}
+
 test "stable updates require a newer semantic version with a matching signed platform archive" {
     let release = json(r#"{"tag_name":"v0.2.0","assets":[{"name":"testudo-v0.2.0-linux.tar.gz"},{"name":"testudo-v0.2.0-linux.tar.gz.minisig"},{"name":"testudo-v0.2.0-mac.tar.gz"}]}"#)?
     let .Some(next) = release_update(release, "0.1.0", "linux")? else { fail Error { message: "no update" } }
