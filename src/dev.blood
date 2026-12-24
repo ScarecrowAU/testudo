@@ -57,7 +57,7 @@ priv fn dev_window(args: Vec<str>) -> std.sys.IoChild needs { std.sys.Host } fai
 
 priv fn stop_window(mut apps: Vec<std.sys.IoChild>) needs { std.sys.Process, std.sys.Stdio, Posix } {
     let app = apps.pop_linear() catch { NotFound { .. } => return }
-    if (app.try_wait() ?? .None).is_none() { let _ = Posix.signal(app.pid().to_i32(), 15) }
+    if (app.try_wait() ?? .None).is_none() { let _ = Posix.signal(app.pid().to_i32(), 15) ?? -1 }
     if (app.wait_within(15000000000) ?? .None).is_none() { app.abort(); return }
     let _ = app.close_exit() catch { std.sys.IoError { kind, .. } => { warn("Closing Testudo: ${kind.message()}"); return } }
 }

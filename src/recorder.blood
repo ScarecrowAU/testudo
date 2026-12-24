@@ -249,7 +249,7 @@ priv fn Recorder.release_pages(mut r: Recorder, data: str, run: str) {
 // captures can still have created files before the process finished.
 priv fn Recorder.discard_unrecorded(mut r: Recorder, s: Store, run: str) needs { SQLite, std.sys.Fs } {
     r.release_pages(s.data, run)
-    if !safe_id(run) || sanitize(run) != run || s.db.readonly() { return }
+    if !recording_id(run) || s.db.readonly() { return }
     let present = s.db.scalar("SELECT 1 FROM runs WHERE id=?", [run.clone()]) catch { Error { .. } => return }
     if present.is_empty() {
         remove_dir(run_folder(s.data, run)) catch { Error { message } => r.problem.push(" $message") }

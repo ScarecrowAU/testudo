@@ -97,6 +97,9 @@ priv fn safe_id(s: str) -> bool {
     true
 }
 
+// New recording identifiers must survive the legacy filename mapping unchanged.
+priv fn recording_id(s: str) -> bool { safe_id(s) && !s.contains(".") }
+
 priv fn quote(arg: str) -> str {
     if !arg.is_empty() {
         let plain = for i in 0..arg.len() {

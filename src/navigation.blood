@@ -59,7 +59,6 @@ pub struct Draft {
     raw: str = ""
     tags: Vec<str> = []
     loading: bool = false
-    loaded: bool = false
     problem: str = ""
     search: str = ""
 }

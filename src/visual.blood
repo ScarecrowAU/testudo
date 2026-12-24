@@ -137,7 +137,7 @@ priv fn baseline(data: str, run: str, scratch: str, snap: Snapshot) -> (str, str
     needs { SQLite, std.sys.Fs } fails { Error } {
     let key = text(snap.capture, "baseline_key")
     if scratch.is_empty() || key.is_empty() { return select_prior(data, run, scratch, snap)? }
-    if !safe_id(key) { fail Error { message: "Invalid baseline key" } }
+    if !recording_id(key) { fail Error { message: "Invalid baseline key" } }
     let dir = join(scratch, "prior-${sanitize(key)}")
     let selection = join(dir, "selection")
     let file = join(dir, "baseline.png")
@@ -177,7 +177,7 @@ priv fn evaluate(data: str, run: str, scratch: str, record: bool, capture: std.j
     let suite = text(capture, "suite")
     let artifact = text(capture, "artifact")
     if suite.is_empty() { fail Error { message: "missing effective Vitest configuration" } }
-    if !safe_id(artifact) || !safe_id(run) || attempt == 0 || story.is_empty() { fail Error { message: "Invalid visual capture" } }
+    if !recording_id(artifact) || !recording_id(run) || attempt == 0 || story.is_empty() { fail Error { message: "Invalid visual capture" } }
     let comparison = field(capture, "comparison")
     let design_policy = policy_for(comparison, "design")?
     let previous_policy = policy_for(comparison, "previous")?

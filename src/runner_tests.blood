@@ -1,5 +1,18 @@
 namespace testudo
 
+test "runner preserves test output that mentions malloc diagnostics" {
+    provide { std.sys.Clock.Live } {
+        let messages: Vec<Message> = []
+        let diagnostic = "node(123) MallocStackLogging: can't turn off malloc stack logging because it was not enabled."
+        output_line(mut messages, "r", "stdout", diagnostic)?
+        output_line(mut messages, "r", "stderr", "test MallocStackLogging: expected false")?
+        output_line(mut messages, "r", "stderr", diagnostic)?
+        assert messages.len() == (if std.os.macos() { 2 } else { 3 })
+        assert text(messages[0].obj, "line") == diagnostic
+        assert text(messages[1].obj, "line") == "test MallocStackLogging: expected false"
+    }
+}
+
 // Subprocesses, signals and filesystem changes advance on the host clock.
 // Yield between probes; the callers bound their waits with real deadlines.
 priv fn process_poll_interval(ms: i64) needs { std.sys.Clock } {
@@ -434,10 +447,10 @@ test "closing a reaped runner kills a same-group helper that ignores interrupt a
                 pid = parse_pid((read_text(ready) ?? "").trim())
                 process_poll_interval(5)
             }
-            assert pid > 1 && pid != group && Posix.signal(pid, 0) == 0
+            assert pid > 1 && pid != group && Posix.signal(pid, 0)? == 0
             runner.stop()
             while !runner.advance()? && now_ms() < deadline { process_poll_interval(5) }
-            assert runner.exit.is_some() && Posix.signal(pid, 0) == 0
+            assert runner.exit.is_some() && Posix.signal(pid, 0)? == 0
         }
         // A container's PID 1 may not reap immediately. A zombie is no
         // longer running and linux_info excludes it from process_list.

@@ -6,6 +6,19 @@ priv fn wire_event(mut b: std.bytes.Bytes, raw: str) {
     b.push_str(raw)
 }
 
+test "wire events and JPEGs reject identifiers that alias another recording" {
+    assert valid_event(json(r#"{"pageId":"page_1"}"#)?, "pageOpened")
+    assert !valid_event(json(r#"{"pageId":"page.1"}"#)?, "pageOpened")
+    assert !valid_event(json(r#"{"artifact":"a.b","identity":"","summary":"","testId":"t"}"#)?, "visualComparison")
+    let header = r#"{"pageId":"page.1","ts":1}"#
+    let body = std.bytes.Bytes.new()
+    body.push_byte(2)
+    body.push_u32_be(header.len().to_u32())
+    body.push_str(header)
+    body.push_byte(1)
+    assert decode_body("r", 1.0, body).is_none()
+}
+
 test "fragmented events, malformed bodies and binary frames keep wire synchronization" {
     provide { std.sys.Clock.Live } {
         let messages: Vec<Message> = []

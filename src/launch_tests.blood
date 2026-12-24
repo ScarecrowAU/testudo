@@ -124,7 +124,7 @@ test "tag listing accepts split UTF-8, bounds the payload and ignores false mark
 }
 
 test "tag discovery drains verbose project output around a small reporter payload" {
-    provide { std.sys.Host, Posix } {
+    provide { std.sys.Host, Posix, SQLite } {
         let h = Helpers.new()
         defer h.close()
         let d = Desktop {}
@@ -144,6 +144,20 @@ test "tag discovery drains verbose project output around a small reporter payloa
         }
         assert !d.project.drafts[0].loading && d.project.drafts[0].problem.is_empty()
         assert d.project.drafts[0].tags == ["@smoke"]
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        d.project.drafts[0].raw = "--workers=2"
+        d.project.suites[0].problem = "changed suite configuration"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TESTUDO_ADAPTERS_DIR", tmp.path())
+            d.handle(.Configure(0), store, mut runs, mut h)?
+        }
+        assert d.project.drafts[0].problem == "changed suite configuration"
+        assert d.project.drafts[0].raw == "--workers=2"
     }
 }
 

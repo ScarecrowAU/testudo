@@ -209,6 +209,42 @@ test "Settings reports partial deletion and disables Replay only for removed rec
     }
 }
 
+test "truncated recording keeps the latest live JPEG until exit and preserves the saved prefix" {
+    provide { std.sys.Host, SQLite, Posix } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let store = Store.open(tmp.path())?
+        defer store.close()
+        let runs = Runs.new(tmp.path())
+        defer runs.close()
+        let queue = StorageQueue.new()
+        defer queue.release()
+        let d = Desktop { live: [Model { id: "busy" }] }
+        let r = Recorder { policy: Retention {}, retry_limit: 0 }
+        let batch = sample_recording("busy", 100.0, "passed")?
+        let start = batch.slice(0, 5)
+        d.receive(store, start, true)
+        r.write(store, start)
+        store.db.exec("PRAGMA query_only=ON")?
+        r.write(store, [Message.event("busy", 104.1, r#"{"type":"stdio","line":"overflow"}"#)?])
+        assert r.truncated.contains("busy")
+        let frame = batch.slice(4, 5)
+        frame[0].jpeg = [1, 2, 3]
+        d.receive(store, frame, true)
+        r.write(store, frame)
+        queue.acknowledge(mut r, 0, d.previews.ticket)
+        assert queue.receive(mut d, mut runs, store)
+        assert d.previews.latest.get("busy/p")?.bytes == [1, 2, 3] && d.recorded("busy")
+        store.db.exec("PRAGMA query_only=OFF")?
+        r.write(store, batch.slice(5, 9))
+        r.finish(store)
+        queue.acknowledge(mut r, 0, d.previews.ticket)
+        assert queue.receive(mut d, mut runs, store)
+        assert d.previews.latest.is_empty() && store.run("busy")?.status == "interrupted"
+        assert store.pages("busy")?[0][5] == "1"
+    }
+}
+
 test "omitted and immediately pruned runs leave no pending replay or log request" {
     provide { std.sys.Host, SQLite, Posix } {
         let tmp = std.r#test.TempDir.new()?

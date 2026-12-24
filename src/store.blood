@@ -115,6 +115,11 @@ pub fn Store.close(move s: Store) needs { SQLite } {
     db.close()
 }
 
+// A process owned by another user may be alive but inaccessible.
+priv fn owner_gone(probe: Result<i32, std.os.Errno>) -> bool {
+    probe is .Err(std.os.Errno { code }) && code == std.os.ESRCH
+}
+
 // Snapshot once, before recording starts. A later retry must never
 // interrupt runs this process has started since opening the database.
 pub fn Store.abandoned(s: Store) -> Vec<str> needs { SQLite, std.sys.Process, Posix } fails { Error } {
@@ -122,7 +127,7 @@ pub fn Store.abandoned(s: Store) -> Vec<str> needs { SQLite, std.sys.Process, Po
     let me = std.sys.Process.pid().to_i32()
     for row in s.db.rows("SELECT id,owner_pid FROM runs WHERE status='running'")? {
         let owner = std.num.parse_i64(row[1]) ?? 0
-        if owner > 0 && owner <= 2147483647 && owner != me.to_i64() && Posix.signal(owner.to_i32(), 0) == 0 { continue }
+        if owner > 0 && owner <= 2147483647 && owner != me.to_i64() && !owner_gone(try Posix.signal(owner.to_i32(), 0)) { continue }
         ids.push(row[0].clone())
     }
     ids
@@ -312,7 +317,7 @@ priv fn Store.recover_deletions(s: Store) needs { SQLite, std.sys.Fs } fails { E
     for entry in entries {
         if !(entry.kind is .Dir) { continue }
         let id = entry.name.strip_prefix(DELETING) catch { NotFound { .. } => continue }
-        if !safe_id(id) { continue }
+        if !recording_id(id) { continue }
         let staged = join(root, entry.name)
         let remove = false
         {
@@ -332,7 +337,7 @@ priv fn Store.recover_deletions(s: Store) needs { SQLite, std.sys.Fs } fails { E
 pub fn Store.delete(s: Store, ids: Vec<str>, mut report: Pruned) needs { SQLite, std.sys.Fs } fails { Error } {
     s.recover_deletions()?
     for id in ids {
-        if !safe_id(id) { fail Error { message: "Invalid recording id" } }
+        if !recording_id(id) { fail Error { message: "Invalid recording id" } }
         if s.db.scalar("SELECT 1 FROM runs WHERE id=? AND status!='running'", [id.clone()])?.is_empty() { continue }
         let dir = run_folder(s.data, id)
         let staged = join(s.data, "runs/$DELETING$id")

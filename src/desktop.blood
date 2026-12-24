@@ -608,7 +608,7 @@ pub fn Desktop.handle(mut d: Desktop, move action: Action, store: Store, mut run
             if i >= d.project.suites.len() || d.project.suites[i].planned() { return }
             d.project.configuring = .Some(i)
             d.project.drafts[i].search = ""
-            if !d.project.drafts[i].loaded { helpers.tags(mut d.project, i) }
+            helpers.tags(mut d.project, i)
         }
         .Tag(tag) => { if d.project.configuring is .Some(i) { d.project.drafts[i].check_tag(tag)? } }
         .Tags => { if d.project.configuring is .Some(i) { helpers.tags(mut d.project, i) } }

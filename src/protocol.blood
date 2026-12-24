@@ -80,7 +80,7 @@ pub fn Ingest.close(move server: Ingest) needs { std.sys.Net, std.sys.Fs, std.sy
 
 priv fn valid_event(obj: std.json.Value, kind: str) -> bool {
     let test_id = !text(obj, "testId").is_empty()
-    let page = safe_id(text(obj, "pageId"))
+    let page = recording_id(text(obj, "pageId"))
     match kind {
         "hello" => !text(obj, "runId").is_empty() && uint(obj, "protocol", 1) == 1
         "runBegin" | "adapterLog" => true
@@ -88,7 +88,7 @@ priv fn valid_event(obj: std.json.Value, kind: str) -> bool {
         "testBegin" | "testQueued" => test_id && field(obj, "title").is_str()
         "testEnd" => test_id && field(obj, "status").is_str()
         "testOutput" | "stepBegin" | "stepEnd" => test_id
-        "visualComparison" => test_id && safe_id(text(obj, "artifact")) && field(obj, "identity").is_str() && field(obj, "summary").is_str()
+        "visualComparison" => test_id && recording_id(text(obj, "artifact")) && field(obj, "identity").is_str() && field(obj, "summary").is_str()
         "pageOpened" | "pageClosed" | "navigated" | "console" | "network" => page
         // processExited, stdio and runStarted are exclusively host events.
         _ => false
@@ -109,7 +109,7 @@ priv fn decode_body(id: str, at: f64, body: [u8]) -> Option<Message> {
     let obj = json(raw) catch { Error { .. } => return .None }
     let jpeg = std.bytes.Bytes.new()
     if body[0] == 2 {
-        if !safe_id(text(obj, "pageId")) || !field(obj, "ts").is_number() { return .None }
+        if !recording_id(text(obj, "pageId")) || !field(obj, "ts").is_number() { return .None }
         jpeg.push_bytes(body[end..body.len()])
     } else if !valid_event(obj, text(obj, "type")) { return .None }
     .Some(Message { run: id.clone(), at, obj, raw, jpeg: jpeg.into_vec() })

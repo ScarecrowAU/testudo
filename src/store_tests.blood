@@ -145,6 +145,12 @@ test "the last batch retries after lock contention even when no runner remains" 
     }
 }
 
+test "recovery requires a missing process, not just permission denial" {
+    assert !owner_gone(.Ok(0))
+    assert !owner_gone(.Err(std.os.Errno { code: std.os.EPERM }))
+    assert owner_gone(.Err(std.os.Errno { code: std.os.ESRCH }))
+}
+
 test "startup retries interrupted runs and cleanup without treating new recordings as abandoned" {
     provide { std.sys.Host, SQLite, Posix } {
         let tmp = std.r#test.TempDir.new()?

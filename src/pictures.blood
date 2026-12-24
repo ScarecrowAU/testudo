@@ -26,12 +26,14 @@ pub fn Previews.remember(mut p: Previews, run: str, page: str, jpeg: Vec<u8>) {
 
 // FIFO acknowledgments retire only previews that have reached the writer.
 // A newer frame for the same page can already be waiting behind that batch.
-pub fn Previews.retire(mut p: Previews, ticket: u64, unavailable: Set<str> = Set.new()) {
+pub fn Previews.retire(mut p: Previews, ticket: u64, unavailable: Set<str> = Set.new(), truncated: Set<str> = Set.new()) {
     if ticket == 0 || p.latest.is_empty() { return }
     let keys = p.latest.keys()
     for key in keys {
         if p.latest.get_view(key) is .Some(item) && item.ticket > ticket { break }
-        if !unavailable.is_empty() && unavailable.contains(key[0..(key.find("/") ?? 0)]) { continue }
+        // A truncated run still has replayable history, but no new JPEGs on disk.
+        let run = key[0..(key.find("/") ?? 0)]
+        if unavailable.contains(run) || truncated.contains(run) { continue }
         if p.latest.shift_remove(key) is .Some(old) { p.bytes -= old.bytes.len() }
     }
 }

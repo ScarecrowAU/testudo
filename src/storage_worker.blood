@@ -19,6 +19,7 @@ priv struct StorageReply {
     ticket: u64 = 0
     committed: Vec<Committed> = []
     unrecorded: Vec<str> = []
+    truncated: Set<str> = Set.new()
     deleted: Vec<str> = []
     expired: Vec<str> = []
     deferred_bytes: u64 = 0
@@ -102,6 +103,7 @@ pub fn StorageQueue.acknowledge(q: StorageQueue, mut recorder: Recorder, weight:
     let _ = q.replies.send(StorageReply {
         weight, ticket, committed: std.mem.replace(mut recorder.committed, [])
         unrecorded: std.mem.replace(mut recorder.unrecorded, [])
+        truncated: recorder.truncated.clone()
         deleted: std.mem.replace(mut recorder.deleted, [])
         expired: std.mem.replace(mut recorder.expired, [])
         refresh: recorder.refresh, cleaned: recorder.cleaned, delayed, deferred_bytes: recorder.deferred_bytes, problem
@@ -193,7 +195,7 @@ pub fn StorageQueue.receive(q: StorageQueue, mut d: Desktop, mut runs: Runs, sto
         // Omitted headers can share a batch with their first live JPEG.
         // Explicitly pruned recordings, in contrast, must lose their preview.
         d.forget_recordings(reply.unrecorded)
-        d.previews.retire(reply.ticket, d.unavailable)
+        d.previews.retire(reply.ticket, d.unavailable, reply.truncated)
         d.forget_recordings(reply.deleted)
         for change in move reply.committed {
             let count = d.unwritten.remove(change.run) ?? 0

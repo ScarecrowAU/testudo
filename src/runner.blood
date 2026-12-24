@@ -25,7 +25,7 @@ priv struct Started {
 }
 
 priv fn output_line(mut batch: Vec<Message>, run: str, stream: str, line: str) needs { std.sys.Clock } fails { Error } {
-    if line.contains("MallocStackLogging: ") { return }
+    if std.os.macos() && stream == "stderr" && line.ends_with(") MallocStackLogging: can't turn off malloc stack logging because it was not enabled.") { return }
     let clean = strip_ansi(line)
     let raw = "{\"type\":\"stdio\",\"stream\":${obj_string(stream)},\"line\":${obj_string(clean)}}"
     batch.push(Message.event(run, timestamp(), raw)?)

@@ -195,7 +195,6 @@ priv fn complete_helper(item: Helper, mut d: Desktop) needs { std.sys.Fs } fails
         .Tags { revision, index } => {
             if revision != d.project.revision || index >= d.project.drafts.len() { return }
             d.project.drafts[index].loading = false
-            d.project.drafts[index].loaded = true
             if !success { d.project.drafts[index].problem = error; return }
             d.project.drafts[index].tags = item.listing.result() catch {
                 Error { message } => { d.project.drafts[index].problem = message; return }

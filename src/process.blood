@@ -3,7 +3,7 @@
 namespace testudo
 
 priv shareable extern service Posix {
-    fn signal(pid: i32, sig: i32) -> i32 = "kill"
+    fn signal(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
     fn accept(fd: i32, addr: u64, len: u64) -> i32 fails { std.os.Errno } = "accept"
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
 }
@@ -66,7 +66,7 @@ priv fn descendants(root: i32, table: Vec<ProcessInfo>) -> Vec<ProcessInfo> {
 }
 
 priv fn signal_group(group: i32, signal: i32) needs { Posix } {
-    if group > 1 { let _ = Posix.signal(-group, signal) }
+    if group > 1 { let _ = Posix.signal(-group, signal) ?? -1 }
 }
 
 priv fn stop_survivors(snapshot: Vec<ProcessInfo>, group: i32, signal: i32) -> bool needs { std.sys.Fs, std.sys.Process, Posix } {
